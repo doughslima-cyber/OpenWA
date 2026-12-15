@@ -94,8 +94,8 @@ namespace OpenWA\Generated;
  * @psalm-type CreateChannelDto = array{name: string, description?: string}
  * @phpstan-type CreateGroupDto array{name: string, participants: list<string>}
  * @psalm-type CreateGroupDto = array{name: string, participants: list<string>}
- * @phpstan-type CreateSessionDto array{name: string, config?: array<string, mixed>, proxyUrl?: string, proxyType?: 'http'|'https'|'socks4'|'socks5'}
- * @psalm-type CreateSessionDto = array{name: string, config?: array<string, mixed>, proxyUrl?: string, proxyType?: 'http'|'https'|'socks4'|'socks5'}
+ * @phpstan-type CreateSessionDto array{name: string, config?: array<string, mixed>, proxyUrl?: string, proxyType?: 'http'|'https'|'socks4'|'socks5', engine?: 'meta-cloud', metaCloud?: MetaCloudCredentialsDto}
+ * @psalm-type CreateSessionDto = array{name: string, config?: array<string, mixed>, proxyUrl?: string, proxyType?: 'http'|'https'|'socks4'|'socks5', engine?: 'meta-cloud', metaCloud?: MetaCloudCredentialsDto}
  * @phpstan-type CreateTemplateDto array{name: string, body: string, header?: string, footer?: string}
  * @psalm-type CreateTemplateDto = array{name: string, body: string, header?: string, footer?: string}
  * @phpstan-type CreateWebhookDto array{url: string, events?: list<'message.received'|'message.sent'|'message.ack'|'message.receipt'|'message.failed'|'message.revoked'|'message.reaction'|'message.edited'|'status.received'|'session.status'|'session.qr'|'session.authenticated'|'session.disconnected'|'session.reconnect_loop'|'session.restriction'|'presence.update'|'event.response'|'poll.vote'|'chat.update'|'group.join'|'group.leave'|'group.update'|'group.join_request'|'call.received'|'call.accepted'|'call.rejected'|'call.missed'|'*'>, secret?: string, headers?: array<string, mixed>, filters?: WebhookFiltersDto|null, retryCount?: int}
@@ -174,6 +174,8 @@ namespace OpenWA\Generated;
  * @psalm-type MessageReceiptsResponseDto = array{delivery: list<MessageReceiptParticipantDto>, deliveryRemaining?: int|float, read: list<MessageReceiptParticipantDto>, readRemaining?: int|float, played: list<MessageReceiptParticipantDto>, playedRemaining?: int|float}
  * @phpstan-type MessageResponseDto array{messageId: string, timestamp: int|float}
  * @psalm-type MessageResponseDto = array{messageId: string, timestamp: int|float}
+ * @phpstan-type MetaCloudCredentialsDto array{phoneNumberId: string, wabaId: string, accessToken: string}
+ * @psalm-type MetaCloudCredentialsDto = array{phoneNumberId: string, wabaId: string, accessToken: string}
  * @phpstan-type MuteChannelDto array{mute: bool}
  * @psalm-type MuteChannelDto = array{mute: bool}
  * @phpstan-type MuteChatDto array{chatId: string, muteUntil: int|null}
@@ -266,8 +268,8 @@ namespace OpenWA\Generated;
  * @psalm-type SessionMemoryUsageDto = array{heapUsed: int|float, heapTotal: int|float, rss: int|float}
  * @phpstan-type SessionProxyResponseDto array{enabled: bool, proxyType: 'http'|'https'|'socks4'|'socks5'|null, proxyHost: string|null, hasCredentials: bool}
  * @psalm-type SessionProxyResponseDto = array{enabled: bool, proxyType: 'http'|'https'|'socks4'|'socks5'|null, proxyHost: string|null, hasCredentials: bool}
- * @phpstan-type SessionResponseDto array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool}
- * @psalm-type SessionResponseDto = array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool}
+ * @phpstan-type SessionResponseDto array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool, engine: string}
+ * @psalm-type SessionResponseDto = array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool, engine: string}
  * @phpstan-type SessionsOverviewResponseDto array{total: int|float, active: int|float, ready: int|float, disconnected: int|float, byStatus: array<string, int>, memoryUsage?: SessionMemoryUsageDto}
  * @psalm-type SessionsOverviewResponseDto = array{total: int|float, active: int|float, ready: int|float, disconnected: int|float, byStatus: array<string, int>, memoryUsage?: SessionMemoryUsageDto}
  * @phpstan-type SetGroupPictureDto array{url?: string, base64?: string, mimetype?: string}

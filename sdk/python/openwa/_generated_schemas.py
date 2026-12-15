@@ -398,6 +398,8 @@ class CreateSessionDto(TypedDict):
     config: NotRequired[dict[str, Any]]
     proxyUrl: NotRequired[str]
     proxyType: NotRequired[Literal["http", "https", "socks4", "socks5"]]
+    engine: NotRequired[Literal["meta-cloud"]]
+    metaCloud: NotRequired[MetaCloudCredentialsDto]
 
 class CreateTemplateDto(TypedDict):
     name: str
@@ -587,6 +589,11 @@ class MessageReceiptsResponseDto(TypedDict):
 class MessageResponseDto(TypedDict):
     messageId: str
     timestamp: float
+
+class MetaCloudCredentialsDto(TypedDict):
+    phoneNumberId: str
+    wabaId: str
+    accessToken: str
 
 class MuteChannelDto(TypedDict):
     mute: bool
@@ -841,6 +848,7 @@ class SessionResponseDto(TypedDict):
     lastError: NotRequired[Optional[str]]
     restriction: NotRequired[Optional[AccountRestrictionDto]]
     engineLoaded: bool
+    engine: str
 
 class SessionsOverviewResponseDto(TypedDict):
     total: float

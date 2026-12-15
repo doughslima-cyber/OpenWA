@@ -381,10 +381,12 @@ type OpenAPICreateGroupDto struct {
 }
 
 type OpenAPICreateSessionDto struct {
-	Name      string          `json:"name"`
-	Config    *map[string]any `json:"config,omitempty"`
-	ProxyURL  *string         `json:"proxyUrl,omitempty"`
-	ProxyType *string         `json:"proxyType,omitempty"`
+	Name      string                          `json:"name"`
+	Config    *map[string]any                 `json:"config,omitempty"`
+	ProxyURL  *string                         `json:"proxyUrl,omitempty"`
+	ProxyType *string                         `json:"proxyType,omitempty"`
+	Engine    *string                         `json:"engine,omitempty"`
+	MetaCloud *OpenAPIMetaCloudCredentialsDto `json:"metaCloud,omitempty"`
 }
 
 type OpenAPICreateTemplateDto struct {
@@ -632,6 +634,12 @@ type OpenAPIMessageReceiptsResponseDto struct {
 type OpenAPIMessageResponseDto struct {
 	MessageID string  `json:"messageId"`
 	Timestamp float64 `json:"timestamp"`
+}
+
+type OpenAPIMetaCloudCredentialsDto struct {
+	PhoneNumberID string `json:"phoneNumberId"`
+	WabaID        string `json:"wabaId"`
+	AccessToken   string `json:"accessToken"`
 }
 
 type OpenAPIMuteChannelDto struct {
@@ -946,6 +954,7 @@ type OpenAPISessionResponseDto struct {
 	LastError    OpenAPINullable[string]                       `json:"lastError,omitempty"`
 	Restriction  OpenAPINullable[OpenAPIAccountRestrictionDto] `json:"restriction,omitempty"`
 	EngineLoaded bool                                          `json:"engineLoaded"`
+	Engine       string                                        `json:"engine"`
 }
 
 type OpenAPISessionsOverviewResponseDto struct {

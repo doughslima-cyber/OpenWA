@@ -329,7 +329,9 @@ public final class OpenApiSchemas {
         String name,
         Map<String, Object> config,
         String proxyUrl,
-        String proxyType
+        String proxyType,
+        String engine,
+        MetaCloudCredentialsDto metaCloud
     ) {}
 
     public record CreateTemplateDto(
@@ -577,6 +579,12 @@ public final class OpenApiSchemas {
     public record MessageResponseDto(
         String messageId,
         Double timestamp
+    ) {}
+
+    public record MetaCloudCredentialsDto(
+        String phoneNumberId,
+        String wabaId,
+        String accessToken
     ) {}
 
     public record MuteChannelDto(
@@ -890,7 +898,8 @@ public final class OpenApiSchemas {
         String updatedAt,
         String lastError,
         AccountRestrictionDto restriction,
-        Boolean engineLoaded
+        Boolean engineLoaded,
+        String engine
     ) {}
 
     public record SessionsOverviewResponseDto(

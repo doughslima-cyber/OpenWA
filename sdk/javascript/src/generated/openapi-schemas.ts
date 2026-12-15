@@ -462,6 +462,8 @@ export interface CreateSessionDto {
   config?: Record<string, unknown>;
   proxyUrl?: string;
   proxyType?: 'http' | 'https' | 'socks4' | 'socks5';
+  engine?: 'meta-cloud';
+  metaCloud?: MetaCloudCredentialsDto;
 }
 
 export interface CreateTemplateDto {
@@ -709,6 +711,12 @@ export interface MessageReceiptsResponseDto {
 export interface MessageResponseDto {
   messageId: string;
   timestamp: number;
+}
+
+export interface MetaCloudCredentialsDto {
+  phoneNumberId: string;
+  wabaId: string;
+  accessToken: string;
 }
 
 export interface MuteChannelDto {
@@ -1023,6 +1031,7 @@ export interface SessionResponseDto {
   lastError?: string | null;
   restriction?: AccountRestrictionDto | null;
   engineLoaded: boolean;
+  engine: string;
 }
 
 export interface SessionsOverviewResponseDto {
