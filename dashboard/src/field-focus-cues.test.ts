@@ -42,8 +42,21 @@ const FOCUS_CUES: [string, string[]][] = [
     ],
   ],
   [
+    'pages/Account.css',
+    // OpenMsg: the Account page's password fields.
+    ['.account-page .account-form input:focus'],
+  ],
+  [
     'pages/ApiKeys.css',
     ['.api-keys-page .modal-body > textarea:focus', '.api-keys-page .permission-search:focus-within'],
+  ],
+  [
+    'pages/Automations.css',
+    // OpenMsg: the autoreply rule form.
+    [
+      ".automations-page .automations-form input:not([type='checkbox']):not([type='radio']):focus",
+      '.automations-page .automations-form textarea:focus',
+    ],
   ],
   [
     'pages/Chats.css',

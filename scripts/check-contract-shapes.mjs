@@ -124,6 +124,7 @@ const MAPPINGS = {
     MessageReceiptsResponse: 'MessageReceiptsResponseDto',
     MessageRecord: 'MessageListItemDto',
     MessageResponse: 'MessageResponseDto',
+    MetaCloudCredentials: 'MetaCloudCredentialsDto',
     MuteChannelRequest: 'MuteChannelDto',
     MuteChatRequest: 'MuteChatDto',
     PairingCodeResponse: 'PairingCodeResponseDto',
@@ -250,7 +251,7 @@ const MAPPINGS = {
  * not: a floor left below its mapping let that many pairs be dropped with nothing failing.
  */
 const MINIMUM_MAPPED = {
-  'sdk/javascript/src/types.ts': 128,
+  'sdk/javascript/src/types.ts': 129,
   'dashboard/src/services/api.ts': 26,
   'sdk/python/openwa/types.py': 139,
   'sdk/go': 144,

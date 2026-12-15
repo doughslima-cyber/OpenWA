@@ -3128,6 +3128,8 @@ describe('MessageProjector + WebhookOutbox transactional atomicity (SQLite)', ()
         ],
         [AutomationRule, { sessionId, name: 'greeting', replyText: 'Hi' }],
         [PacingChatSpelling, { sessionId, written: '15550000001@c.us', filed: '15550000002@c.us' }],
+        // OpenMsg (docs/32): the Cloud API account of a meta-cloud session; a backup never carries its token.
+        [MetaCloudAccount, { sessionId, phoneNumberId: '106540352242922', wabaId: '102290129340398' }],
       ];
       for (const [entity, row] of rows) await ds.getRepository(entity).save(ds.getRepository(entity).create(row));
     };

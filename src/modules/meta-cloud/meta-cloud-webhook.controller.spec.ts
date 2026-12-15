@@ -55,6 +55,36 @@ describe('MetaCloudWebhookController', () => {
     for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
   };
 
+  describe('the verification handshake', () => {
+    const TOKEN = 'controller-spec-verify-token';
+    const prevToken = process.env.META_WEBHOOK_VERIFY_TOKEN;
+    beforeEach(() => {
+      process.env.META_WEBHOOK_VERIFY_TOKEN = TOKEN;
+    });
+    afterEach(() => {
+      if (prevToken === undefined) delete process.env.META_WEBHOOK_VERIFY_TOKEN;
+      else process.env.META_WEBHOOK_VERIFY_TOKEN = prevToken;
+    });
+    const verify = (query: Record<string, string>) => request(app.getHttpServer()).get('/meta-webhook').query(query);
+
+    it("echoes Meta's challenge as text/plain", async () => {
+      const res = await verify({ 'hub.mode': 'subscribe', 'hub.verify_token': TOKEN, 'hub.challenge': '1158201444' });
+      expect(res.status).toBe(200);
+      expect(res.headers['content-type']).toMatch(/^text\/plain/);
+      expect(res.text).toBe('1158201444');
+    });
+
+    it('refuses a wrong token, and a challenge that is not a short token, with 403 and nothing echoed', async () => {
+      const wrongToken = await verify({ 'hub.mode': 'subscribe', 'hub.verify_token': 'nope', 'hub.challenge': '1' });
+      expect(wrongToken.status).toBe(403);
+      for (const challenge of ['<script>alert(1)</script>', '', 'a'.repeat(129)]) {
+        const res = await verify({ 'hub.mode': 'subscribe', 'hub.verify_token': TOKEN, 'hub.challenge': challenge });
+        expect(res.status).toBe(403);
+        expect(res.text).not.toContain('<script>');
+      }
+    });
+  });
+
   it('C53 with META_APP_SECRET unset answers 503 twice and logs the cause exactly once', async () => {
     delete process.env.META_APP_SECRET;
     const controller = app.get(MetaCloudWebhookController);

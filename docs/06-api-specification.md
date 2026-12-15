@@ -8120,7 +8120,7 @@ Meta's verification handshake. With `hub.mode=subscribe` and a `hub.verify_token
 
 **Query parameters:** `hub.mode`, `hub.verify_token`, `hub.challenge`
 
-**Errors:** `403` `hub.mode` is not `subscribe`, the token differs, or `META_WEBHOOK_VERIFY_TOKEN` is unset · `404` `META_CLOUD_ENABLED` is not `true`
+**Errors:** `403` `hub.mode` is not `subscribe`, the token differs, `META_WEBHOOK_VERIFY_TOKEN` is unset, or `hub.challenge` is not a token of up to 128 letters, digits, `_` or `-` · `404` `META_CLOUD_ENABLED` is not `true`
 
 #### POST /api/meta-webhook
 

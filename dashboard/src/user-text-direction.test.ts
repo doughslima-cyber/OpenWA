@@ -153,8 +153,14 @@ const NOT_TYPED_TEXT = new Set([
 /** A field whose type is an expression: the types it can take, and why it is one field. Keyed by file and expression. */
 const COMPUTED_TYPE = new Map<string, { types: readonly string[]; why: string }>([
   [
-    "pages/Login.tsx: showKey ? 'text' : 'password'",
-    { types: ['text', 'password'], why: 'the API key, readable while it is shown' },
+    // OpenMsg: the sign-in form asks a password, not an API key.
+    "pages/Login.tsx: showPassword ? 'text' : 'password'",
+    { types: ['text', 'password'], why: 'the password, readable while it is shown' },
+  ],
+  [
+    // OpenMsg (docs/32): a Cloud API credential field, the token masked.
+    'components/sessions/MetaCloudFields.tsx: type',
+    { types: ['text', 'password'], why: 'a Cloud API credential: the ids as text, the access token as a password' },
   ],
   [
     'pages/Plugins.tsx: inputType',

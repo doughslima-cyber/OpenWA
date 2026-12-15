@@ -5445,7 +5445,7 @@
             "description": "`hub.challenge`, as `text/plain`"
           },
           "403": {
-            "description": "`hub.mode` is not `subscribe`, the token differs, or META_WEBHOOK_VERIFY_TOKEN is unset"
+            "description": "`hub.mode` is not `subscribe`, the token differs, META_WEBHOOK_VERIFY_TOKEN is unset, or `hub.challenge` is not a token of up to 128 letters, digits, `_` or `-`"
           },
           "404": {
             "description": "META_CLOUD_ENABLED is not `true`: Cloud API sessions are switched off"
