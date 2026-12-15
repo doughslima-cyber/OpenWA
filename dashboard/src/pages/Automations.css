@@ -48,160 +48,44 @@
   min-width: 240px;
 }
 
-/* AI account card */
-.automations-page .automations-ai-card {
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
-  margin-bottom: 1.5rem;
-  padding: 1rem 1.25rem;
-  border: 1px solid var(--border);
-  border-inline-start: 4px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-white);
-  box-shadow: var(--shadow-sm);
-}
-
-.automations-page .automations-ai-card.ok {
-  border-inline-start-color: var(--success);
-}
-
-.automations-page .automations-ai-card.warn {
-  border-inline-start-color: var(--warning);
-}
-
-.automations-page .automations-ai-main {
-  display: flex;
-  align-items: flex-start;
-  gap: 1rem;
-}
-
-.automations-page .automations-ai-icon {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 40px;
-  height: 40px;
-  border-radius: 8px;
-  background: var(--primary-soft);
-  color: var(--primary-text);
-}
-
-.automations-page .automations-ai-card.ok .automations-ai-icon {
-  color: var(--success-text);
-}
-
-.automations-page .automations-ai-text {
-  flex: 1;
-  min-width: 0;
-}
-
-.automations-page .automations-ai-text h2 {
-  margin: 0;
-  color: var(--text-secondary);
-  font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-}
-
-.automations-page .automations-ai-heading {
-  margin: 0.25rem 0 0;
-  color: var(--text-primary);
-  font-size: 0.9375rem;
-  font-weight: 600;
-  overflow-wrap: anywhere;
-}
-
-.automations-page .automations-ai-hint {
+/* AI notice: AI rules cannot answer right now */
+.automations-page .automations-notice {
   display: flex;
   align-items: center;
-  gap: 0.375rem;
-  margin: 0.25rem 0 0;
-  color: var(--text-muted);
-  font-size: 0.8125rem;
-}
-
-.automations-page .automations-ai-error {
-  display: flex;
-  align-items: center;
-  gap: 0.375rem;
-  margin: 0.375rem 0 0;
-  color: var(--error);
-  font-size: 0.8125rem;
-}
-
-.automations-page .automations-ai-actions {
-  display: flex;
-  flex-shrink: 0;
-  gap: 0.5rem;
-}
-
-.automations-page .automations-ai-connect {
-  padding: 1rem;
-  border: 1px dashed var(--border);
-  border-radius: 8px;
-  background: var(--bg-light);
-}
-
-.automations-page .automations-ai-connect h3 {
-  margin: 0 0 0.5rem;
-  font-size: 0.875rem;
-}
-
-.automations-page .automations-ai-connect ol {
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  margin: 0 0 0.5rem;
-  padding-inline-start: 1.25rem;
-  font-size: 0.875rem;
-}
-
-.automations-page .automations-ai-connect li {
-  overflow-wrap: anywhere;
-}
-
-.automations-page .automations-ai-connect a {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  color: var(--primary-text);
-}
-
-.automations-page .automations-ai-code {
-  padding: 0.125rem 0.5rem;
-  border-radius: 4px;
-  background: var(--bg-white);
-  color: var(--text-primary);
-  font-size: 1rem;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-}
-
-.automations-page .automations-ai-connect .icon-btn {
-  margin-inline-start: 0.25rem;
-  vertical-align: middle;
-}
-
-.automations-page .automations-ai-settings {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
   gap: 0.75rem;
+  margin-bottom: 1.25rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--warning) 10%, transparent);
+  color: var(--warning-text);
 }
 
-.automations-page .automations-ai-settings .form-group {
-  min-width: 200px;
+.automations-page .automations-notice svg {
+  flex-shrink: 0;
+}
+
+.automations-page .automations-notice p {
+  flex: 1;
   margin: 0;
+  color: var(--text-primary);
+  font-size: 0.875rem;
 }
 
-/* Rules workspace */
+.automations-page .automations-notice a {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.375rem;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+/* Rules workspace: rule list on the left, editor on the right */
 .automations-page .automations-workspace {
   display: grid;
-  grid-template-columns: minmax(260px, 360px) minmax(0, 1fr);
-  min-height: calc(100vh - 320px);
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  min-height: calc(100vh - 220px);
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--bg-white);
@@ -223,8 +107,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
-  min-height: 74px;
-  padding: 1rem;
+  min-height: 72px;
+  padding: 1rem 1.25rem;
   border-bottom: 1px solid var(--border);
 }
 
@@ -238,11 +122,19 @@
   text-transform: uppercase;
 }
 
-.automations-page .automations-library-header span {
+.automations-page .automations-library-header span,
+.automations-page .automations-editor-header span {
   display: block;
   margin-top: 0.25rem;
   color: var(--text-muted);
   font-size: 0.8125rem;
+}
+
+.automations-page .automations-editor-header span {
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .automations-page .automations-new-btn {
@@ -254,7 +146,7 @@
 
 .automations-page .automations-order-hint {
   margin: 0;
-  padding: 0.75rem 1rem 0;
+  padding: 0.75rem 1.25rem 0;
   color: var(--text-muted);
   font-size: 0.75rem;
 }
@@ -263,8 +155,8 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 0.25rem;
-  padding: 0.75rem 0.5rem 1rem;
+  gap: 0.375rem;
+  padding: 0.75rem;
   overflow-y: auto;
 }
 
@@ -272,30 +164,36 @@
   display: flex;
   align-items: center;
   gap: 0.5rem;
+  padding-inline-end: 0.75rem;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.automations-page .automations-rule-row:hover {
+  background: var(--bg-white);
+}
+
+.automations-page .automations-rule-row.selected {
+  border-color: var(--primary);
+  background: var(--bg-white);
+  box-shadow: var(--shadow-sm);
 }
 
 .automations-page .automations-rule-item {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 0.375rem;
   min-width: 0;
   padding: 0.75rem;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 0;
   background: transparent;
   color: inherit;
   text-align: start;
   cursor: pointer;
-}
-
-.automations-page .automations-rule-item:hover {
-  background: var(--bg-white);
-}
-
-.automations-page .automations-rule-item.selected {
-  border-color: var(--primary);
-  background: var(--bg-white);
 }
 
 .automations-page .automations-rule-title {
@@ -303,9 +201,13 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 0.375rem;
+}
+
+.automations-page .automations-rule-name {
   color: var(--text-primary);
   font-size: 0.875rem;
   font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .automations-page .automations-rule-body {
@@ -313,6 +215,7 @@
   overflow: hidden;
   color: var(--text-muted);
   font-size: 0.8125rem;
+  line-height: 1.45;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
 }
@@ -323,7 +226,7 @@
   gap: 0.25rem;
   padding: 0.0625rem 0.5rem;
   border-radius: 999px;
-  background: var(--bg-light);
+  background: var(--bg-white);
   color: var(--text-secondary);
   font-size: 0.6875rem;
   font-weight: 600;
@@ -338,24 +241,29 @@
   border: 1px solid var(--border);
 }
 
-/* Toggle switch */
+/* Toggle switch, in the rule list and in the editor */
 .automations-page .automations-switch {
   position: relative;
+  display: inline-block;
   flex-shrink: 0;
   width: 36px;
   height: 20px;
-  margin-inline-end: 0.25rem;
   cursor: pointer;
 }
 
 .automations-page .automations-switch input {
   position: absolute;
   inset: 0;
+  z-index: 1;
   width: 100%;
   height: 100%;
   margin: 0;
   opacity: 0;
   cursor: pointer;
+}
+
+.automations-page .automations-switch input:disabled {
+  cursor: default;
 }
 
 .automations-page .automations-switch span {
@@ -375,6 +283,7 @@
   height: 16px;
   border-radius: 50%;
   background: var(--bg-white);
+  box-shadow: var(--shadow-sm);
   content: '';
   transition: transform 0.15s ease;
 }
@@ -408,27 +317,114 @@
 
 .automations-page .automations-form {
   display: flex;
+  flex: 1;
   flex-direction: column;
-  gap: 1rem;
-  max-width: 760px;
-  padding: 1.25rem;
+  gap: 1.75rem;
+  width: 100%;
+  max-width: 820px;
+  padding: 1.5rem 1.25rem;
+  overflow-y: auto;
+}
+
+.automations-page .automations-section {
+  display: flex;
+  flex-direction: column;
+  gap: 1.125rem;
+}
+
+.automations-page .automations-section h3 {
+  margin: 0;
+  padding-bottom: 0.625rem;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
 }
 
 .automations-page .automations-form .form-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
   margin: 0;
 }
 
-.automations-page .automations-form small {
-  display: block;
-  margin-top: 0.375rem;
-  color: var(--text-muted);
-  font-size: 0.75rem;
+.automations-page .automations-form .form-group > label,
+.automations-page .automations-mode legend {
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 700;
 }
 
-.automations-page .automations-mode {
+.automations-page .automations-form input:not([type='checkbox']):not([type='radio']),
+.automations-page .automations-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-light);
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.automations-page .automations-form input:not([type='checkbox']):not([type='radio']) {
+  padding: 0.75rem 0.875rem;
+}
+
+.automations-page .automations-form textarea {
+  min-height: 88px;
+  padding: 0.75rem 0.875rem;
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.automations-page .automations-form input:not([type='checkbox']):not([type='radio']):focus,
+.automations-page .automations-form textarea:focus {
+  outline: none;
+  border-color: var(--primary);
+  background: var(--bg-white);
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.automations-page .automations-form input:disabled,
+.automations-page .automations-form textarea:disabled {
+  cursor: not-allowed;
+  opacity: 0.75;
+}
+
+.automations-page .automations-form small {
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  line-height: 1.45;
+}
+
+.automations-page .automations-field-meta {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.automations-page .automations-counter {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.automations-page .automations-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 240px);
+  gap: 1rem;
+  align-items: start;
+}
+
+/* Reply mode: two option cards */
+.automations-page .automations-mode {
+  min-width: 0;
   margin: 0;
   padding: 0;
   border: 0;
@@ -437,51 +433,100 @@
 .automations-page .automations-mode legend {
   margin-bottom: 0.5rem;
   padding: 0;
-  color: var(--text-secondary);
-  font-size: 0.875rem;
-  font-weight: 500;
 }
 
-.automations-page .automations-mode label {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.5rem 0.875rem;
-  border: 1px solid var(--border);
+.automations-page .automations-mode-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.automations-page .automations-mode-options label {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  padding: 0.875rem 1rem;
+  border: 1.5px solid var(--border);
   border-radius: 8px;
   background: var(--bg-white);
-  color: var(--text-secondary);
-  font-size: 0.875rem;
   cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
 }
 
-.automations-page .automations-mode label.checked {
+.automations-page .automations-mode-options label:hover {
+  border-color: var(--text-muted);
+}
+
+.automations-page .automations-mode-options label.checked {
   border-color: var(--primary);
-  background: var(--primary-soft);
-  color: var(--primary-text);
+  background: color-mix(in srgb, var(--primary) 5%, transparent);
 }
 
-.automations-page .automations-mode input {
+.automations-page .automations-mode-options label:focus-within {
+  box-shadow: 0 0 0 3px var(--primary-soft);
+}
+
+.automations-page .automations-mode-options input {
   position: absolute;
   opacity: 0;
   pointer-events: none;
 }
 
-.automations-page .automations-mode label:focus-within {
-  box-shadow: 0 0 0 3px var(--primary-soft);
+.automations-page .automations-mode-icon {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: var(--bg-light);
+  color: var(--text-secondary);
 }
 
-.automations-page .automations-check {
+.automations-page .automations-mode-options label.checked .automations-mode-icon {
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+
+.automations-page .automations-mode-text {
   display: flex;
-  align-items: center;
-  gap: 0.5rem;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.automations-page .automations-mode-text strong {
   color: var(--text-primary);
   font-size: 0.875rem;
-  cursor: pointer;
 }
 
-.automations-page .automations-cooldown input {
-  max-width: 160px;
+/* Toggle rows (groups, rule enabled) */
+.automations-page .automations-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.automations-page .automations-toggle-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.125rem;
+  min-width: 0;
+}
+
+.automations-page .automations-toggle-text label {
+  color: var(--text-primary);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .automations-page .automations-advanced {
@@ -489,16 +534,24 @@
   align-items: flex-start;
   gap: 0.5rem;
   margin: 0;
-  padding: 0.75rem;
+  padding: 0.75rem 1rem;
   border-radius: 8px;
   background: var(--bg-light);
   color: var(--text-secondary);
   font-size: 0.8125rem;
 }
 
+.automations-page .automations-advanced svg,
+.automations-page .automations-form-error svg {
+  flex-shrink: 0;
+}
+
 .automations-page .automations-form-error {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
   margin: 0;
-  color: var(--error);
+  color: var(--error-text);
   font-size: 0.875rem;
 }
 
@@ -506,6 +559,9 @@
   display: flex;
   justify-content: flex-end;
   gap: 0.75rem;
+  padding: 1rem 1.25rem;
+  border-top: 1px solid var(--border);
+  background: var(--bg-light);
 }
 
 @media (max-width: 900px) {
@@ -522,7 +578,14 @@
     border-bottom: 1px solid var(--border);
   }
 
-  .automations-page .automations-ai-main {
+  .automations-page .automations-notice {
     flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 600px) {
+  .automations-page .automations-mode-options,
+  .automations-page .automations-row {
+    grid-template-columns: 1fr;
   }
 }

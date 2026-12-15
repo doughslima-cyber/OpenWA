@@ -299,8 +299,10 @@ avançadas, e salvar pelo painel as mantém.
 
 As respostas vêm do **gateway de IA** (`codex-gateway/`, contêiner `openwa-codex-gateway`), que roda o Codex CLI
 logado numa conta ChatGPT. Ele veio do gateway do Trilho DT; o [README](codex-gateway/README.md) explica como ele
-funciona e como se protege. O cartão **Conta de IA**, no alto da página, mostra a conta conectada, o modelo e a
-última falha. Só um admin conecta, troca o modelo ou desconecta:
+funciona e como se protege. A conta fica no cartão **Conta de IA** da página **Infraestrutura** (menu Administração),
+que mostra a conta conectada, o plano, o modelo e a última falha. Como a página, o cartão é só de admin: ali se conecta,
+troca o modelo ou desconecta. Em **Respostas automáticas**, um aviso no alto avisa quando as regras com IA não podem
+responder (sem gateway, gateway fora do ar ou nenhuma conta conectada) e, para um admin, leva à Infraestrutura:
 
 1. **Conectar conta ChatGPT** mostra um link de `auth.openai.com` e um código que vale 15 minutos.
 2. A pessoa abre o link, entra com a conta ChatGPT e digita o código. A senha nunca passa pelo OpenMsg.
@@ -390,6 +392,8 @@ O fork foi feito para gerar poucos conflitos: quase tudo o que é dele está em 
 | `dashboard/src/brand.ts`, `brand.css`, `components/BrandLogo.tsx`                                                                       |
 | `dashboard/src/pages/Users.*`, `pages/Account.*`, `services/users.ts`, `hooks/useUsers.ts`                                              |
 | `dashboard/src/pages/Campaigns.*`, `services/campaigns.ts`, `hooks/useCampaigns.ts`, `utils/{campaignRecipients,recipientTable,xlsx}.*` |
+| `dashboard/src/pages/Automations.*`, `components/AiAccountCard.*`, `services/automations.ts`, `hooks/useAutomations.ts`                 |
+| `src/modules/llm/` (inteiro), `codex-gateway/` (inteiro), `src/database/migrations/1791500000000-AddAutomationRuleAiPrompt.ts`          |
 | `src/modules/auth/users.*`, `auth-login.controller.*`, `password-hash.ts`, `entities/user*.entity.ts`, `dto/user.dto.ts`                |
 | `src/modules/campaign/` (inteiro)                                                                                                       |
 | `src/database/migrations-main/1791000000000-CreateUserTables.ts`                                                                        |
@@ -397,7 +401,7 @@ O fork foi feito para gerar poucos conflitos: quase tudo o que é dele está em 
 | `src/database/migrations/1791200000000-AddCampaignRecipientWaMessageId.ts`                                                              |
 
 Os conflitos, quando aparecerem, devem cair em arquivos do projeto original que o fork alterou pontualmente:
-`Login.tsx`, `App.tsx`, `Layout.tsx`, `auth.module.ts`, `app.module.ts`, `src/database/data-source.ts` e os
+`Login.tsx`, `App.tsx`, `Layout.tsx`, `Infrastructure.tsx` (o cartão da conta de IA), `auth.module.ts`, `app.module.ts`, `src/database/data-source.ts` e os
 specs de migração que listam as entidades, o enum de auditoria, os catálogos de tradução, as folhas de
 estilo em que o verde virou `var(--primary)`, a documentação e o `openapi.json`. Depois de resolver um merge:
 

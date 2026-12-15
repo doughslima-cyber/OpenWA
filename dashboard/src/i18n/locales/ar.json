@@ -1536,7 +1536,14 @@
         "fallback": "Write the fallback text.",
         "replyText": "Write the reply text.",
         "cooldown": "The quiet period must be a whole number from 0 to {{max}}."
-      }
+      },
+      "createHint": "Answer incoming messages automatically",
+      "sectionReply": "Reply",
+      "sectionWhen": "When to answer",
+      "modeAiDesc": "The AI writes each reply from your instructions and the chat.",
+      "modeFixedDesc": "Always sends the same message.",
+      "groupsHint": "Off: the rule answers only private chats.",
+      "enabledHint": "A rule that is off is kept but answers nothing."
     },
     "toast": {
       "created": "Rule created",
@@ -1560,12 +1567,8 @@
       "unreachableHint": "AI rules send their fallback text until it is back.",
       "notConnected": "No ChatGPT account connected",
       "notConnectedHint": "AI rules send their fallback text until an admin connects an account.",
-      "connected": "Connected as {{email}}",
-      "plan": "Plan {{plan}}",
-      "modelLine": "Model {{model}} ({{effort}})",
       "lastError": "Last failure: {{error}}",
       "retryAt": "usage resets at {{time}}",
-      "adminOnly": "Only an admin can connect or change the account.",
       "connect": "Connect ChatGPT account",
       "reconnect": "Try again",
       "disconnect": "Disconnect",
@@ -1577,7 +1580,7 @@
       "connectFailed": "The sign-in did not complete. Start again.",
       "model": "Model",
       "effort": "Reasoning effort",
-      "saveSettings": "Save",
+      "saveSettings": "Save model",
       "settingsSaved": "AI settings saved",
       "connecting": {
         "title": "Sign in to ChatGPT",
@@ -1594,7 +1597,21 @@
         "LLM_INVALID_SETTINGS": "The gateway refused this model or effort.",
         "LLM_CONNECT_NOT_FOUND": "This sign-in attempt no longer exists. Start again.",
         "generic": "AI account error: {{message}}"
-      }
+      },
+      "description": "The ChatGPT account that writes the replies of AI rules in Autoreplies.",
+      "statusConnected": "Connected",
+      "statusNotConnected": "Not connected",
+      "statusUnreachable": "Unreachable",
+      "statusOff": "Off",
+      "accountLabel": "Account",
+      "planLabel": "Plan"
+    },
+    "notice": {
+      "off": "AI replies are off on this server. AI rules send their fallback text.",
+      "unreachable": "The AI gateway is not answering. AI rules send their fallback text until it is back.",
+      "notConnected": "No ChatGPT account connected. AI rules send their fallback text until an admin connects one in Infrastructure.",
+      "notConnectedAdmin": "No ChatGPT account connected. AI rules send their fallback text until you connect one.",
+      "open": "Connect in Infrastructure"
     }
   }
 }

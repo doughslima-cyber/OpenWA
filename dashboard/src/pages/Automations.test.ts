@@ -1,10 +1,12 @@
 // Render tests for the Autoreplies page (OpenMsg), on the Templates.test.ts harness: an AI rule is
 // saved with its instructions, fallback and "not in groups" condition; conditions the form does not
-// model survive a save; and an admin connects the ChatGPT account with the device code.
+// model survive a save; and the page warns while AI rules cannot answer. The ChatGPT sign-in itself is
+// tested in components/AiAccountCard.test.ts.
 import '../test-helpers/register-hooks.ts';
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
+import { MemoryRouter } from 'react-router-dom';
 import type { QueryClient } from '@tanstack/react-query';
 import { buildConditions, readConditions } from '../utils/automationConditions.ts';
 
@@ -142,7 +144,11 @@ function renderPage(role: 'admin' | 'operator' | 'viewer'): void {
     createElement(
       reactQuery.QueryClientProvider,
       { client: queryClient },
-      createElement(RoleProvider, null, createElement(ToastProvider, null, createElement(Automations))),
+      createElement(
+        MemoryRouter,
+        null,
+        createElement(RoleProvider, null, createElement(ToastProvider, null, createElement(Automations))),
+      ),
     ),
   );
 }
@@ -168,8 +174,9 @@ test('an operator creates an AI rule with instructions, fallback, no groups and 
   renderPage('operator');
 
   await screen.findByText('No rules yet');
-  // An operator sees the account state but gets no controls for it.
-  await screen.findByText('Connected as ia@padaria.test');
+  // A connected account needs no warning, and the account controls live on the Infrastructure page.
+  await waitFor(() => assert.equal(queryClient!.getQueryState(['llm', 'status'])?.status, 'success'));
+  assert.equal(screen.queryByRole('status'), null);
   assert.equal(screen.queryByRole('button', { name: 'Disconnect' }), null);
 
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Atendimento' } });
@@ -236,31 +243,32 @@ test('saving a rule keeps the conditions the form does not model', async () => {
   assert.equal(writes[0].body?.replyText, 'Olá, VIP!');
 });
 
-test('an admin connects the ChatGPT account with the device code', async () => {
-  const { screen, fireEvent, waitFor } = rtl;
+test('an admin is told to connect the account and gets a link to Infrastructure', async () => {
   renderPage('admin');
-
-  fireEvent.click(await screen.findByRole('button', { name: 'Connect ChatGPT account' }));
-  await screen.findByText('ABCD-1234');
-  const link = screen.getByRole('link', { name: /auth\.openai\.com/ });
-  assert.equal(link.getAttribute('rel'), 'noopener noreferrer');
-
-  attemptStatus = 'connected';
-  await waitFor(() => screen.getByText('Connected as ia@padaria.test'), { timeout: 10_000 });
-  assert.equal(screen.queryByText('ABCD-1234'), null);
+  await rtl.screen.findByText(/until you connect one/);
+  const link = rtl.screen.getByRole('link', { name: /Connect in Infrastructure/ });
+  assert.equal(link.getAttribute('href'), '/infrastructure');
+  // The sign-in itself is no longer on this page.
+  assert.equal(rtl.screen.queryByRole('button', { name: 'Connect ChatGPT account' }), null);
 });
 
-test('without a gateway the card says AI replies are off and offers no connect', async () => {
+test('an operator is told an admin connects the account, with no link to a page it cannot open', async () => {
+  renderPage('operator');
+  await rtl.screen.findByText(/until an admin connects one in Infrastructure/);
+  assert.equal(rtl.screen.queryByRole('link', { name: /Infrastructure/ }), null);
+});
+
+test('without a gateway the page says AI replies are off and links nowhere', async () => {
   llmStatus = { ...baseStatus, configured: false, reachable: false };
   renderPage('admin');
-  await rtl.screen.findByText('AI replies are off');
-  assert.equal(rtl.screen.queryByRole('button', { name: 'Connect ChatGPT account' }), null);
+  await rtl.screen.findByText(/AI replies are off on this server/);
+  assert.equal(rtl.screen.queryByRole('link', { name: /Infrastructure/ }), null);
 });
 
 test('a viewer sees the rules read-only and no AI account card', async () => {
   renderPage('viewer');
   await rtl.screen.findByText('No rules yet');
-  assert.equal(rtl.screen.queryByText('AI account'), null);
+  assert.equal(rtl.screen.queryByRole('status'), null);
   assert.equal(rtl.screen.queryByRole('button', { name: 'Create rule' }), null);
   rtl.screen.getByRole('button', { name: 'View only' });
 });
