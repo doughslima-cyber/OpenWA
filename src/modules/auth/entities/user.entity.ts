@@ -1,5 +1,6 @@
 import { Entity, Column, PrimaryGeneratedColumn, CreateDateColumn, UpdateDateColumn, Index } from 'typeorm';
 import { ApiKeyRole } from './api-key.entity';
+import { mainDateColumnType } from '../../../common/utils/column-types';
 
 /**
  * A dashboard user who signs in with email and password. Signing in mints an expiring API key with
@@ -32,7 +33,8 @@ export class User {
   @Column({ type: 'boolean', default: false })
   mustChangePassword!: boolean;
 
-  @Column({ type: 'datetime', nullable: true })
+  // `timestamp` on a PostgreSQL main database, `datetime` on SQLite, as on the upstream main entities.
+  @Column({ type: mainDateColumnType(), nullable: true })
   lastLoginAt!: Date | null;
 
   @CreateDateColumn()

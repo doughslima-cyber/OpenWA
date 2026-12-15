@@ -10,7 +10,7 @@ import { NumberCheckProvider } from './components/NumberCheckProvider';
 import { useRole } from './hooks/useRole';
 import { RoleProvider } from './components/RoleProvider';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { authApi } from './services/api';
+import { authApi, LOGOUT_TIMEOUT_MS } from './services/api';
 import type { LoginSessionResult } from './pages/Login';
 import {
   broadcastAuthEvent,
@@ -136,9 +136,9 @@ function AppContent() {
     setLogoutIncomplete(false);
     clearLocalSession();
     broadcastAuthEvent({ type: 'logout' });
-    // OpenMsg: a sign-in key is deleted on the gateway; any other key is left alone by /auth/logout.
-    await signOut();
-    const result = await authApi.deleteSession();
+    // OpenMsg: a sign-in key is deleted on the gateway; any other key is left alone by /auth/logout. It runs
+    // inside deleteSession, so a sign-in started meanwhile waits for both requests.
+    const result = await authApi.deleteSession({ beforeDelete: () => signOut({ timeoutMs: LOGOUT_TIMEOUT_MS }) });
     if (authGenRef.current !== gen) return;
     if (!result.ok) {
       setLogoutIncomplete(true);

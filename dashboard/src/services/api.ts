@@ -1091,13 +1091,16 @@ function isTransientDeleteFailure(result: DeleteSessionResult): boolean {
 }
 
 let pendingLogout: Promise<void> = Promise.resolve();
+// OpenMsg: how long a sign-in waits for it. A logout with a `beforeDelete` step (the fork's sign-out) has two
+// bounded steps, so it gets both budgets.
+let pendingLogoutWaitMs = LOGOUT_TIMEOUT_MS;
 
 export const authApi = {
   createSession: async (apiKey: string, options?: { logoutWaitMs?: number; timeoutMs?: number }) => {
     // Wait for any in-flight logout DELETE (bounded so a hung network cannot block sign-in forever)
     // so a slow Set-Cookie Max-Age=0 response cannot clear the freshly created session cookie on
     // rapid logout-then-relogin.
-    await waitWithDeadline(pendingLogout, options?.logoutWaitMs ?? LOGOUT_TIMEOUT_MS);
+    await waitWithDeadline(pendingLogout, options?.logoutWaitMs ?? pendingLogoutWaitMs);
     return fetch(`${API_BASE_URL}/auth/session`, {
       method: 'POST',
       credentials: 'include',
@@ -1118,11 +1121,23 @@ export const authApi = {
         [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
       },
     }),
-  deleteSession: (options?: { timeoutMs?: number; retryDelayMs?: number }): Promise<DeleteSessionResult> => {
+  deleteSession: (options?: {
+    timeoutMs?: number;
+    retryDelayMs?: number;
+    beforeDelete?: () => Promise<void>;
+  }): Promise<DeleteSessionResult> => {
     const timeoutMs = options?.timeoutMs ?? LOGOUT_TIMEOUT_MS;
     const retryDelayMs = options?.retryDelayMs ?? LOGOUT_RETRY_DELAY_MS;
-    const deadline = Date.now() + timeoutMs;
-    const first = attemptDeleteSession(timeoutMs);
+    let deadline = Date.now() + timeoutMs;
+    // OpenMsg: `beforeDelete` (POST /auth/logout, which needs the cookie) runs first, bounded, inside the logout a
+    // new sign-in waits for; otherwise a sign-in during it would have its fresh cookie revoked by the DELETE.
+    const before = options?.beforeDelete;
+    const first = before
+      ? waitWithDeadline(before(), timeoutMs).then(() => {
+          deadline = Date.now() + timeoutMs;
+          return attemptDeleteSession(timeoutMs);
+        })
+      : attemptDeleteSession(timeoutMs);
     const run = (async (): Promise<DeleteSessionResult> => {
       const result = await first;
       if (!isTransientDeleteFailure(result)) return result;
@@ -1139,6 +1154,7 @@ export const authApi = {
       () => undefined,
       () => undefined,
     );
+    pendingLogoutWaitMs = before ? LOGOUT_TIMEOUT_MS + timeoutMs : LOGOUT_TIMEOUT_MS;
     return run;
   },
 };
