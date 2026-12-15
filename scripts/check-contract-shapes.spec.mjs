@@ -712,17 +712,26 @@ test('unexposedResources reads the README paragraph as written and refuses a REA
     [
       'audit',
       'auth/api-keys',
+      // OpenMsg: the fork's sign-in, campaigns, AI account, users and Cloud API routes (sdk/README.md).
+      'auth/login',
+      'auth/logout',
+      'auth/me',
       'auth/session',
       'automation',
+      'campaigns',
       'docker',
       'infra',
       'ingress',
       'integration',
+      'llm',
       'mcp',
+      'meta',
+      'meta-webhook',
       'metrics',
       'plugins',
       'settings',
       'stats',
+      'users',
     ],
   );
   assert.ok(!real.has('docs/18-sdk-design.md'));
@@ -808,6 +817,8 @@ function runGateOnCopy({
       JSON.stringify(contract(JSON.parse(read('openapi.json'))), null, lineEnding === '\n' ? 0 : 2),
     );
     write(['dashboard', 'src', 'services', 'api.ts'], dashboardTypes(read('dashboard', 'src', 'services', 'api.ts')));
+    // OpenMsg: the gate reads the dashboard's Cloud API types beside api.ts (COMPANION_FILES).
+    write(['dashboard', 'src', 'services', 'metaCloud.ts'], read('dashboard', 'src', 'services', 'metaCloud.ts'));
     const run = spawnSync(process.execPath, [join(dir, 'scripts', 'check-contract-shapes.mjs')], { encoding: 'utf8' });
     return { status: run.status, output: run.stdout + run.stderr };
   } finally {
