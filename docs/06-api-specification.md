@@ -6957,6 +6957,15 @@ autoreply-vs-autoreply exchange with another bot, it does not terminate one — 
 `cooldownSeconds: 0` removes that bound entirely, so disable it only for rules whose conditions
 cannot match another bot's replies. The cooldown state is in-process: it resets on restart.
 
+**AI replies (OpenMsg).** A rule with `aiPrompt` answers with text the AI generates from those
+instructions and the chat's last 20 messages (see 6.4.21), instead of its fixed `replyText`.
+`replyText` is then the fallback, sent when the AI gateway is not configured, the ChatGPT account is
+not connected or out of quota, the generation fails, or no answer arrives within 90 seconds. Generations
+for one rule and chat never overlap: messages that arrive while one runs get one follow-up answer, read
+from the fresh history. At most 4 generations run at once across the deployment. Matching, cooldown
+and loop safety are the same as for a fixed reply; a rule meant to hold a conversation usually wants a
+short cooldown (or `0`) and an `isGroup is false` condition.
+
 #### POST /api/sessions/:sessionId/automation-rules
 
 Create a rule. **Auth:** API key (OPERATOR)
@@ -6966,7 +6975,8 @@ Create a rule. **Auth:** API key (OPERATOR)
 | Field           | Type    | Required | Description                                                                                 |
 | --------------- | ------- | -------- | ------------------------------------------------------------------------------------------- |
 | name            | string  | yes      | Display name, max 100 chars.                                                                |
-| replyText       | string  | yes      | Reply content, max 4096 chars (the send-text limit).                                        |
+| replyText       | string  | yes      | Reply content, max 4096 chars (the send-text limit). With `aiPrompt`, the fallback text.    |
+| aiPrompt        | string  | no       | OpenMsg: AI instructions, max 4000 chars. Null, omitted or blank = fixed `replyText`.       |
 | conditions      | object  | no       | Webhook-filter conditions (`message` family). Omitted = match all (see above for channels). |
 | cooldownSeconds | number  | no       | Per-chat quiet period, 0–86400. Default `60`.                                               |
 | enabled         | boolean | no       | Default `true`.                                                                             |
@@ -6981,6 +6991,7 @@ Create a rule. **Auth:** API key (OPERATOR)
   "enabled": true,
   "conditions": { "conditions": [{ "field": "body", "operator": "contains", "value": "price" }] },
   "replyText": "Thanks for reaching out — we reply within the hour.",
+  "aiPrompt": null,
   "cooldownSeconds": 60,
   "createdAt": "2026-08-04T10:00:00.000Z",
   "updatedAt": "2026-08-04T10:00:00.000Z"
@@ -7505,6 +7516,131 @@ Meta's verification handshake. With `hub.mode=subscribe` and a `hub.verify_token
 Meta's event delivery: the `whatsapp_business_account` envelope, each `entry[].changes[]` carrying one `field`. The answer is an empty `200`, sent before any event is processed, unless the body names a number that is not live here (below). Each `messages` change goes to the `meta-cloud` session live in this process whose number is the change's `metadata.phone_number_id`: inbound messages become `message.received` (a reaction `message.reaction`, an `interactive` or `button` reply carries `button: { id, text }`, a message Meta could not deliver arrives as `type: "unknown"` with `metadata: { reason, errors }`), media is downloaded through Graph under `MEDIA_DOWNLOAD_MAX_BYTES`, and `statuses[]` become `message.ack` (a `failed` status also `message.failed`, both with Meta's `errorCode`). Other fields (`account_update`, template and quality updates) are accepted and ignored. A change for a number with no Cloud API account on this gateway is accepted, logged and dropped, as is a duplicate delivery, so Meta never retries it. A body whose `messages` changes name a number that has an account but no session live in this process (the gateway is restarting, or the session is not started yet) is refused with `503` and nothing in it is processed, not even the changes for live numbers: Meta delivers the whole body again later, and once the session is `READY` it is accepted. Inbound messages are deduplicated by `wamid`, so a redelivery never yields a second `message.received`.
 
 **Errors:** `401` `X-Hub-Signature-256` missing, or not the HMAC of the body under `META_APP_SECRET` · `404` `META_CLOUD_ENABLED` is not `true` · `503` `META_APP_SECRET` is unset, so no delivery can be verified (logged once per process), or the body names a number whose Cloud API session is not live in this process, or the lookup of the stored Cloud API numbers fails (logged once per refused delivery); in both cases nothing in the body is processed and Meta retries it
+
+### 6.4.21 AI account (OpenMsg)
+
+The ChatGPT account behind AI autoreplies (`LlmController`, `@Controller('llm')`; an OpenMsg fork
+resource, not exposed in the SDKs: connecting an account is an admin action done from the dashboard).
+The account lives in the `codex-gateway` service (Compose profile `ai`, see `codex-gateway/README.md`),
+which runs the Codex CLI signed in to it. `openwa-api` reaches it at `CODEX_GATEWAY_URL` with
+`CODEX_GATEWAY_TOKEN`; while either is blank the AI is off, `GET /api/llm/status` says so, every other
+route answers `503`, and AI rules send their fallback text. One account serves the whole deployment,
+so every route refuses a key restricted to specific sessions (`@RequireUnscopedKey`).
+
+Connecting uses OpenAI's device sign-in: `POST /api/llm/connect` returns a link on
+`auth.openai.com` and a one-time code (valid 15 minutes). The person opens the link, signs in with the
+ChatGPT account and types the code; the password never reaches OpenMsg. The gateway stores the
+credential encrypted (`CODEX_AUTH_KEY`) and renews its tokens.
+
+#### GET /api/llm/status
+
+Where the AI stands. Never fails on the gateway's account: an unreachable gateway is `reachable: false`.
+
+**Auth:** API key (OPERATOR) that is not restricted to specific sessions
+
+**Response** `200`
+
+```json
+{
+  "configured": true,
+  "reachable": true,
+  "connected": true,
+  "account": { "email": "ai@example.com", "plan": "plus" },
+  "model": "gpt-5.6-luna",
+  "effort": "low",
+  "lastUse": "2026-12-15T10:00:00.000Z",
+  "lastError": null,
+  "retryAt": null
+}
+```
+
+`lastError` is the gateway's fixed reason for the last failed generation (for example the account
+quota), never conversation text, and `null` after a success. `retryAt` is when the quota resets, as
+the gateway reported it.
+
+**Errors:** `401` missing/invalid key · `403` key role below OPERATOR, or the key is restricted to specific sessions
+
+#### POST /api/llm/connect
+
+Start connecting a ChatGPT account. A new attempt cancels one still pending. Audited as
+`ai_account_connect_started`.
+
+**Auth:** API key (ADMIN) that is not restricted to specific sessions
+
+**Response** `201`
+
+```json
+{
+  "id": "login-1765792800000",
+  "status": "pending",
+  "verificationUrl": "https://auth.openai.com/codex/device",
+  "userCode": "7QVV-A2OUH",
+  "expiresAt": "2026-12-15T10:15:00.000Z",
+  "account": null
+}
+```
+
+`verificationUrl` is passed on only when it is on `auth.openai.com`, otherwise `null`.
+
+**Errors:** `401` missing/invalid key · `403` key role below ADMIN, or the key is restricted to specific sessions · `502` the gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`) · `503` the AI gateway is not configured (`LLM_NOT_CONFIGURED`)
+
+#### GET /api/llm/connect/:attemptId
+
+Poll a sign-in attempt. `status` moves from `pending` to `connected` (with `account`), `failed`,
+`expired` or `cancelled`.
+
+**Auth:** API key (ADMIN) that is not restricted to specific sessions · **Response** `200` — the shape above
+
+**Errors:** `401` missing/invalid key · `403` key role below ADMIN, or the key is restricted to specific sessions · `404` no such attempt, a newer one replaced it (`LLM_CONNECT_NOT_FOUND`) · `502` the gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`) · `503` the AI gateway is not configured (`LLM_NOT_CONFIGURED`)
+
+#### DELETE /api/llm/connect
+
+Disconnect the account. AI rules send their fallback text until one is connected again; the chosen
+model and effort are kept. Audited as `ai_account_disconnected`.
+
+**Auth:** API key (ADMIN) that is not restricted to specific sessions · **Response** `204`
+
+**Errors:** `401` missing/invalid key · `403` key role below ADMIN, or the key is restricted to specific sessions · `502` the gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`) · `503` the AI gateway is not configured (`LLM_NOT_CONFIGURED`)
+
+#### GET /api/llm/models
+
+The models the connected account offers, with the reasoning efforts each accepts. Empty while no
+account is connected.
+
+**Auth:** API key (ADMIN) that is not restricted to specific sessions
+
+**Response** `200`
+
+```json
+[
+  {
+    "slug": "gpt-5.6-luna",
+    "name": "GPT-5.6-Luna",
+    "description": "",
+    "efforts": ["low", "medium"],
+    "defaultEffort": "medium"
+  }
+]
+```
+
+**Errors:** `401` missing/invalid key · `403` key role below ADMIN, or the key is restricted to specific sessions · `502` the gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`) · `503` the AI gateway is not configured (`LLM_NOT_CONFIGURED`)
+
+#### PUT /api/llm/settings
+
+Choose the model and reasoning effort for the next generations. Audited as `ai_settings_updated`.
+
+**Auth:** API key (ADMIN) that is not restricted to specific sessions
+
+**Request body**
+
+| Field  | Type   | Required | Description                                   |
+| ------ | ------ | -------- | --------------------------------------------- |
+| model  | string | yes      | A `slug` from `GET /api/llm/models`.          |
+| effort | string | yes      | One of that model's `efforts`, such as `low`. |
+
+**Response** `200` — `{ "model": "gpt-5.6-luna", "effort": "low" }`
+
+**Errors:** `400` validation, or the account does not offer this model or effort (`LLM_INVALID_SETTINGS`) · `401` missing/invalid key · `403` key role below ADMIN, or the key is restricted to specific sessions · `502` the gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`) · `503` the AI gateway is not configured (`LLM_NOT_CONFIGURED`)
 
 ## 6.5 Real-time API (WebSocket)
 

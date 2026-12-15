@@ -84,6 +84,11 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'META_CLOUD_MAX_RPS',
   'META_WEBHOOK_VERIFY_TOKEN',
   'META_APP_SECRET',
+  // OpenMsg: AI autoreplies through the codex-gateway service, blank-forwarded the same way.
+  'CODEX_GATEWAY_URL',
+  'CODEX_GATEWAY_TOKEN',
+  // The AI gateway container's credential key (forwarded blank to codex-gateway, never read by the API).
+  'CODEX_AUTH_KEY',
   // Server-side media conversion, same arrangement.
   'MEDIA_CONVERSION_ENABLED',
   'FFMPEG_PATH',

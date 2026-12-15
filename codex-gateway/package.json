@@ -1,0 +1,16 @@
+{
+  "name": "openmsg-codex-gateway",
+  "private": true,
+  "type": "module",
+  "description": "Gateway de IA do OpenMsg: respostas pela conta ChatGPT conectada ao Codex, no contrato de tarefa do Hermes.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@openai/codex": "0.154.0"
+  }
+}

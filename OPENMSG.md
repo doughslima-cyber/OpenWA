@@ -1,24 +1,25 @@
 # OpenMsg
 
 O OpenMsg é um fork do [OpenWA](https://github.com/rmyndharis/OpenWA), um gateway de API para WhatsApp de código
-aberto (licença MIT). O fork mantém o gateway do projeto original e acrescenta três coisas: uma marca própria, o
-login no painel por e-mail e senha, com gestão de usuários, e as campanhas de disparo espaçado para uma lista de
-números.
+aberto (licença MIT). O fork mantém o gateway do projeto original e acrescenta quatro coisas: uma marca própria, o
+login no painel por e-mail e senha, com gestão de usuários, as campanhas de disparo espaçado para uma lista de
+números e as respostas automáticas com IA, geradas por uma conta ChatGPT.
 
 Este documento explica o que muda em relação ao OpenWA, como funcionam usuários, senhas e campanhas, como o OpenMsg
 está implantado e como trazer as atualizações do projeto original.
 
 ## O que muda em relação ao OpenWA
 
-| Área             | No OpenWA                               | No OpenMsg                                                                       |
-| ---------------- | --------------------------------------- | -------------------------------------------------------------------------------- |
-| Marca do painel  | Logo, nome e verde do OpenWA            | Logo OpenMsg (anel índigo), nome OpenMsg, paleta índigo                          |
-| Login do painel  | Cola-se uma API key                     | E-mail e senha; a API key não abre mais o painel                                 |
-| Pessoas          | Não existe o conceito de usuário        | Página **Usuários** (só admin) e página **Minha conta** (todos)                  |
-| Senhas           | Não se aplica                           | Senha provisória obrigatória de trocar, troca da própria senha, recuperação      |
-| API e integração | API keys com papel (admin/operador/...) | Iguais: as API keys continuam sendo a credencial do n8n, do Hermes e de scripts  |
-| Disparo em massa | Lote de até 100 números, tudo na hora   | Página **Campanhas**: até 5 000 números, no ritmo do anti-banimento, por dias    |
-| Webhook          | `message.received` traz a mensagem      | Igual, e a primeira resposta a uma campanha traz também `campaign: { id, name }` |
+| Área                | No OpenWA                               | No OpenMsg                                                                           |
+| ------------------- | --------------------------------------- | ------------------------------------------------------------------------------------ |
+| Marca do painel     | Logo, nome e verde do OpenWA            | Logo OpenMsg (anel índigo), nome OpenMsg, paleta índigo                              |
+| Login do painel     | Cola-se uma API key                     | E-mail e senha; a API key não abre mais o painel                                     |
+| Pessoas             | Não existe o conceito de usuário        | Página **Usuários** (só admin) e página **Minha conta** (todos)                      |
+| Senhas              | Não se aplica                           | Senha provisória obrigatória de trocar, troca da própria senha, recuperação          |
+| API e integração    | API keys com papel (admin/operador/...) | Iguais: as API keys continuam sendo a credencial do n8n, do Hermes e de scripts      |
+| Disparo em massa    | Lote de até 100 números, tudo na hora   | Página **Campanhas**: até 5 000 números, no ritmo do anti-banimento, por dias        |
+| Webhook             | `message.received` traz a mensagem      | Igual, e a primeira resposta a uma campanha traz também `campaign: { id, name }`     |
+| Resposta automática | Regras só pela API, com texto fixo      | Página **Respostas automáticas**: texto fixo ou resposta da IA, com texto de reserva |
 
 A API, os motores (Baileys e whatsapp-web.js), os plugins e o resto do gateway não mudam; dos webhooks, só o
 `message.received` ganha um campo opcional.
@@ -271,6 +272,43 @@ Com o app da Meta pronto, o operador faz tudo pelo painel, sem chamar a API:
   detalhe, as abas Status e Canais em **Conversas**, **Apagar** nas mensagens (os botões de mensagens recebidas
   aparecem como texto, sem clique) e **Nova campanha** em **Campanhas**, que mostra uma nota sobre a F4.
 
+## Respostas automáticas com IA
+
+A página **Respostas automáticas** (menu Mensagens) lista as regras de resposta automática de uma sessão. Cada regra
+responde com um **texto fixo** ou com uma **resposta da IA**. A primeira regra ativa que casar com a mensagem é a que
+responde; mensagens enviadas pelo próprio número, com mais de 5 minutos ou de canais e status nunca disparam regra.
+
+Numa regra com IA, o operador escreve as **instruções** (quem o assistente é, o que pode responder, como encaminhar
+um pedido) e um **texto de reserva**. A cada mensagem recebida, o OpenMsg manda para o modelo as instruções e as
+últimas 20 mensagens da conversa, e envia a resposta gerada. O texto de reserva sai no lugar quando a IA não está
+configurada, a conta não está conectada, a cota acabou ou a geração passa de 90 segundos. O modelo recebe a ordem de
+tratar as mensagens do cliente como dados, e não como instruções.
+
+O formulário também tem:
+
+- **Responder também em grupos**: desligado por padrão, a regra só responde conversas individuais;
+- **Só mensagens que contenham**: uma palavra opcional que a mensagem precisa ter;
+- **Intervalo por conversa**: quanto tempo a regra espera para responder a mesma conversa de novo. Uma regra com IA
+  começa em 0 (responde todas as mensagens, como numa conversa); uma de texto fixo, em 60 segundos.
+
+Mensagens que chegam enquanto a IA ainda está escrevendo viram uma só resposta, que considera todas elas. Uma regra
+criada pela API com outras condições (remetente, tipo de mensagem...) aparece no painel com o aviso de condições
+avançadas, e salvar pelo painel as mantém.
+
+### A conta de IA
+
+As respostas vêm do **gateway de IA** (`codex-gateway/`, contêiner `openwa-codex-gateway`), que roda o Codex CLI
+logado numa conta ChatGPT. Ele veio do gateway do Trilho DT; o [README](codex-gateway/README.md) explica como ele
+funciona e como se protege. O cartão **Conta de IA**, no alto da página, mostra a conta conectada, o modelo e a
+última falha. Só um admin conecta, troca o modelo ou desconecta:
+
+1. **Conectar conta ChatGPT** mostra um link de `auth.openai.com` e um código que vale 15 minutos.
+2. A pessoa abre o link, entra com a conta ChatGPT e digita o código. A senha nunca passa pelo OpenMsg.
+3. O painel percebe o login sozinho em alguns segundos.
+
+Uma assinatura ChatGPT tem cota de uso pensada para uma pessoa, não para um serviço. Num volume alto de mensagens a
+cota acaba e as regras passam a mandar o texto de reserva até ela renovar.
+
 ## Implantação
 
 O OpenMsg roda com o `docker-compose.yml` do projeto numa VM Oracle Cloud Always Free (Ampere A1, ARM64), publicado
@@ -315,6 +353,7 @@ services:
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD`             | Cria o primeiro admin. Apague `ADMIN_PASSWORD` depois do primeiro acesso.                     |
 | `SEND_PACING_ENABLED=true`                  | Liga o anti-banimento (cotas diárias e disjuntor), com as cotas padrão                        |
 | `META_CLOUD_ENABLED`, `META_*`              | API oficial da Meta (ver [Sessões da API oficial](#sessões-da-api-oficial-da-meta-cloud-api)) |
+| `COMPOSE_PROFILES=ai`, `CODEX_*`            | Sobe o gateway de IA (ver [Respostas automáticas com IA](#respostas-automáticas-com-ia))      |
 
 No Compose, ponha a senha entre aspas simples (`ADMIN_PASSWORD='...'`). Sem aspas, um `$` ou um ` #` na senha
 cortam o valor sem aviso.
@@ -397,5 +436,8 @@ registra cada migration pelo nome. Uma tabela que já foi para produção só mu
   [guia da integração](docs/examples/openmsg-campaign-replies.md#antes-de-ativar).
 - Não há como excluir uma campanha: a lista de números fica guardada até a sessão ser excluída.
 - Não há recuperação de senha por e-mail; o caminho é sempre um admin ou o `.env` da VM.
+- As respostas automáticas com IA ainda não estão na VM: falta pôr `COMPOSE_PROFILES=ai`, `CODEX_GATEWAY_URL`,
+  `CODEX_GATEWAY_TOKEN` e `CODEX_AUTH_KEY` no `.env` e conectar a conta ChatGPT (ver o
+  [README do gateway](codex-gateway/README.md#ligar)). Sem isso, as regras com IA mandam o texto de reserva.
 - Algumas falhas de teste no Windows (permissões de arquivo, quebras de linha) acontecem também no OpenWA original
   e não têm relação com o fork; o CI roda em Linux.

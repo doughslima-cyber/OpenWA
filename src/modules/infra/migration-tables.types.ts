@@ -258,6 +258,8 @@ export interface AutomationRuleRow {
   cooldownSeconds: number;
   createdAt: string | Date;
   updatedAt: string | Date;
+  /** OpenMsg: AI instructions. Absent from archives made before the column existed. */
+  aiPrompt?: string | null;
 }
 
 /**

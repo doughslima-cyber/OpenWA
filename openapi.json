@@ -103,7 +103,10 @@
                 "user_password_changed",
                 "user_created",
                 "user_updated",
-                "user_deleted"
+                "user_deleted",
+                "ai_account_connect_started",
+                "ai_account_disconnected",
+                "ai_settings_updated"
               ],
               "type": "string"
             }
@@ -4636,6 +4639,392 @@
         "summary": "Delete an autoreply rule",
         "tags": [
           "automation"
+        ]
+      }
+    },
+    "/api/llm/status": {
+      "get": {
+        "operationId": "LlmController_status",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmStatusDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, revoked, or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Get the AI account status: configured, reachable, connected, model and last error",
+        "tags": [
+          "llm"
+        ]
+      }
+    },
+    "/api/llm/connect": {
+      "post": {
+        "operationId": "LlmController_connect",
+        "parameters": [],
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmConnectAttemptDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, revoked, or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The AI gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The AI gateway is not configured: CODEX_GATEWAY_URL or CODEX_GATEWAY_TOKEN is blank (`LLM_NOT_CONFIGURED`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Start connecting a ChatGPT account: returns the OpenAI link and one-time code (admin only)",
+        "tags": [
+          "llm"
+        ]
+      },
+      "delete": {
+        "operationId": "LlmController_disconnect",
+        "parameters": [],
+        "responses": {
+          "204": {
+            "description": "Disconnected; the chosen model and effort are kept."
+          },
+          "401": {
+            "description": "The API key is missing, unknown, revoked, or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The AI gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The AI gateway is not configured: CODEX_GATEWAY_URL or CODEX_GATEWAY_TOKEN is blank (`LLM_NOT_CONFIGURED`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Disconnect the ChatGPT account; AI rules send their fallback text (admin only)",
+        "tags": [
+          "llm"
+        ]
+      }
+    },
+    "/api/llm/connect/{attemptId}": {
+      "get": {
+        "operationId": "LlmController_connectStatus",
+        "parameters": [
+          {
+            "name": "attemptId",
+            "required": true,
+            "in": "path",
+            "description": "Id returned by POST /llm/connect",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmConnectAttemptDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, revoked, or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such attempt; a newer one replaced it (`LLM_CONNECT_NOT_FOUND`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The AI gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The AI gateway is not configured: CODEX_GATEWAY_URL or CODEX_GATEWAY_TOKEN is blank (`LLM_NOT_CONFIGURED`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Poll a ChatGPT sign-in attempt (admin only)",
+        "tags": [
+          "llm"
+        ]
+      }
+    },
+    "/api/llm/models": {
+      "get": {
+        "operationId": "LlmController_models",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/LlmModelDto"
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, revoked, or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The AI gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The AI gateway is not configured: CODEX_GATEWAY_URL or CODEX_GATEWAY_TOKEN is blank (`LLM_NOT_CONFIGURED`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "summary": "List the models and reasoning efforts the connected account offers (admin only)",
+        "tags": [
+          "llm"
+        ]
+      }
+    },
+    "/api/llm/settings": {
+      "put": {
+        "operationId": "LlmController_settings",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LlmSettingsDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LlmSettingsDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body, or the account does not offer this model or effort (`LLM_INVALID_SETTINGS`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "The API key is missing, unknown, revoked, or expired",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The AI gateway is unreachable or refused the request (`LLM_GATEWAY_UNAVAILABLE`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The AI gateway is not configured: CODEX_GATEWAY_URL or CODEX_GATEWAY_TOKEN is blank (`LLM_NOT_CONFIGURED`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Choose the model and reasoning effort for AI replies (admin only)",
+        "tags": [
+          "llm"
         ]
       }
     },
@@ -21431,6 +21820,12 @@
             "example": "Thanks for reaching out — we reply within the hour.",
             "maxLength": 4096
           },
+          "aiPrompt": {
+            "type": "object",
+            "description": "OpenMsg: instructions for an AI reply. When set, the answer is generated from these instructions and the chat's recent messages, and replyText becomes the fallback sent when the AI is off, fails or times out. Null or omitted keeps the fixed replyText.",
+            "maxLength": 4000,
+            "nullable": true
+          },
           "conditions": {
             "type": "object",
             "description": "Match conditions in the webhook filter format (message family: sender, recipient, chatId, body, type, isGroup, kind, fromMe, hasMedia, mentions). All conditions must match (AND). Omitted or empty means the rule matches every inbound message except channel, broadcast-list and status messages, which a rule answers only when it has a `kind` condition that matches them. On Baileys a message received through a contact's broadcast list is filed under the sender's chat (`kind` individual), so it matches."
@@ -21476,6 +21871,11 @@
           "replyText": {
             "type": "string"
           },
+          "aiPrompt": {
+            "type": "string",
+            "description": "OpenMsg: instructions for an AI reply. When set, the answer is generated from these instructions and the chat's recent messages, and replyText becomes the fallback sent when the AI is off, fails or times out. Null or omitted keeps the fixed replyText.",
+            "nullable": true
+          },
           "cooldownSeconds": {
             "type": "number"
           },
@@ -21512,6 +21912,12 @@
             "description": "Text sent back into the chat when the rule matches",
             "maxLength": 4096
           },
+          "aiPrompt": {
+            "type": "object",
+            "description": "OpenMsg: instructions for an AI reply. When set, the answer is generated from these instructions and the chat's recent messages, and replyText becomes the fallback sent when the AI is off, fails or times out. Null or omitted keeps the fixed replyText.",
+            "maxLength": 4000,
+            "nullable": true
+          },
           "conditions": {
             "type": "object",
             "description": "Match conditions in the webhook filter format (message family: sender, recipient, chatId, body, type, isGroup, kind, fromMe, hasMedia, mentions). All conditions must match (AND). Omitted or empty means the rule matches every inbound message except channel, broadcast-list and status messages, which a rule answers only when it has a `kind` condition that matches them. On Baileys a message received through a contact's broadcast list is filed under the sender's chat (`kind` individual), so it matches."
@@ -21527,6 +21933,178 @@
             "description": "Whether the rule is active"
           }
         }
+      },
+      "LlmAccountDto": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": "string",
+            "description": "E-mail of the connected ChatGPT account",
+            "nullable": true
+          },
+          "plan": {
+            "type": "string",
+            "description": "ChatGPT plan of the account (plus, pro, team...)",
+            "nullable": true
+          }
+        }
+      },
+      "LlmStatusDto": {
+        "type": "object",
+        "properties": {
+          "configured": {
+            "type": "boolean",
+            "description": "CODEX_GATEWAY_URL and CODEX_GATEWAY_TOKEN are both set"
+          },
+          "reachable": {
+            "type": "boolean",
+            "description": "The gateway answered the status request"
+          },
+          "connected": {
+            "type": "boolean",
+            "description": "A ChatGPT account is connected to the gateway"
+          },
+          "account": {
+            "nullable": true,
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/LlmAccountDto"
+              }
+            ]
+          },
+          "model": {
+            "type": "string",
+            "description": "Model the generations use",
+            "nullable": true
+          },
+          "effort": {
+            "type": "string",
+            "description": "Reasoning effort the generations use",
+            "nullable": true
+          },
+          "lastUse": {
+            "type": "string",
+            "description": "When the last generation succeeded (ISO 8601)",
+            "nullable": true
+          },
+          "lastError": {
+            "type": "string",
+            "description": "Why the last generation failed (fixed gateway text, never conversation content); null after a success",
+            "nullable": true
+          },
+          "retryAt": {
+            "type": "string",
+            "description": "When the account usage limit resets, as the gateway reported it",
+            "nullable": true
+          }
+        },
+        "required": [
+          "configured",
+          "reachable",
+          "connected"
+        ]
+      },
+      "LlmConnectAttemptDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Sign-in attempt id, polled with GET /llm/connect/{id}"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "connected",
+              "failed",
+              "expired",
+              "cancelled"
+            ]
+          },
+          "verificationUrl": {
+            "type": "string",
+            "description": "OpenAI page where the person signs in and types the code (always on auth.openai.com)",
+            "nullable": true
+          },
+          "userCode": {
+            "type": "string",
+            "description": "One-time code typed at verificationUrl",
+            "nullable": true
+          },
+          "expiresAt": {
+            "type": "string",
+            "description": "When the code stops working (ISO 8601)",
+            "nullable": true
+          },
+          "account": {
+            "nullable": true,
+            "description": "The account, once connected",
+            "type": "object",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/LlmAccountDto"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "status"
+        ]
+      },
+      "LlmModelDto": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string",
+            "example": "gpt-5.6-luna"
+          },
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "efforts": {
+            "description": "Reasoning efforts this model accepts",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "defaultEffort": {
+            "type": "string",
+            "nullable": true
+          }
+        },
+        "required": [
+          "slug",
+          "name",
+          "description",
+          "efforts"
+        ]
+      },
+      "LlmSettingsDto": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "Model slug, one of GET /llm/models",
+            "example": "gpt-5.6-luna",
+            "maxLength": 80
+          },
+          "effort": {
+            "type": "string",
+            "description": "Reasoning effort, one of the model's efforts",
+            "example": "low",
+            "maxLength": 40
+          }
+        },
+        "required": [
+          "model",
+          "effort"
+        ]
       },
       "MetaCloudAccountResponseDto": {
         "type": "object",

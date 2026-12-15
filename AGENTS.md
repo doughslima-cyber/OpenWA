@@ -6,8 +6,9 @@ this fork changes, how users, passwords and campaigns work, and how the fork is 
 ## What this repository is
 
 OpenMsg is a fork of [OpenWA](https://github.com/rmyndharis/OpenWA), an open-source WhatsApp API gateway (MIT).
-The fork adds its own branding, email/password sign-in with user management in the dashboard, and campaigns (one
-text paced out to a list of numbers, with the reply tagged on `message.received`). Everything else is upstream code.
+The fork adds its own branding, email/password sign-in with user management in the dashboard, campaigns (one
+text paced out to a list of numbers, with the reply tagged on `message.received`), and AI autoreplies (an automation
+rule answered by a ChatGPT account through `codex-gateway/`). Everything else is upstream code.
 
 - `src/`: NestJS 11 backend (TypeORM, two databases: `main` for auth/audit, always SQLite; `data` for the rest).
 - `dashboard/`: React 19 + Vite dashboard, bundled into the API image and served on the same port.
@@ -24,8 +25,12 @@ text paced out to a list of numbers, with the reply tagged on `message.received`
   `message:received` handler, not an edit to `message-projector.service.ts`), the migrations
   `src/database/migrations/{1791100000000-AddCampaigns,1791200000000-AddCampaignRecipientWaMessageId}.ts`,
   and on the dashboard `pages/Campaigns.*`,
-  `services/campaigns.ts`, `hooks/useCampaigns.ts`, `utils/{campaignRecipients,recipientTable,xlsx}.*`. Edit upstream files only where a
-  hook point is unavoidable, and keep that edit small.
+  `services/campaigns.ts`, `hooks/useCampaigns.ts`, `utils/{campaignRecipients,recipientTable,xlsx}.*`; AI autoreplies in
+  `src/modules/llm/`, the migration `src/database/migrations/1791500000000-AddAutomationRuleAiPrompt.ts`, the gateway
+  service `codex-gateway/` (its own `npm test`), and on the dashboard `pages/Automations.*`, `services/automations.ts`,
+  `hooks/useAutomations.ts`, `utils/automationConditions.ts`. The `aiPrompt` column and the `AiReplyService` call in
+  `src/modules/automation/` are the hook points. Edit upstream files only where a hook point is unavoidable, and keep
+  that edit small.
 - **Colors go through tokens.** Use `var(--primary)`, `--primary-text`, `--primary-hover`, `--primary-soft`;
   `brand.css` overrides them. Positive statuses (connected, active, success) use `--success` / `--success-text`,
   not the brand color. Do not hard-code hex colors in page CSS.

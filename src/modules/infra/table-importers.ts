@@ -518,8 +518,9 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
   defineTableImporter({
     key: 'automationRules',
     label: 'automation rule',
-    sql: `INSERT INTO automation_rules (id, "sessionId", name, enabled, conditions, "replyText", "cooldownSeconds", "createdAt", "updatedAt")
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+    // OpenMsg: "aiPrompt" last, so the upstream parameter positions stay as they are.
+    sql: `INSERT INTO automation_rules (id, "sessionId", name, enabled, conditions, "replyText", "cooldownSeconds", "createdAt", "updatedAt", "aiPrompt")
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
     id: (rule: AutomationRuleRow) => rule.id,
     // This path bypasses the rule DTOs. A conditions value without a conditions array matches every
     // inbound message, so a malformed one stored verbatim would autoreply to every contact; veto the
@@ -543,6 +544,8 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
       rule.cooldownSeconds ?? 60,
       rule.createdAt,
       rule.updatedAt,
+      // An archive from before the column restores the rule as a fixed reply, as it was when exported.
+      rule.aiPrompt == null ? null : nulFree(rule.aiPrompt),
     ],
   }),
 

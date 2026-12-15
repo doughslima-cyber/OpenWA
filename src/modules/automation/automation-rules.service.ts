@@ -9,6 +9,7 @@ import { chatKind } from '../../engine/identity/wa-id';
 import { evaluateFilters } from '../webhook/filters/filter-evaluator';
 import { PLUGIN_MESSAGE_PORT, type PluginMessagePort } from '../../core/plugins/plugin-host-ports';
 import { AutomationRule } from './entities/automation-rule.entity';
+import { AiReplyService } from '../llm/ai-reply.service';
 import { Session } from '../session/entities/session.entity';
 import {
   AUTOMATION_COOLDOWN_MAX_SECONDS,
@@ -74,6 +75,9 @@ export class AutomationRulesService {
     private readonly lidMappingStore?: LidMappingStoreService,
     @Optional()
     private readonly configService?: ConfigService,
+    // OpenMsg: AI autoreplies (rules with aiPrompt).
+    @Optional()
+    private readonly aiReplies?: AiReplyService,
   ) {}
 
   async create(sessionId: string, dto: CreateAutomationRuleDto): Promise<AutomationRule> {
@@ -99,6 +103,7 @@ export class AutomationRulesService {
       sessionId,
       name: dto.name,
       replyText: dto.replyText,
+      aiPrompt: blankToNull(dto.aiPrompt),
       conditions: dto.conditions ?? null,
       cooldownSeconds: dto.cooldownSeconds ?? 60,
       enabled: dto.enabled ?? true,
@@ -124,6 +129,7 @@ export class AutomationRulesService {
     const rule = await this.findOne(sessionId, id);
     if (dto.name !== undefined) rule.name = dto.name;
     if (dto.replyText !== undefined) rule.replyText = dto.replyText;
+    if (dto.aiPrompt !== undefined) rule.aiPrompt = blankToNull(dto.aiPrompt);
     if (dto.conditions !== undefined) rule.conditions = dto.conditions;
     if (dto.cooldownSeconds !== undefined) rule.cooldownSeconds = dto.cooldownSeconds;
     if (dto.enabled !== undefined) rule.enabled = dto.enabled;
@@ -218,7 +224,29 @@ export class AutomationRulesService {
     try {
       const messagePort = this.resolveMessagePort();
       if (!messagePort) return;
-      await messagePort.sendText(sessionId, { chatId, text: rule.replyText });
+      const send = async (text: string) => {
+        await messagePort.sendText(sessionId, { chatId, text });
+      };
+      if (rule.aiPrompt && this.aiReplies) {
+        // OpenMsg: generated answer, replyText as the fallback (src/modules/llm/ai-reply.service.ts).
+        await this.aiReplies.reply(
+          {
+            sessionId,
+            chatId,
+            ruleId: rule.id,
+            instructions: rule.aiPrompt,
+            fallbackText: rule.replyText,
+            incoming: {
+              id: typeof message.id === 'string' ? message.id : undefined,
+              body: typeof message.body === 'string' ? message.body : undefined,
+              type: typeof message.type === 'string' ? message.type : undefined,
+            },
+          },
+          send,
+        );
+      } else {
+        await send(rule.replyText);
+      }
       this.logger.debug('Automation rule replied', { sessionId, ruleId: rule.id, chatId });
     } catch (error) {
       // The send path already persisted/audited its own failure; here it only must not propagate.
@@ -269,4 +297,9 @@ export class AutomationRulesService {
     }
     this.cooldowns.set(`${rule.id}:${chatId}`, now);
   }
+}
+
+/** A blank aiPrompt means "no AI": stored as NULL so the rule keeps its fixed reply (OpenMsg). */
+function blankToNull(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
 }
