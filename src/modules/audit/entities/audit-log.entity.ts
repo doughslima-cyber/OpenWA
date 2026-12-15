@@ -81,6 +81,11 @@ export enum AuditAction {
   USER_CREATED = 'user_created',
   USER_UPDATED = 'user_updated',
   USER_DELETED = 'user_deleted',
+
+  // OpenMsg: the ChatGPT account behind AI autoreplies (codex-gateway)
+  AI_ACCOUNT_CONNECT_STARTED = 'ai_account_connect_started',
+  AI_ACCOUNT_DISCONNECTED = 'ai_account_disconnected',
+  AI_SETTINGS_UPDATED = 'ai_settings_updated',
 }
 
 export enum AuditSeverity {

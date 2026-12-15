@@ -75,6 +75,7 @@
     "users": "Users",
     "account": "My account",
     "campaigns": "Campaigns",
+    "automations": "Autoreplies",
     "sections": {
       "operation": "Operation",
       "messages": "Messages",
@@ -1452,5 +1453,123 @@
       "errorTitle": "Şablon gönderilemedi"
     },
     "campaignsNote": "Resmi Meta API oturumunda kampanyalar, şablonlarla birlikte sonraki bir sürümde gelecek."
+  },
+  "automations": {
+    "title": "Autoreplies",
+    "subtitle": "Answer incoming WhatsApp messages with a fixed text or an AI reply",
+    "sessionSelect": "Session",
+    "noSessions": "No sessions",
+    "toggleAria": "Turn rule {{name}} on or off",
+    "empty": {
+      "noSessionsTitle": "No sessions yet",
+      "noSessionsDesc": "Create and connect a session before adding autoreplies.",
+      "title": "No rules yet",
+      "description": "Create a rule to answer incoming messages automatically.",
+      "forbiddenTitle": "Not available for this key",
+      "forbiddenDesc": "Autoreply rules need an operator or admin key.",
+      "loadErrorTitle": "Could not load the rules"
+    },
+    "list": {
+      "title": "Rules",
+      "count": "Rules: {{count}}",
+      "newRule": "New rule",
+      "order": "The first enabled rule that matches a message answers it.",
+      "ai": "AI",
+      "fixed": "Fixed text",
+      "disabled": "Off"
+    },
+    "form": {
+      "createTitle": "New rule",
+      "editTitle": "Edit rule",
+      "name": "Name",
+      "namePlaceholder": "e.g. Customer service",
+      "mode": "Reply with",
+      "modeAi": "AI reply",
+      "modeFixed": "Fixed text",
+      "aiPrompt": "Instructions for the AI",
+      "aiPromptPlaceholder": "e.g. You are the assistant of a bakery. Opening hours: 7am to 7pm. Answer briefly and kindly; for orders, ask for the name and the pickup time.",
+      "aiPromptHint": "The AI reads these instructions and the last messages of the chat, then writes the reply. Customers never see the instructions.",
+      "replyText": "Reply text",
+      "replyPlaceholder": "e.g. Thanks for your message! We will answer soon.",
+      "fallback": "Fallback text",
+      "fallbackPlaceholder": "e.g. Thanks for your message! We will answer soon.",
+      "fallbackHint": "Sent instead when the AI is unavailable or does not answer in time.",
+      "keyword": "Only messages containing (optional)",
+      "keywordPlaceholder": "Leave empty to answer every message",
+      "groups": "Also answer in groups",
+      "cooldown": "Quiet period per chat (seconds)",
+      "cooldownHint": "After a reply, the rule waits this long before answering the same chat again.",
+      "cooldownAiHint": "0 answers every message, like a conversation.",
+      "enabled": "Rule enabled",
+      "advanced": "This rule has conditions created through the API. They are kept as they are; edit them through the API.",
+      "save": "Save changes",
+      "create": "Create rule",
+      "viewOnly": "View only",
+      "errors": {
+        "name": "Give the rule a name.",
+        "aiPrompt": "Write the instructions for the AI.",
+        "fallback": "Write the fallback text.",
+        "replyText": "Write the reply text.",
+        "cooldown": "The quiet period must be a whole number from 0 to {{max}}."
+      }
+    },
+    "toast": {
+      "created": "Rule created",
+      "updated": "Rule saved",
+      "enabled": "Rule turned on",
+      "disabled": "Rule turned off",
+      "deleted": "Rule deleted",
+      "saveFailed": "Could not save the rule: {{message}}",
+      "deleteFailed": "Could not delete the rule: {{message}}"
+    },
+    "delete": {
+      "title": "Delete rule",
+      "confirm": "Delete the rule \"{{name}}\"? Incoming messages will no longer get this reply."
+    },
+    "ai": {
+      "title": "AI account",
+      "loading": "Checking the AI account...",
+      "off": "AI replies are off",
+      "offHint": "The server has no AI gateway configured (CODEX_GATEWAY_URL and CODEX_GATEWAY_TOKEN). AI rules send their fallback text.",
+      "unreachable": "The AI gateway is not answering",
+      "unreachableHint": "AI rules send their fallback text until it is back.",
+      "notConnected": "No ChatGPT account connected",
+      "notConnectedHint": "AI rules send their fallback text until an admin connects an account.",
+      "connected": "Connected as {{email}}",
+      "plan": "Plan {{plan}}",
+      "modelLine": "Model {{model}} ({{effort}})",
+      "lastError": "Last failure: {{error}}",
+      "retryAt": "usage resets at {{time}}",
+      "adminOnly": "Only an admin can connect or change the account.",
+      "connect": "Connect ChatGPT account",
+      "reconnect": "Try again",
+      "disconnect": "Disconnect",
+      "disconnected": "ChatGPT account disconnected",
+      "disconnectTitle": "Disconnect the ChatGPT account",
+      "disconnectConfirm": "AI rules will send their fallback text until an account is connected again.",
+      "connectedToast": "ChatGPT account connected",
+      "connectExpired": "The code expired before the sign-in was finished. Start again.",
+      "connectFailed": "The sign-in did not complete. Start again.",
+      "model": "Model",
+      "effort": "Reasoning effort",
+      "saveSettings": "Save",
+      "settingsSaved": "AI settings saved",
+      "connecting": {
+        "title": "Sign in to ChatGPT",
+        "step1": "Open this page and sign in with the ChatGPT account:",
+        "step2": "Enter this code:",
+        "copy": "Copy code",
+        "copied": "Code copied",
+        "waiting": "Waiting for the sign-in...",
+        "expires": "The code expires at {{time}}."
+      },
+      "errors": {
+        "LLM_NOT_CONFIGURED": "The server has no AI gateway configured.",
+        "LLM_GATEWAY_UNAVAILABLE": "The AI gateway did not answer. Try again in a moment.",
+        "LLM_INVALID_SETTINGS": "The gateway refused this model or effort.",
+        "LLM_CONNECT_NOT_FOUND": "This sign-in attempt no longer exists. Start again.",
+        "generic": "AI account error: {{message}}"
+      }
+    }
   }
 }

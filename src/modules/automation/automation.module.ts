@@ -4,6 +4,7 @@ import { AutomationRule } from './entities/automation-rule.entity';
 import { Session } from '../session/entities/session.entity';
 import { AutomationRulesService } from './automation-rules.service';
 import { AutomationRuleController } from './automation-rule.controller';
+import { LlmModule } from '../llm/llm.module';
 
 /**
  * Deliberately imports no feature module: SessionModule imports this one (the projector fires rule
@@ -13,7 +14,8 @@ import { AutomationRuleController } from './automation-rule.controller';
  * while importing SessionModule would close that cycle.
  */
 @Module({
-  imports: [TypeOrmModule.forFeature([AutomationRule, Session], 'data')],
+  // LlmModule (OpenMsg, AI autoreplies) imports no feature module, so it keeps this module cycle-free.
+  imports: [TypeOrmModule.forFeature([AutomationRule, Session], 'data'), LlmModule],
   controllers: [AutomationRuleController],
   providers: [AutomationRulesService],
   exports: [AutomationRulesService],

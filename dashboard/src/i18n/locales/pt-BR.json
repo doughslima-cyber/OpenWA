@@ -77,6 +77,7 @@
     "users": "Usuários",
     "account": "Minha conta",
     "campaigns": "Campanhas",
+    "automations": "Respostas automáticas",
     "sections": {
       "operation": "Operação",
       "messages": "Mensagens",
@@ -1458,5 +1459,123 @@
       "errorTitle": "Não foi possível enviar o modelo"
     },
     "campaignsNote": "Campanhas em uma sessão da API oficial da Meta chegam junto com os modelos em uma versão futura."
+  },
+  "automations": {
+    "title": "Respostas automáticas",
+    "subtitle": "Responda mensagens recebidas no WhatsApp com um texto fixo ou uma resposta da IA",
+    "sessionSelect": "Sessão",
+    "noSessions": "Nenhuma sessão",
+    "toggleAria": "Ligar ou desligar a regra {{name}}",
+    "empty": {
+      "noSessionsTitle": "Nenhuma sessão ainda",
+      "noSessionsDesc": "Crie e conecte uma sessão antes de adicionar respostas automáticas.",
+      "title": "Nenhuma regra ainda",
+      "description": "Crie uma regra para responder mensagens recebidas automaticamente.",
+      "forbiddenTitle": "Indisponível para esta chave",
+      "forbiddenDesc": "Regras de resposta automática exigem uma chave de operador ou admin.",
+      "loadErrorTitle": "Não foi possível carregar as regras"
+    },
+    "list": {
+      "title": "Regras",
+      "count": "Regras: {{count}}",
+      "newRule": "Nova regra",
+      "order": "A primeira regra ativa que casar com a mensagem é a que responde.",
+      "ai": "IA",
+      "fixed": "Texto fixo",
+      "disabled": "Desligada"
+    },
+    "form": {
+      "createTitle": "Nova regra",
+      "editTitle": "Editar regra",
+      "name": "Nome",
+      "namePlaceholder": "ex.: Atendimento",
+      "mode": "Responder com",
+      "modeAi": "Resposta da IA",
+      "modeFixed": "Texto fixo",
+      "aiPrompt": "Instruções para a IA",
+      "aiPromptPlaceholder": "ex.: Você é o assistente de uma padaria. Funcionamos das 7h às 19h. Responda de forma curta e cordial; para encomendas, peça o nome e o horário de retirada.",
+      "aiPromptHint": "A IA lê estas instruções e as últimas mensagens da conversa e escreve a resposta. O cliente nunca vê as instruções.",
+      "replyText": "Texto da resposta",
+      "replyPlaceholder": "ex.: Obrigado pela mensagem! Já vamos responder.",
+      "fallback": "Texto de reserva",
+      "fallbackPlaceholder": "ex.: Obrigado pela mensagem! Já vamos responder.",
+      "fallbackHint": "Enviado no lugar quando a IA está indisponível ou não responde a tempo.",
+      "keyword": "Só mensagens que contenham (opcional)",
+      "keywordPlaceholder": "Deixe vazio para responder qualquer mensagem",
+      "groups": "Responder também em grupos",
+      "cooldown": "Intervalo por conversa (segundos)",
+      "cooldownHint": "Depois de responder, a regra espera esse tempo antes de responder a mesma conversa de novo.",
+      "cooldownAiHint": "0 responde todas as mensagens, como numa conversa.",
+      "enabled": "Regra ativa",
+      "advanced": "Esta regra tem condições criadas pela API. Elas são mantidas como estão; para mudá-las, use a API.",
+      "save": "Salvar alterações",
+      "create": "Criar regra",
+      "viewOnly": "Somente leitura",
+      "errors": {
+        "name": "Dê um nome à regra.",
+        "aiPrompt": "Escreva as instruções para a IA.",
+        "fallback": "Escreva o texto de reserva.",
+        "replyText": "Escreva o texto da resposta.",
+        "cooldown": "O intervalo deve ser um número inteiro de 0 a {{max}}."
+      }
+    },
+    "toast": {
+      "created": "Regra criada",
+      "updated": "Regra salva",
+      "enabled": "Regra ligada",
+      "disabled": "Regra desligada",
+      "deleted": "Regra excluída",
+      "saveFailed": "Não foi possível salvar a regra: {{message}}",
+      "deleteFailed": "Não foi possível excluir a regra: {{message}}"
+    },
+    "delete": {
+      "title": "Excluir regra",
+      "confirm": "Excluir a regra \"{{name}}\"? As mensagens recebidas deixam de receber esta resposta."
+    },
+    "ai": {
+      "title": "Conta de IA",
+      "loading": "Verificando a conta de IA...",
+      "off": "Respostas com IA desligadas",
+      "offHint": "O servidor não tem gateway de IA configurado (CODEX_GATEWAY_URL e CODEX_GATEWAY_TOKEN). As regras com IA enviam o texto de reserva.",
+      "unreachable": "O gateway de IA não está respondendo",
+      "unreachableHint": "As regras com IA enviam o texto de reserva até ele voltar.",
+      "notConnected": "Nenhuma conta ChatGPT conectada",
+      "notConnectedHint": "As regras com IA enviam o texto de reserva até um admin conectar uma conta.",
+      "connected": "Conectada como {{email}}",
+      "plan": "Plano {{plan}}",
+      "modelLine": "Modelo {{model}} ({{effort}})",
+      "lastError": "Última falha: {{error}}",
+      "retryAt": "o limite de uso renova às {{time}}",
+      "adminOnly": "Só um admin pode conectar ou trocar a conta.",
+      "connect": "Conectar conta ChatGPT",
+      "reconnect": "Tentar de novo",
+      "disconnect": "Desconectar",
+      "disconnected": "Conta ChatGPT desconectada",
+      "disconnectTitle": "Desconectar a conta ChatGPT",
+      "disconnectConfirm": "As regras com IA vão enviar o texto de reserva até uma conta ser conectada de novo.",
+      "connectedToast": "Conta ChatGPT conectada",
+      "connectExpired": "O código expirou antes de o login terminar. Comece de novo.",
+      "connectFailed": "O login não foi concluído. Comece de novo.",
+      "model": "Modelo",
+      "effort": "Esforço de raciocínio",
+      "saveSettings": "Salvar",
+      "settingsSaved": "Configuração da IA salva",
+      "connecting": {
+        "title": "Entrar no ChatGPT",
+        "step1": "Abra esta página e entre com a conta ChatGPT:",
+        "step2": "Digite este código:",
+        "copy": "Copiar código",
+        "copied": "Código copiado",
+        "waiting": "Aguardando o login...",
+        "expires": "O código expira às {{time}}."
+      },
+      "errors": {
+        "LLM_NOT_CONFIGURED": "O servidor não tem gateway de IA configurado.",
+        "LLM_GATEWAY_UNAVAILABLE": "O gateway de IA não respondeu. Tente de novo em instantes.",
+        "LLM_INVALID_SETTINGS": "O gateway recusou este modelo ou esforço.",
+        "LLM_CONNECT_NOT_FOUND": "Esta tentativa de login não existe mais. Comece de novo.",
+        "generic": "Erro na conta de IA: {{message}}"
+      }
+    }
   }
 }

@@ -9,6 +9,7 @@ import {
   Key,
   Users,
   Megaphone,
+  Bot,
   UserRound,
   FileText,
   ClipboardList,
@@ -65,6 +66,8 @@ const navSections: { key: NavSectionKey; items: NavItem[] }[] = [
     key: 'messages',
     items: [
       { to: '/templates', icon: ClipboardList, key: 'templates' as const, adminOnly: false },
+      // OpenMsg: autoreply rules, fixed or AI
+      { to: '/automations', icon: Bot, key: 'automations' as const, adminOnly: false },
       { to: '/webhooks', icon: Webhook, key: 'webhooks' as const, adminOnly: false },
       { to: '/message-tester', icon: Send, key: 'messageTester' as const, adminOnly: false },
     ],

@@ -222,6 +222,10 @@ services:
       - META_CLOUD_MAX_RPS=${META_CLOUD_MAX_RPS:-}
       - META_WEBHOOK_VERIFY_TOKEN=${META_WEBHOOK_VERIFY_TOKEN:-}
       - META_APP_SECRET=${META_APP_SECRET:-}
+      # OpenMsg: AI autoreplies through the codex-gateway service (profile `ai`). Blank leaves the AI off;
+      # set CODEX_GATEWAY_URL=http://codex-gateway:8080 and the same CODEX_GATEWAY_TOKEN the gateway gets.
+      - CODEX_GATEWAY_URL=${CODEX_GATEWAY_URL:-}
+      - CODEX_GATEWAY_TOKEN=${CODEX_GATEWAY_TOKEN:-}
       # Inbound media: the response budget for inline media on the message list, and the download
       # limits. Forwarded so they can be tuned from .env without editing this file.
       - MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES=${MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES:-}
@@ -534,6 +538,34 @@ services:
       - 'com.openwa.service=storage'
       - 'com.openwa.builtin=true'
 
+  # ===== OPTIONAL (OpenMsg): AI gateway for AI autoreplies =====
+  # Runs the Codex CLI signed in to a ChatGPT account (connected from the dashboard, Autoreplies > AI
+  # account) and answers openwa-api on the internal network only: no published port. Start it with
+  # `docker compose --profile ai up -d` (or COMPOSE_PROFILES=ai). The encrypted credential lives in the
+  # codex-data volume. See codex-gateway/README.md.
+  codex-gateway:
+    build:
+      context: ./codex-gateway
+    container_name: openwa-codex-gateway
+    profiles: ['ai']
+    restart: unless-stopped
+    networks:
+      - openwa-network
+    security_opt:
+      - 'no-new-privileges:true'
+    mem_limit: ${CODEX_GATEWAY_MEM_LIMIT:-1g}
+    environment:
+      - GATEWAY_TOKEN=${CODEX_GATEWAY_TOKEN:-}
+      - CODEX_AUTH_KEY=${CODEX_AUTH_KEY:-}
+      - CODEX_MODEL=${CODEX_MODEL:-gpt-5.6-luna}
+      - CODEX_EFFORT=${CODEX_EFFORT:-low}
+    volumes:
+      - codex-data:/data
+    expose:
+      - '8080'
+    labels:
+      - 'com.openwa.service=ai-gateway'
+
 volumes:
   # Pin explicit volume names so the compose path and the Docker-API orchestration path (which uses
   # the literal `openwa_<svc>-data` names in docker.service.ts) bind the SAME volume regardless of the
@@ -549,6 +581,9 @@ volumes:
     driver: local
   minio-data:
     name: openwa_minio-data
+    driver: local
+  codex-data:
+    name: openwa_codex-data
     driver: local
 
 networks:

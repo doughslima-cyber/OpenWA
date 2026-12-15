@@ -20,6 +20,14 @@ const CONDITIONS_DESCRIPTION =
   "a message received through a contact's broadcast list is filed under the sender's chat (`kind` " +
   'individual), so it matches.';
 
+/** Longest AI instructions a rule may carry (OpenMsg). */
+export const AUTOMATION_AI_PROMPT_MAX_LENGTH = 4000;
+
+const AI_PROMPT_DESCRIPTION =
+  'OpenMsg: instructions for an AI reply. When set, the answer is generated from these instructions and ' +
+  "the chat's recent messages, and replyText becomes the fallback sent when the AI is off, fails or " +
+  'times out. Null or omitted keeps the fixed replyText.';
+
 const COOLDOWN_DESCRIPTION =
   'Quiet period per chat, in seconds: after the rule replies in a chat it stays silent there for ' +
   'this long (default 60, 0 disables). This is the guard against two auto-repliers answering each ' +
@@ -43,6 +51,17 @@ export class CreateAutomationRuleDto {
   @MaxLength(MESSAGE_TEXT_MAX_LENGTH)
   @NoNulCharacter()
   replyText!: string;
+
+  @ApiPropertyOptional({
+    description: AI_PROMPT_DESCRIPTION,
+    maxLength: AUTOMATION_AI_PROMPT_MAX_LENGTH,
+    nullable: true,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(AUTOMATION_AI_PROMPT_MAX_LENGTH)
+  @NoNulCharacter()
+  aiPrompt?: string | null;
 
   @ApiPropertyOptional({ description: CONDITIONS_DESCRIPTION })
   @IsOptional()
@@ -90,6 +109,17 @@ export class UpdateAutomationRuleDto {
   @NoNulCharacter()
   replyText?: string;
 
+  @ApiPropertyOptional({
+    description: AI_PROMPT_DESCRIPTION,
+    maxLength: AUTOMATION_AI_PROMPT_MAX_LENGTH,
+    nullable: true,
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(AUTOMATION_AI_PROMPT_MAX_LENGTH)
+  @NoNulCharacter()
+  aiPrompt?: string | null;
+
   @ApiPropertyOptional({ description: CONDITIONS_DESCRIPTION })
   @IsOptional()
   @IsValidWebhookFilters()
@@ -134,6 +164,10 @@ export class AutomationRuleResponseDto {
   @ApiProperty()
   @Expose()
   replyText!: string;
+
+  @ApiPropertyOptional({ description: AI_PROMPT_DESCRIPTION, nullable: true, type: String })
+  @Expose()
+  aiPrompt!: string | null;
 
   @ApiProperty()
   @Expose()

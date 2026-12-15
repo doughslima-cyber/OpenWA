@@ -47,6 +47,9 @@ OPENMSG.md
 docs/plans/
 docs/superpowers/
 
+# OpenMsg AI gateway — its own image, built from its own context (codex-gateway/)
+codex-gateway/
+
 # IDE
 .idea/
 .vscode/
