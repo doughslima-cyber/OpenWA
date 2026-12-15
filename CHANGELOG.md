@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Sign in to the dashboard with email and password. Each sign-in mints an expiring API key with the user's role, and a password set by someone else must be replaced before a key is issued.
+- Manage dashboard users (admin only) and change your own password under My account; seed the first admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
+
+### Changed
+
+- Document the inactive OpenMsg campaign-reply workflow in n8n, credential setup, verified checks, and activation requirements.
+- The dashboard login screen no longer accepts an API key; API keys stay the credential for API clients and integrations.
+- Rebrand the dashboard as OpenMsg (logo, favicon, title, indigo palette).
+
 ## [0.39.1] - 2026-12-15
 
 ### Fixed
@@ -1912,8 +1923,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Sign in to the dashboard with email and password. Each sign-in mints an expiring API key with the user's role, and a password set by someone else must be replaced before a key is issued.
-- Manage dashboard users (admin only) and change your own password under My account; seed the first admin from `ADMIN_EMAIL` / `ADMIN_PASSWORD`.
 - Allow chat-restricted API keys to subscribe to chat WebSocket events.
 - Allow chat-restricted MCP keys to read and send within their chat allowlist using the REST authorization rules.
 - Carry `chatId` in `message.ack` and `message.failed` payloads so a webhook `chatId` or `kind` filter scopes delivery events per chat.
@@ -1952,12 +1961,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The JavaScript SDK release builds, tests and packs the tarball in a job without the publish credential, and a second job publishes that tarball; the Java SDK release runs its tests in a job without the Maven Central token and the signing key.
 - The release workflow reads the version it extracts the release notes for from the environment instead of interpolating it into the script.
 - Dependabot watches the Python, Java, PHP and Go SDK manifests.
-
-### Changed
-
-- Document the inactive OpenMsg campaign-reply workflow in n8n, credential setup, verified checks, and activation requirements.
-- The dashboard login screen no longer accepts an API key; API keys stay the credential for API clients and integrations.
-- Rebrand the dashboard as OpenMsg (logo, favicon, title, indigo palette).
 
 ### Fixed
 
