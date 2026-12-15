@@ -130,6 +130,17 @@ describe('automationRules table importer', () => {
     expect(conditions(null)).toBeNull();
     expect(conditions(undefined)).toBeNull();
   });
+
+  // OpenMsg: a restore deletes and recreates every rule, so a dropped aiPrompt would silently turn
+  // each AI rule into its fixed fallback.
+  it('restores aiPrompt, and leaves it null for archives made before the column', () => {
+    const aiPrompt = (row: Record<string, unknown>): unknown =>
+      automationRules!.map({ id: 'rule-1', conditions: null, ...row } as never)[9];
+    expect(automationRules!.sql).toMatch(/"aiPrompt"\)\s+VALUES \(.*\$10\)/s);
+    expect(aiPrompt({ aiPrompt: 'Você é o assistente da padaria.' })).toBe('Você é o assistente da padaria.');
+    expect(aiPrompt({ aiPrompt: null })).toBeNull();
+    expect(aiPrompt({})).toBeNull();
+  });
 });
 
 /**
@@ -201,7 +212,7 @@ describe('table importers: NUL in free text', () => {
     ['webhookDeliveryFailures', { id: 'wf1', lastError: nul }, [9]],
     ['integrationDeliveryFailures', { id: 'df1', lastError: nul }, [7]],
     ['templates', { id: 't1', name: nul, body: nul, header: nul, footer: nul }, [2, 3, 4, 5]],
-    ['automationRules', { id: 'r1', name: nul, replyText: nul }, [2, 5]],
+    ['automationRules', { id: 'r1', name: nul, replyText: nul, aiPrompt: nul }, [2, 5, 9]],
   ])('drops it from the %s text columns', (key, row, columns) => {
     const params = mapped(key, row);
     columns.forEach(index => expect(params[index]).toBe('ab'));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -66,6 +66,32 @@ test("login por código: mostra o código, guarda a credencial ao aprovar e info
   assert.equal(done.status, "connected");
   assert.equal(done.account.email, "ia@openmsg.test");
   assert.deepEqual(saved, [AUTH]);
+});
+
+test("um novo login cancela o anterior, e o fim tardio do processo cancelado não derruba o novo", async () => {
+  const children = [];
+  const spawnImpl = (command, args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.options = options;
+    // Como no processo real, o "close" de um kill chega depois, de forma assíncrona.
+    child.kill = () => setTimeout(() => child.emit("close", null), 5);
+    children.push(child);
+    setImmediate(() => child.stdout.emit("data", DEVICE_OUTPUT));
+    return child;
+  };
+  const login = createDeviceLogin({ codexArgs: (args) => ["codex", ...args], onConnected: async () => {}, spawnImpl });
+  const first = await login.start();
+  const second = await login.start();
+  assert.notEqual(first.id, second.id);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(login.status(second.id).status, "pending");
+  assert.ok(existsSync(children[1].options.env.CODEX_HOME), "a pasta do login novo foi apagada");
+  writeFileSync(join(children[1].options.env.CODEX_HOME, "auth.json"), JSON.stringify(AUTH));
+  children[1].emit("close", 0);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(login.status(second.id).status, "connected");
 });
 
 test("sem conexão, a tarefa é recusada na hora com 503, para o OpenMsg mandar o texto de reserva", async () => {
