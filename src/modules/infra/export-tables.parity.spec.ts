@@ -4,6 +4,7 @@ import { DataSource, getMetadataArgsStorage } from 'typeorm';
 import { EXPORT_TABLES, EXPORT_TABLE_EXCLUSIONS } from './export-tables';
 import { TABLE_IMPORTERS } from './table-importers';
 import { InfraDataService } from './infra-data.service';
+import { readExport } from '../../../test/helpers/read-export';
 
 /**
  * The backup parity guard. The export registry is the one place the table set may be decided, and
@@ -40,8 +41,8 @@ const DATA_ENTITY_ROOTS = [
   'modules/automation',
   'modules/campaign',
 ];
-// The main-connection (auth/audit) roots; their tables are not this endpoint's payload.
-const MAIN_ENTITY_ROOTS = ['modules/auth', 'modules/audit'];
+// The main-connection (auth, audit, shared plugin state) roots; their tables are not this endpoint's payload.
+const MAIN_ENTITY_ROOTS = ['modules/auth', 'modules/audit', 'core/plugins'];
 
 type Connection = 'data' | 'main' | 'unclassified';
 
@@ -210,7 +211,7 @@ describe('InfraDataService.exportData validates the registry against live entity
         .filter(table => table !== 'messages')
         .map(tableName => ({ tableName })),
     };
-    await expect(build(ds).exportData()).rejects.toThrow(/entity metadata does not know it/);
+    await expect(readExport(build(ds).exportData())).rejects.toThrow(/entity metadata does not know it/);
     expect(query).not.toHaveBeenCalled(); // refused BEFORE a single table was read
   });
 
@@ -220,26 +221,28 @@ describe('InfraDataService.exportData validates the registry against live entity
       query,
       entityMetadatas: [...registryTables(), 'shiny_new_table'].map(tableName => ({ tableName })),
     };
-    await expect(build(ds).exportData()).rejects.toThrow(/no backup decision/);
+    await expect(readExport(build(ds).exportData())).rejects.toThrow(/no backup decision/);
     expect(query).not.toHaveBeenCalled();
   });
 
-  it('exports past the guard when the metadata carries the excluded tables, the campaign ones included', async () => {
+  it('exports past the guard when the metadata carries the excluded tables, the campaign ones included', () => {
     const query = jest.fn().mockResolvedValue([]);
     const excluded = Object.keys(EXPORT_TABLE_EXCLUSIONS);
     expect(excluded).toEqual(expect.arrayContaining(['campaigns', 'campaign_recipients']));
     const ds = { query, entityMetadatas: [...registryTables(), ...excluded].map(tableName => ({ tableName })) };
 
-    await expect(build(ds).exportData()).resolves.toBeDefined();
-    expect(query).toHaveBeenCalled();
+    // The guard runs before the export reads a table; the streamed export itself needs more of the
+    // DataSource than this stub has, so the check is that the guard lets these tables through.
+    const service = build(ds) as unknown as { assertExportRegistryMatchesMetadata(): void };
+    expect(() => service.assertExportRegistryMatchesMetadata()).not.toThrow();
   });
 });
 
 describe('the import clears every re-inserted table that DELETE FROM sessions cannot cascade', () => {
   const src = readFileSync(join(__dirname, 'infra-data.service.ts'), 'utf8');
-  const sessionsDelete = src.indexOf("'DELETE FROM sessions'");
+  const sessionsDelete = src.indexOf("deleteRows('sessions')");
   // These tables carry no FK to sessions (a sessionId, where present, is provenance, not a foreign
-  // key), so the import's `DELETE FROM sessions` never reaches them. They are re-inserted from the
+  // key), so the import's delete of the sessions never reaches them. They are re-inserted from the
   // archive, so without an explicit clear a restore onto an instance that already holds their rows
   // collides on PK and the all-or-nothing gate rolls the whole import back (the exact restore-onto-self
   // flow). The set is derived from the registry, so a new table is covered without editing this spec.

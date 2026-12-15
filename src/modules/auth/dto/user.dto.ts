@@ -1,6 +1,6 @@
 import { IsBoolean, IsEmail, IsEnum, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { ToStrictBoolean } from '../../../common/utils/strict-boolean';
+import { ToStrictBoolean, ToStrictString } from '../../../common/utils/strict-boolean';
 import { MaxCodePoints } from '../../../common/validation/max-code-points';
 import { ApiKeyRole } from '../entities/api-key.entity';
 
@@ -11,11 +11,13 @@ const USER_PASSWORD_MAX_LENGTH = 200;
 
 export class LoginDto {
   @ApiProperty({ description: 'Email address of the dashboard user.', example: 'ana@example.com', maxLength: 254 })
+  @ToStrictString()
   @IsString()
   @MaxLength(254)
   email!: string;
 
   @ApiProperty({ description: 'Password of the dashboard user.', example: 'correct horse battery', maxLength: 200 })
+  @ToStrictString()
   @IsString()
   @MaxLength(USER_PASSWORD_MAX_LENGTH)
   password!: string;
@@ -28,6 +30,7 @@ export class LoginDto {
     minLength: USER_PASSWORD_MIN_LENGTH,
     maxLength: USER_PASSWORD_MAX_LENGTH,
   })
+  @ToStrictString()
   @IsOptional()
   @IsString()
   @MinLength(USER_PASSWORD_MIN_LENGTH)
@@ -37,6 +40,7 @@ export class LoginDto {
 
 export class ChangePasswordDto {
   @ApiProperty({ description: 'The current password.', example: 'correct horse battery', maxLength: 200 })
+  @ToStrictString()
   @IsString()
   @MaxLength(USER_PASSWORD_MAX_LENGTH)
   currentPassword!: string;
@@ -47,6 +51,7 @@ export class ChangePasswordDto {
     minLength: USER_PASSWORD_MIN_LENGTH,
     maxLength: USER_PASSWORD_MAX_LENGTH,
   })
+  @ToStrictString()
   @IsString()
   @MinLength(USER_PASSWORD_MIN_LENGTH)
   @MaxLength(USER_PASSWORD_MAX_LENGTH)
@@ -60,6 +65,7 @@ export class CreateUserDto {
   email!: string;
 
   @ApiProperty({ description: 'Display name.', example: 'Ana Souza', minLength: 1, maxLength: 100 })
+  @ToStrictString()
   @IsString()
   @MinLength(1)
   @MaxCodePoints(100)
@@ -71,6 +77,7 @@ export class CreateUserDto {
     minLength: USER_PASSWORD_MIN_LENGTH,
     maxLength: USER_PASSWORD_MAX_LENGTH,
   })
+  @ToStrictString()
   @IsString()
   @MinLength(USER_PASSWORD_MIN_LENGTH)
   @MaxLength(USER_PASSWORD_MAX_LENGTH)
@@ -84,6 +91,7 @@ export class CreateUserDto {
 
 export class UpdateUserDto {
   @ApiPropertyOptional({ description: 'Display name.', example: 'Ana Souza', minLength: 1, maxLength: 100 })
+  @ToStrictString()
   @IsOptional()
   @IsString()
   @MinLength(1)
@@ -107,6 +115,7 @@ export class UpdateUserDto {
     minLength: USER_PASSWORD_MIN_LENGTH,
     maxLength: USER_PASSWORD_MAX_LENGTH,
   })
+  @ToStrictString()
   @IsOptional()
   @IsString()
   @MinLength(USER_PASSWORD_MIN_LENGTH)

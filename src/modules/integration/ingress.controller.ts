@@ -1,4 +1,5 @@
-import { All, Controller, Param, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { All, Controller, Param, Query, Req, Res, UseFilters, UseGuards } from '@nestjs/common';
+import { BaseExceptionFilter } from '@nestjs/core';
 import { SkipThrottle } from '@nestjs/throttler';
 import { ApiTags, ApiOkResponse, ApiParam, ApiResponse } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
@@ -21,6 +22,9 @@ import { InstanceThrottlerGuard } from './instance-throttler.guard';
 // delivery's signature verifies. The client tier counts every request, including one the instance
 // bucket then sheds, so a tenant pushing one shared IP past INGRESS_IP_LIMIT sheds its neighbours too.
 @SkipThrottle()
+// Nest's own filter, chosen ahead of the global ones: a provider retries on the statuses this route documents, and
+// its 503 says the delivery was not stored, which a database failing mid-delivery cannot promise.
+@UseFilters(BaseExceptionFilter)
 @Controller('ingress')
 export class IngressController {
   constructor(private readonly ingress: IngressService) {}
@@ -58,7 +62,10 @@ export class IngressController {
   })
   @ApiResponse({
     status: 202,
-    description: 'Webhook accepted and queued for async plugin processing (the primary success path).',
+    description:
+      'Webhook accepted (the primary success path). With the queue on it is queued for async plugin processing. ' +
+      'With the queue off a route without a response contract answers after the plugin ran inline (at most 5 s), ' +
+      'and a route with one answers first and dispatches inline after.',
   })
   @ApiResponse({
     status: 400,
@@ -80,7 +87,7 @@ export class IngressController {
   @ApiResponse({
     status: 503,
     description:
-      "A route whose response contract declares a `session-alive` preflight, when the bound session has no running engine or its engine has failed (a starting, reconnecting or QR-pending session is answered with the route's ack). The delivery is not persisted, so the provider's retry is treated as a new one; `Retry-After` carries the delay.",
+      "A route that declares a response contract, while its plugin is still being restored after startup or when its `session-alive` preflight finds the bound session with no running engine or a failed one (a starting, reconnecting or QR-pending session is answered with the route's ack). The delivery is not persisted, so the provider's retry is treated as a new one; `Retry-After` carries the delay. A route without a response contract is accepted while its plugin restores.",
   })
   async receive(
     @Param('pluginId') pluginId: string,

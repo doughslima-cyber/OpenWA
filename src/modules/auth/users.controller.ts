@@ -1,7 +1,8 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Patch, Post, Req } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
-import { CurrentApiKey, RequireRole, RequireUnscopedKey } from './decorators/auth.decorators';
+import { Capability, CurrentApiKey, RequireRole, RequireUnscopedKey } from './decorators/auth.decorators';
+import { ApiKeyCapability } from './api-key-permissions';
 import { ApiKey, ApiKeyRole } from './entities/api-key.entity';
 import { User } from './entities/user.entity';
 import { CreateUserDto, UpdateUserDto, UserResponseDto } from './dto/user.dto';
@@ -37,6 +38,7 @@ export class UsersController {
     return { apiKey: actor, method: req.method, path: req.path };
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Get()
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'List dashboard users (admin only)' })
@@ -49,6 +51,7 @@ export class UsersController {
     return (await this.usersService.findAll()).map(toUserResponse);
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Post()
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Create a dashboard user (admin only)' })
@@ -68,6 +71,7 @@ export class UsersController {
     return toUserResponse(user);
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Patch(':id')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Update a dashboard user (admin only)' })
@@ -101,6 +105,7 @@ export class UsersController {
     return toUserResponse(user);
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Delete(':id')
   @RequireRole(ApiKeyRole.ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)

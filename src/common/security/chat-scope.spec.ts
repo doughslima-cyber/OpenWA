@@ -46,6 +46,24 @@ describe('chat-scope', () => {
     expect(await chatIdAllowed(scope, '888000222@lid', single)).toBe(false);
   });
 
+  // `<n>.0@c.us` is the account `<n>` on both engines, and `<n>0@c.us` is another person.
+  it('reads a .0 agent suffix as the account it names, on both sides of the check', async () => {
+    const scope = buildChatScope([`${PHONE}@c.us`]);
+    expect(await chatIdAllowed(scope, `${PHONE}.0@c.us`, single)).toBe(true);
+    expect(await chatIdAllowed(buildChatScope([`${PHONE}0@c.us`]), `${PHONE}.0@c.us`, single)).toBe(false);
+    expect(await chatIdAllowed(scope, `${PHONE}0@c.us`, single)).toBe(false);
+    const entry = buildChatScope([`${PHONE}.0@c.us`]);
+    expect(filterByChatScope(entry, [`${PHONE}@c.us`, `${PHONE}0@c.us`], id => id)).toEqual([`${PHONE}@c.us`]);
+  });
+
+  it('reads a .0 agent suffix written more than once as the same account', async () => {
+    const scope = buildChatScope([`${PHONE}@c.us`]);
+    expect(await chatIdAllowed(scope, `${PHONE}.0.0@c.us`, single)).toBe(true);
+    expect(await chatIdAllowed(scope, `${PHONE}.0.0.0@c.us`, single)).toBe(true);
+    const entry = buildChatScope([`${PHONE}.0.0@c.us`]);
+    expect(filterByChatScope(entry, [`${PHONE}@c.us`, `${PHONE}0@c.us`], id => id)).toEqual([`${PHONE}@c.us`]);
+  });
+
   it('does NOT let a phone entry admit the @lid with the same digits', async () => {
     const scope = buildChatScope([`${PHONE}@c.us`]);
     // A lid's digits are not a phone number: `<phone>@lid` is a different entity unless the table
@@ -93,6 +111,18 @@ describe('chat-scope', () => {
     expect(chatScopeAllows(lidScope, `${PHONE}@c.us`)).toBe(true);
     // The literal scope is returned unchanged without a directory.
     expect(await buildExpandedChatScope([`${LID}@lid`])).toEqual(buildChatScope([`${LID}@lid`]));
+  });
+
+  it('drops an item that carries no chat id from a fenced list', () => {
+    const scope = buildChatScope([`${PHONE}@c.us`]);
+    const items: Array<{ id: string | null | undefined }> = [{ id: null }, { id: undefined }, { id: `${PHONE}@c.us` }];
+    expect(filterByChatScope(scope, items, item => item.id)).toEqual([{ id: `${PHONE}@c.us` }]);
+  });
+
+  it('expands a mapped lid to both phone dialects in the filter scope', async () => {
+    const scope = await buildExpandedChatScope([`${LID}@lid`], batch);
+    expect(scope?.allowed.has(`${PHONE}@c.us`)).toBe(true);
+    expect(scope?.allowed.has(`${PHONE}@s.whatsapp.net`)).toBe(true);
   });
 
   it('filters a list to the fenced chats, leaving an unrestricted key untouched', async () => {

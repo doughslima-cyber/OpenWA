@@ -30,11 +30,16 @@ describe('MessagesResource idempotency keys', () => {
     ['send-audio', (c, key) => c.messages.sendAudio('s', { chatId: 'c@c.us', url: 'http://audio', ptt: true }, key)],
     ['send-document', (c, key) => c.messages.sendDocument('s', { chatId: 'c@c.us', base64: 'YQ==', mimetype: 'application/pdf', filename: 'a.pdf' }, key)],
     ['send-sticker', (c, key) => c.messages.sendSticker('s', { chatId: 'c@c.us', url: 'http://sticker', mimetype: 'image/webp' }, key)],
+    ['send-album', (c, key) => c.messages.sendAlbum('s', { chatId: 'c@c.us', items: [{ url: 'http://one' }, { url: 'http://two' }] }, key)],
     ['send-location', (c, key) => c.messages.sendLocation('s', { chatId: 'c@c.us', latitude: 1, longitude: 2 }, key)],
     ['send-contact', (c, key) => c.messages.sendContact('s', { chatId: 'c@c.us', contactName: 'A', contactNumber: '628' }, key)],
     ['send-template', (c, key) => c.messages.sendTemplate('s', { chatId: 'c@c.us', templateName: 'welcome', vars: { name: 'A' } }, key)],
     ['send-poll', (c, key) => c.messages.sendPoll('s', { chatId: 'c@c.us', name: 'Question', options: ['A', 'B'] }, key)],
     ['reply', (c, key) => c.messages.reply('s', { chatId: 'c@c.us', quotedMessageId: 'q', text: 'reply' }, key)],
+    [
+      'click-button',
+      (c, key) => c.messages.clickButton('s', { chatId: 'c@c.us', messageId: 'p', buttonId: 'yes', text: 'Yes' }, key),
+    ],
     ['forward', (c, key) => c.messages.forward('s', { fromChatId: 'a@c.us', toChatId: 'b@c.us', messageId: 'm' }, key)],
   ];
 
@@ -58,6 +63,13 @@ describe('MessagesResource idempotency keys', () => {
     expect(t.lastCall!.body).toEqual(originalBody);
   });
 
+  it('treats a null key from an untyped caller as no key, as the Python and PHP SDKs do', async () => {
+    const t = new MockTransport().on('POST', /\/messages\/send-text$/, { body: { messageId: 'm', timestamp: 1 } });
+    const c = new OpenWAClient({ baseUrl: 'http://localhost', apiKey: 'k', fetch: t.asFetch() });
+    await c.messages.sendText('s', { chatId: 'c@c.us', text: 'hi' }, null as unknown as string);
+    expect(t.lastCall!.headers['idempotency-key']).toBeUndefined();
+  });
+
   it('overrides a mixed-case default without changing later calls', async () => {
     const t = new MockTransport().on('POST', /send-text$/, { body: { messageId: 'm', timestamp: 1 } });
     const headers = { 'iDeMpOtEnCy-KeY': 'default-key', 'X-Trace': 'trace' };
@@ -71,7 +83,7 @@ describe('MessagesResource idempotency keys', () => {
     expect(t.lastCall!.headers['idempotency-key']).toBe('default-key');
   });
 
-  it.each(['', 'has space', ' key', 'key ', 'key\n', 'key\t', 'caf\u00e9', 'x'.repeat(256)])(
+  it.each(['', 'has space', ' key', 'key ', 'key\n', 'key\t', 'caf\u00e9', 'a\u007fb', 'x'.repeat(256)])(
     'rejects invalid key %j before transport',
     async key => {
       const t = new MockTransport().on('POST', /send-text$/, { body: { messageId: 'm', timestamp: 1 } });
@@ -81,7 +93,7 @@ describe('MessagesResource idempotency keys', () => {
     },
   );
 
-  it.each(['!', 'x'.repeat(255)])('accepts visible ASCII key %j', async key => {
+  it.each(['!', '~', 'x', 'x'.repeat(255)])('accepts visible ASCII key %j', async key => {
     const t = new MockTransport().on('POST', /send-text$/, { body: { messageId: 'm', timestamp: 1 } });
     const c = new OpenWAClient({ baseUrl: 'http://localhost', apiKey: 'k', fetch: t.asFetch() });
     await c.messages.sendText('s', { chatId: 'c@c.us', text: 'hi' }, key);
@@ -119,6 +131,17 @@ describe('MessagesResource — exact paths', () => {
       allowMultipleAnswers: true,
     });
     expect(res.messageId).toBe('m2');
+  });
+
+  it('sendAlbum posts the photos to /messages/send-album and returns the album', async () => {
+    const album = { albumId: 'A1', messages: [{ messageId: 'm1', timestamp: 1 }, { messageId: 'm2', timestamp: 2 }] };
+    const t = new MockTransport().on('POST', /send-album$/, { body: album });
+    const items = [{ url: 'http://one', caption: 'one' }, { base64: 'YQ==', mimetype: 'image/jpeg' }];
+
+    await expect(client(t).messages.sendAlbum('s', { chatId: 'a@c.us', items })).resolves.toEqual(album);
+
+    expect(t.lastCall!.url).toBe('http://x/api/sessions/s/messages/send-album');
+    expect(t.lastCall!.body).toEqual({ chatId: 'a@c.us', items });
   });
 
   it('sendImage posts to /messages/send-image', async () => {
@@ -290,6 +313,12 @@ describe('MessagesResource — exact paths', () => {
     const t = new MockTransport().on('GET', /\/reactions$/, { body: [] });
     await client(t).messages.reactions('s', 'a@c.us', 'm1');
     expect(t.lastCall!.url).toContain('/a@c.us/m1/reactions');
+  });
+
+  it('receipts puts chatId and messageId in the path', async () => {
+    const t = new MockTransport().on('GET', /\/receipts$/, { body: { delivery: [], read: [], played: [] } });
+    await client(t).messages.receipts('s', 'a@c.us', 'm1');
+    expect(t.lastCall!.url).toContain('/a@c.us/m1/receipts');
   });
 
   it('sendBulk + batchStatus + cancelBatch', async () => {

@@ -1,10 +1,14 @@
 import { randomBytes } from 'node:crypto';
 import { DataSource } from 'typeorm';
 import { InfraDataService } from './infra-data.service';
+import { readExport } from '../../../test/helpers/read-export';
 import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from '../webhook/entities/webhook.entity';
 import { Message } from '../message/entities/message.entity';
 import { MessageBatch } from '../message/entities/message-batch.entity';
+import { MessageBatchResult } from '../message/entities/message-batch-result.entity';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
+import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
 import { Template } from '../template/entities/template.entity';
 import { BaileysStoredMessage } from '../../engine/adapters/baileys-stored-message.entity';
 import { LidMapping } from '../../engine/identity/lid-mapping.entity';
@@ -76,6 +80,7 @@ describe('meta_cloud_accounts in the /infra backup', () => {
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,
@@ -88,6 +93,8 @@ describe('meta_cloud_accounts in the /infra backup', () => {
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
+        SendIdempotencyKey,
         MetaCloudAccount,
       ],
       synchronize: true,
@@ -129,7 +136,7 @@ describe('meta_cloud_accounts in the /infra backup', () => {
   };
 
   it('C93 the export carries the account row with its number and WABA, and no token in any form', async () => {
-    const dump = await service.exportData();
+    const dump = await readExport(service.exportData());
 
     const rows = accountRows(dump.tables);
     expect(rows).toHaveLength(1);
@@ -140,7 +147,7 @@ describe('meta_cloud_accounts in the /infra backup', () => {
   });
 
   it('C93 the exported row carries each of the ten exported columns with its seeded value', async () => {
-    const dump = await service.exportData();
+    const dump = await readExport(service.exportData());
 
     const rows = accountRows(dump.tables);
     expect(rows).toHaveLength(1);
@@ -148,7 +155,7 @@ describe('meta_cloud_accounts in the /infra backup', () => {
   });
 
   it('C94 restoring the export recreates the account row with a NULL token', async () => {
-    const dump = await service.exportData();
+    const dump = await readExport(service.exportData());
 
     const res = await service.importData({ tables: dump.tables });
 
@@ -166,7 +173,7 @@ describe('meta_cloud_accounts in the /infra backup', () => {
   });
 
   it('C94 the restored row holds each of the ten exported columns with its seeded value', async () => {
-    const dump = await service.exportData();
+    const dump = await readExport(service.exportData());
     await ds.getRepository(MetaCloudAccount).clear();
 
     const res = await service.importData({ tables: dump.tables });
@@ -179,7 +186,7 @@ describe('meta_cloud_accounts in the /infra backup', () => {
   });
 
   it('C94 a hand-edited archive carrying both token columns still restores them as NULL', async () => {
-    const dump = await service.exportData();
+    const dump = await readExport(service.exportData());
     const rows = accountRows(dump.tables);
     expect(rows).toHaveLength(1);
     rows[0].accessTokenEnc = encryptMetaToken(TOKEN, key);
@@ -194,7 +201,7 @@ describe('meta_cloud_accounts in the /infra backup', () => {
   });
 
   it('C95 the export counts carry metaCloudAccounts equal to the exported rows', async () => {
-    const dump = await service.exportData();
+    const dump = await readExport(service.exportData());
 
     expect((dump.counts as unknown as Record<string, number>).metaCloudAccounts).toBe(1);
     expect(accountRows(dump.tables)).toHaveLength(1);

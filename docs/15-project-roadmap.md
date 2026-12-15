@@ -40,8 +40,8 @@ timeline
                  : Bundled Traefik removed
                  : Bring-your-own reverse proxy
 
-    section v0.5.0-v0.24.x - Incremental Releases (Released)
-        Jun-Sep 2026 : Integration Fabric provisioning
+    section v0.5.0-v0.39.x - Incremental Releases (Released)
+        Jun-Oct 2026 : Integration Fabric provisioning
                      : Java & Go SDKs
                      : Live message edits
                      : Chat kind discriminator & status store
@@ -82,12 +82,12 @@ timeline
 | v0.10.x | Chat `kind` discriminator, 24-hour status store, Docker Hub dual-publish                             | ✅ Released |
 | v0.11.0 | SDK poll / profile-picture / status-media coverage, security & reliability hardening                 | ✅ Released |
 | v0.12.x | Session/engine decomposition (`EngineRegistry`), plugin lifecycle and configuration-precedence fixes | ✅ Released |
-| v0.13+  | Incremental releases through v0.24.x; see `CHANGELOG.md`                                             | ✅ Released |
+| v0.13+  | Incremental releases through v0.39.x; see `CHANGELOG.md`                                             | ✅ Released |
 | v1.0.0  | Enterprise Ready (K8s Operator, multi-tenant)                                                        | 📋 Planned  |
 
 > SDK / docs-site / observability features are delivered **incrementally** as they're additive — they no
 > longer gate a single version. The five client SDKs landed this way across `0.7.3`–`0.8.19`; the docs
-> site, a Postman export, Grafana and OpenTelemetry remain open (see §15.6). The version **number**
+> site, a Postman export and OpenTelemetry remain open (see §15.6). The version **number**
 > follows SemVer (see §15.2), not the theme.
 
 ### Risk Buffer
@@ -529,10 +529,10 @@ flowchart LR
         V020[v0.2.0 - i18n, Real-time Chats,<br/>Webhook Delivery-state & Hardening]
     end
 
-    subgraph v0.x["✅ Released (v0.3-v0.24.x)"]
+    subgraph v0.x["✅ Released (v0.3-v0.39.x)"]
         V030[v0.3.0 - Engine Pluggability<br/>Baileys engine + plugin layer]
         V040[v0.4.0 - Single-Port Deployment<br/>Dashboard on API port, no bundled Traefik]
-        V011[v0.5.0-v0.24.x - Incremental releases<br/>see the CHANGELOG]
+        V011[v0.5.0-v0.39.x - Incremental releases<br/>see the CHANGELOG]
     end
 
     subgraph v1.x["v1.x Series - Enterprise"]
@@ -591,7 +591,7 @@ in `0.2.2` and the five client SDKs across `0.7.3`–`0.8.19`; the rest remain o
 | Feature                | Priority | Status                                      | Description                      |
 | ---------------------- | -------- | ------------------------------------------- | -------------------------------- |
 | Prometheus Metrics     | P1       | ✅ Shipped (`GET /api/metrics`, `openwa_*`) | /metrics endpoint for monitoring |
-| Grafana Dashboard      | P2       | ☐ Open                                      | Pre-built monitoring dashboard   |
+| Grafana Dashboard      | P2       | ✅ Shipped (`docs/examples/grafana/`)       | Pre-built monitoring dashboard   |
 | OpenTelemetry Tracing  | P2       | ☐ Open                                      | Distributed tracing support      |
 | Performance Benchmarks | P1       | ☐ Open                                      | Documented performance metrics   |
 | Memory Optimization    | P1       | ☐ Open                                      | Reduced memory per session       |
@@ -657,13 +657,34 @@ PR, and pushing the tag from `main` hands everything else to `.github/workflows/
 - Pick the version per [15.2](#152-version-numbering). Pre-1.0, a release whose `[Unreleased]`
   section has **any** breaking entry or an **Upgrade notes** heading is a MINOR; patch releases
   carry neither.
+- The amd64 image's Chrome for Testing pin (the version in the `Dockerfile`'s download URL) is the
+  current Stable in `last-known-good-versions.json`. Nothing else refreshes it and no image scan sees
+  it, so bump it on `main` first, as the comment above that install describes.
+- The arm64 image installs Debian's `chromium` package and guards its major version with
+  `EXPECTED_ARM64_CHROMIUM_MAJOR` in the `Dockerfile` (checked weekly by `chrome-drift` against
+  Debian `bookworm-security/main/binary-arm64/Packages.xz`). Because the release workflow rebuilds
+  that layer without cache, verify whether Debian moved to a new major (`docker run --rm --platform linux/arm64 docker.io/node:22-slim sh -c 'apt-get update -qq >/dev/null; apt-cache policy chromium'`)
+  and, when bumping `EXPECTED_ARM64_CHROMIUM_MAJOR`, give the release the same browser-major Upgrade
+  note as an amd64 pin bump.
+- The Node base image pin (one digest shared by both `FROM` lines of the `Dockerfile`) equals what
+  `docker buildx imagetools inspect docker.io/node:22-slim` serves, or the newer image carries no Node
+  security release. The scheduled `base-image-drift` job tolerates a newer image for up to a week, so a
+  green run does not show that the pin is current.
+- Name the version wherever the text was written before it was known, in a docs commit on `main` ahead of
+  the release commit: every `next` in the Release column of the Known Upgrade Hazards table in
+  `docs/14-migration-guide.md`, one for each hazard the release added, and every clause that says
+  "after OpenWA <last>", "the release after <last>" or "newer than <last>", such as line 3 of
+  `sdk/README.md`, `docs/18-sdk-design.md` and the SDK READMEs, which becomes "<version> or later".
+  `npm run test:docs` fails on a `next` row once `[Unreleased]` is empty, so a release commit that
+  skips this fails its own CI.
 
 ### The release commit
 
-Five files change on a patch. A MINOR changes six: `SECURITY.md` names the supported minor in its
+Five files change on a patch. A MINOR changes seven: `SECURITY.md` names the supported minor in its
 prose, its table row and its `< X.Y` lower bound, and `npm run check:versions` fails without it — a
-gate that runs on the pushed tag, so omitting it means deleting the tag and cutting again. Nothing
-else belongs in this commit.
+gate that runs on the pushed tag, so omitting it means deleting the tag and cutting again. This roadmap's
+released range (`v0.<minor>.x`, in four places) moves to the new minor, or `npm run test:docs` fails.
+Nothing else belongs in this commit.
 
 ```bash
 npm version --no-git-tag-version <version>   # package.json + package-lock.json
@@ -689,7 +710,8 @@ Then in `CHANGELOG.md`, insert the new heading directly under the retained, now-
 
 `## [<version>]` is not cosmetic: `npm run check:versions` fails without it, and the GitHub Release
 body is extracted from this heading to the next `## [`. An absent or misspelled heading silently
-degrades the release notes to a bare `Release v<version>`.
+degrades the release notes to a bare `Release v<version>`. While `.github/release-notes-sponsor.md`
+exists, the release job appends it under a rule, so a sponsorship's note closes every release body.
 
 ### Verify, commit, tag
 
@@ -702,21 +724,21 @@ and `REDIS_PORT`, which both suites read) and check that jest reports no skipped
 npm run check:versions && npm run openapi:check && npm run lint && npm run format:check
 npx tsc --noEmit -p tsconfig.json && npm run check:dockerignore
 npm run check:sdk-routes && npm run check:sdk-coverage && npm run check:sdk-events && npm run check:sdk-docs
-npm run check:contract-shapes
-CHECK_AUDIT_REQUIRED=1 npm run check:audit && (cd dashboard && npm audit --audit-level=high)
+npm run check:contract-shapes && npm run check:sdk-types
+CHECK_AUDIT_REQUIRED=1 npm run check:audit && (cd dashboard && CHECK_AUDIT_REQUIRED=1 node ../scripts/check-audit.mjs)
 npm run test:cov && npm run test:scripts && npm run test:docs && npm run test:e2e && npm run build && npm run test:engine-real
-cd dashboard && npm run lint && npm run format:check && npm run typecheck && npm run i18n:check && npm run build && npm run test:unit
+cd dashboard && npm run lint && npm run format:check && npm run typecheck && npm run i18n:check && npm run build && npm run test:cov
 ```
 
-`build` also waits on the `scripts-smoke` job (`shellcheck docker-entrypoint.sh scripts/*.sh` and
-`./scripts/smoke-test-backup-restore.sh`, which need `shellcheck` and `sqlite3`) and the `chart` job
+`build` also waits on `audit` (lockfile vulnerability audit), `scripts-smoke` (`shellcheck docker-entrypoint.sh scripts/*.sh` and
+`./scripts/smoke-test-backup-restore.sh`, which need `shellcheck` and `sqlite3`), and `chart`
 (`helm lint`, `helm template` + `kubeconform`, `npm run check:chart` and `actionlint`, all run through
-Docker), and `docker` waits on `test-postgres`. Run those locally when the release touches their files.
+Docker), and `docker-build` waits on `test-postgres` as well. Run those locally when the release touches their files.
 
 ```bash
-# SECURITY.md only on a MINOR; the chart's own `version:` bumps a patch alongside `appVersion`.
+# SECURITY.md and docs/15 only on a MINOR; the chart's own `version:` bumps a patch alongside `appVersion`.
 git switch -c chore/release-<version>
-git add package.json package-lock.json openapi.json CHANGELOG.md charts/openwa/Chart.yaml SECURITY.md
+git add package.json package-lock.json openapi.json CHANGELOG.md charts/openwa/Chart.yaml SECURITY.md docs/15-project-roadmap.md
 git commit -m "chore(release): v<version>"
 git push origin chore/release-<version>   # open the PR to main and merge it once CI is green
 
@@ -725,22 +747,39 @@ git tag -a v<version> -m "v<version>"
 git push origin v<version>
 ```
 
+**Strict server-before-SDK tag order:** when a release also ships SDK updates, always push the server
+tag `v<version>` alone first and wait until `.github/workflows/release.yml` finishes green through
+`verify-published` (and the GitHub Release is published). Only after the server release is live, push
+each changed SDK tag individually, one tag per `git push origin <tag>` command (never batch multiple
+tags in one push, as GitHub can drop push-triggered workflow runs for batched tags, and never publish
+SDK versions ahead of the gateway release they target).
+
 The tag must be annotated and `v`-prefixed; `release.yml` triggers on `v*` and refuses to proceed if
-the tag string and `package.json` disagree.
+the tag string and `package.json` disagree. Its `lint` job also refuses a tag whose commit `main` does not
+hold, so a tag pushed on an unmerged branch publishes nothing. You can also rehearse a release without
+promoting tags or creating a GitHub Release by dispatching `release.yml` manually (`dry_run: true`).
+
+Release runs share one concurrency group, which holds the running release and at most one pending run.
+A tag pushed while one release runs and another waits cancels the waiting one, so push the next tag
+only once the previous run has started, and re-run any release run marked cancelled.
 
 ### What the tag automates
 
 ```mermaid
 flowchart TB
-    A[push tag v*] --> B[lint / test / dashboard / scripts-smoke / chart]
+    A[push tag v*] --> B[lint / audit / test / dashboard / scripts-smoke / chart]
     A --> T[test-postgres]
     B --> C[build]
-    C --> D[docker: multi-arch build, staging tag only]
-    T --> D
+    C --> DB[docker-build: native amd64 + arm64 digest push]
+    T --> DB
+    DB --> D[docker: assemble multi-arch staging manifest]
     D --> E[boot-smoke: run the image on amd64 + arm64]
     D --> F[image-scan: Trivy, CRITICAL/HIGH, fixable only]
+    D --> R[release-tags: drop X.Y and latest when a newer release holds them, and refuse an exact tag that serves another digest]
     E --> G[promote: apply X.Y.Z, X.Y, latest to GHCR + Docker Hub]
     F --> G
+    R --> G
+    R --> I
     G --> H[verify-published: resolve every ref anonymously]
     H --> I[GitHub Release, notes from the CHANGELOG section]
 ```
@@ -753,6 +792,16 @@ GitHub Release is gated on all of it.
 
 A tag with any `-` suffix (for example `-rc.1`, `-beta.1`, `-alpha.1`) is a prerelease: it skips the
 mutable `X.Y` and `latest` channels and is flagged prerelease on GitHub.
+
+For a stable tag, `release-tags` reads which release `X.Y` and `latest` serve on each registry and leaves
+a channel alone when it already serves a newer one, so releasing a patch to an older line or re-running an
+old tag never moves a channel backwards. The exact `X.Y.Z` tag, a prerelease's included, is applied only where
+it is absent or already serves the digest this run built, so a second full run of a published version fails
+before promotion while **Re-run failed jobs**, which keeps the build, still finishes. A channel or tag it cannot read
+fails the release rather than counting as absent; only the registry's own "manifest unknown" answer does.
+`verify-published` then expects only the tags `release-tags` selected. `release-tags` also decides whether
+the GitHub Release is marked Latest: only when this release took every `latest` channel, never for a
+prerelease or a patch to an older line.
 
 ### When a gate fails
 
@@ -771,15 +820,22 @@ Re-using a version is safe precisely because nothing was published under it. A v
 publish before a defect was found must not be re-tagged — never move or reuse an already-pushed tag;
 supersede it with a new release instead (e.g. `v0.10.3` → `v0.10.4`).
 
+A gate that failed outside the image (a Trivy database download or a transient runner/registry error) is recovered with
+**Re-run failed jobs**: the staging image of that run is kept when the build itself succeeded, and the
+re-run promotes it only after the gate passes (with `promote` re-checking live `latest` and `X.Y`
+channels immediately before moving them so a re-run after a newer release cannot regress a channel). When a run is abandoned and the version re-tagged, its
+`smoke-<run_id>` tag stays in the registry; delete that package version once the new release is out,
+after confirming it carries no release tag.
+
 Two failure classes are worth anticipating because they depend on the outside world rather than on
 the change being released:
 
-- **The dependency audit** in the release gate (`npm run check:audit` for the root,
-  `npm audit --audit-level=high` for the dashboard) is time-dependent: a tree that was clean last week
-  can fail on a newly published advisory.
-- **The image scan reads the base image**, including the dependency tree bundled inside its npm CLI,
-  which `npm audit` never sees. Accepted findings live in `.trivyignore`, each with a written
-  justification and the condition for removing it.
+- **The dependency audit** in the release gate (`scripts/check-audit.mjs`, run for the root and for the
+  dashboard) is time-dependent: a tree that was clean last week can fail on a newly published advisory.
+- **The image scan reads the base image**, including OS packages and the Node runtime inside it,
+  which `npm audit` never sees (global `npm`, `npx`, and `corepack` are removed from the production
+  image). Accepted findings live in `.trivyignore`, each with a written justification and the
+  condition for removing it.
 
 ### After the release
 

@@ -1,15 +1,92 @@
 import { ConfigService } from '@nestjs/config';
 import { createLogger } from '../../common/services/logger.service';
 import { HookManager } from '../hooks';
-import { IPlugin, PluginInstance, PluginManifest, PluginStatus, PluginType } from './plugin.interfaces';
-import { PluginStorageService } from './plugin-storage.service';
+import {
+  IPlugin,
+  PluginInstance,
+  PluginManifest,
+  PluginRegistryEntry,
+  PluginStatus,
+  PluginType,
+} from './plugin.interfaces';
+import {
+  applyPluginSessionsDelta,
+  PluginStorageService,
+  type PluginSessionsDelta,
+  type RegistryWriteOptions,
+} from './plugin-storage.service';
 import { PluginHostServices } from './plugin-host-services';
 import { PluginCapabilityContext } from './plugin-capability-context';
 import { PluginSandboxBridge } from './plugin-sandbox-bridge';
 import { PluginWorkerHost } from './sandbox/plugin-worker-host';
 import { unregisterPluginSearchProvider } from './search-provider-registration.util';
+import { seedConfigDefaults } from './config-defaults.util';
 import { resolvePluginMainPath } from './plugin-paths';
 import { META_CLOUD_ENGINE, isMetaCloudEnabled } from '../../engine/session-engine';
+import { assertNotUninstalling } from './plugin-uninstaller';
+import {
+  deepMerge,
+  redirectedHostKeys,
+  restorableConfig,
+  sanitizeSessionConfigsForBaseRedirect,
+} from './plugin-activation';
+
+/** Env-derived base config registered for each built-in PluginInstance, readable by config write helpers. */
+const builtInBaseByPlugin = new WeakMap<PluginInstance, Record<string, unknown>>();
+
+/** WeakRefs to live PluginLifecycle instances so durable async config updates resolve their owner without leaking. */
+const activeLifecycles = new Set<WeakRef<PluginLifecycle>>();
+
+/**
+ * Thrown when persisting secret-stripping updates to `plugin_instances` fails before a base-host
+ * redirect commits to registry.json, so the redirect aborts rather than persisting a split state.
+ */
+export class PluginInstanceSanitizationError extends Error {
+  constructor(pluginId: string, cause: unknown) {
+    super(
+      `Failed to sanitize plugin instances for ${pluginId} before redirecting base host: ${
+        cause instanceof Error ? cause.message : String(cause)
+      }`,
+      { cause },
+    );
+    this.name = 'PluginInstanceSanitizationError';
+  }
+}
+
+/** Return the env-derived base config of a registered built-in plugin, or undefined for extensions. */
+export function getBuiltInBaseConfig(plugin: PluginInstance): Record<string, unknown> | undefined {
+  return builtInBaseByPlugin.get(plugin);
+}
+
+/** Static config object or deferred builder evaluated inside the per-plugin config serialization lock. */
+export type PluginConfigInput =
+  | Record<string, unknown>
+  | ((plugin: PluginInstance, storedConfig?: Record<string, unknown>) => Record<string, unknown>);
+
+/**
+ * Apply a base config update durably through the plugin's owning PluginLifecycle: any persisted
+ * `plugin_instances` rows inheriting a redirected host key are sanitized in the database BEFORE
+ * registry.json is written. Returns `false` when `plugin` does not belong to a live PluginLifecycle
+ * (for example, in unit tests using a mocked PluginLoaderService).
+ */
+export async function updatePluginConfigDurable(
+  plugin: PluginInstance,
+  config: PluginConfigInput,
+  opts?: RegistryWriteOptions,
+): Promise<boolean> {
+  for (const ref of activeLifecycles) {
+    const lifecycle = ref.deref();
+    if (!lifecycle) {
+      activeLifecycles.delete(ref);
+      continue;
+    }
+    if (lifecycle.ownsPlugin(plugin)) {
+      await lifecycle.updatePluginConfigDurable(plugin.manifest.id, config, opts);
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * The runtime half of the plugin loader: everything that happens to a plugin AFTER the boot scan has
@@ -24,8 +101,16 @@ import { META_CLOUD_ENGINE, isMetaCloudEnabled } from '../../engine/session-engi
  * signature — which specs build directly — is unchanged.
  */
 export class PluginLifecycle {
-  /** Plugin ids whose enable() is in flight — a synchronous lock so concurrent enables can't double-run. */
-  private readonly enabling = new Set<string>();
+  /** In-flight enables by plugin id so concurrent enables are rejected and unload awaits completion. */
+  private readonly enabling = new Map<string, Promise<void>>();
+  /** In-flight disables by plugin id, so a concurrent disable joins the running teardown. */
+  private readonly disabling = new Map<string, Promise<void>>();
+  /** In-flight unloads by plugin id, so concurrent enables are rejected before spawning a worker. */
+  private readonly unloading = new Set<string>();
+  /** Per-plugin serialization chain for durable config, session-config, and session-activation writes. */
+  private readonly configQueues = new Map<string, Promise<void>>();
+  /** The env-derived config each built-in was registered with, under the operator's stored keys. */
+  private readonly builtInBase = new Map<string, Record<string, unknown>>();
 
   constructor(
     // The LOADER's logger, deliberately — lifecycle lines carry the PluginLoaderService tag, and
@@ -49,12 +134,41 @@ export class PluginLifecycle {
     private readonly sandboxHosts: Map<string, PluginWorkerHost>,
     private readonly lastSandboxHookError: Map<string, { event: string; error: string; at: Date }>,
     private readonly pluginsDir: string,
-  ) {}
+  ) {
+    activeLifecycles.add(new WeakRef(this));
+  }
 
-  async enablePlugin(pluginId: string): Promise<void> {
+  /** Serialize durable config/session mutations per plugin id without blocking enable or disable. */
+  private enqueueConfigMutation<T>(pluginId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.configQueues.get(pluginId) ?? Promise.resolve();
+    const run = previous.then(fn, fn);
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    const tracked: Promise<void> = tail.finally(() => {
+      if (this.configQueues.get(pluginId) === tracked) {
+        this.configQueues.delete(pluginId);
+      }
+    });
+    this.configQueues.set(pluginId, tracked);
+    return run;
+  }
+
+  /** Whether this lifecycle's plugin registry map holds `plugin` by identity. */
+  ownsPlugin(plugin: PluginInstance): boolean {
+    return this.plugins.get(plugin.manifest.id) === plugin;
+  }
+
+  async enablePlugin(pluginId: string, opts?: { persistStatus?: boolean }): Promise<void> {
+    const persistStatus = opts?.persistStatus ?? true;
     const plugin = this.plugins.get(pluginId);
     if (!plugin) {
       throw new Error(`Plugin ${pluginId} not found`);
+    }
+    assertNotUninstalling(pluginId, plugin);
+    if (this.unloading.has(pluginId)) {
+      throw new Error(`Plugin ${pluginId} is being unloaded`);
     }
 
     if (plugin.status === PluginStatus.ENABLED) {
@@ -82,11 +196,37 @@ export class PluginLifecycle {
     if (this.enabling.has(pluginId)) {
       throw new Error(`Plugin ${pluginId} is already being enabled`);
     }
-    this.enabling.add(pluginId);
+    const running = this.performEnable(pluginId, plugin, persistStatus).finally(() => {
+      if (this.enabling.get(pluginId) === running) {
+        this.enabling.delete(pluginId);
+      }
+    });
+    this.enabling.set(pluginId, running);
+    return running;
+  }
+
+  /** Whether an enablePlugin() call is currently in flight for `pluginId`. */
+  isEnabling(pluginId: string): boolean {
+    return this.enabling.has(pluginId);
+  }
+
+  /** Wait for any in-flight enablePlugin() attempt for `pluginId` to settle, swallowing its error. */
+  async awaitEnabling(pluginId: string): Promise<void> {
+    const inFlight = this.enabling.get(pluginId);
+    if (!inFlight) return;
+    await inFlight.catch(() => undefined);
+  }
+
+  private async performEnable(pluginId: string, plugin: PluginInstance, persistStatus: boolean): Promise<void> {
+    const retainPriorShims =
+      plugin.builtIn === false && plugin.status === PluginStatus.ERROR && this.hookManager.isPreEgressFailClosed();
+    const priorHookIds = retainPriorShims ? this.hookManager.getPluginHookIds(pluginId) : new Set<string>();
 
     try {
       if (plugin.builtIn === false) {
-        await this.sandboxBridge.enableSandboxed(pluginId, plugin);
+        await this.sandboxBridge.enableSandboxed(pluginId, plugin, {
+          preserveExistingHooks: priorHookIds.size > 0,
+        });
       } else {
         await this.enableInProcess(pluginId, plugin);
       }
@@ -94,9 +234,14 @@ export class PluginLifecycle {
       plugin.status = PluginStatus.ENABLED;
       plugin.enabledAt = new Date();
       plugin.error = undefined;
+      if (priorHookIds.size > 0) {
+        this.hookManager.unregisterPluginHookIds(pluginId, priorHookIds);
+      }
 
-      // Persist status
-      this.pluginStorage.setPluginStatus(pluginId, PluginStatus.ENABLED);
+      // Persist status (skipped during remote peer reconciliation so peers do not ping-pong writes)
+      if (persistStatus) {
+        this.pluginStorage.setPluginStatus(pluginId, PluginStatus.ENABLED);
+      }
 
       this.logger.log(`Plugin enabled: ${plugin.manifest.name}`, {
         pluginId,
@@ -106,18 +251,15 @@ export class PluginLifecycle {
       plugin.status = PluginStatus.ERROR;
       plugin.error = error instanceof Error ? error.message : String(error);
 
-      this.pluginStorage.setPluginStatus(pluginId, PluginStatus.ERROR);
+      if (persistStatus) {
+        this.pluginStorage.setPluginStatus(pluginId, PluginStatus.ERROR);
+      }
 
-      // A plugin that subscribed hooks before its onLoad/onEnable threw would otherwise leave those
-      // registrations live: a later successful enable re-registers them, so each event then dispatches
-      // to the plugin once per failed attempt. Drop them here. Safe on this path only — an
-      // already-enabled plugin returns early above, so the catch only runs for an enable that never
-      // went live, which owns no hooks worth keeping. (Idempotent: no-ops when none were registered.)
-      this.hookManager.unregisterPlugin(pluginId);
+      // Drop any partial hooks registered during the failed attempt while keeping fail-closed
+      // shims that were already retained for an ERROR plugin before this attempt began.
+      this.hookManager.unregisterPluginHooksNotIn(pluginId, priorHookIds);
 
       throw error;
-    } finally {
-      this.enabling.delete(pluginId);
     }
   }
 
@@ -129,35 +271,61 @@ export class PluginLifecycle {
    * runtime". (For a sandboxed plugin the worker thread does die on disable, but terminate() itself
    * releases its timers/sockets; the hook contract stays: onUnload only on unload.)
    */
-  async disablePlugin(pluginId: string, opts?: { unload?: boolean }): Promise<void> {
+  async disablePlugin(pluginId: string, opts?: { unload?: boolean; persistStatus?: boolean }): Promise<void> {
     const plugin = this.plugins.get(pluginId);
     if (!plugin) {
       throw new Error(`Plugin ${pluginId} not found`);
     }
 
-    if (plugin.status !== PluginStatus.ENABLED) {
-      return; // Not enabled
+    if (plugin.status !== PluginStatus.ENABLED && plugin.status !== PluginStatus.ERROR) {
+      return; // Not enabled or errored
     }
 
+    // Status flips to DISABLED only after the teardown awaits, so a second disable arriving meanwhile
+    // (shutdown overlapping a REST disable, an uninstall or an update unload) would pass the check
+    // above and run onDisable again. Join the teardown already in flight instead. An unload that joins a plain
+    // disable of a sandboxed plugin gets no onUnload, the same as unloading one already disabled.
+    const inFlight = this.disabling.get(pluginId);
+    if (inFlight) {
+      return inFlight;
+    }
+    const disabling = this.teardown(pluginId, plugin, opts).finally(() => this.disabling.delete(pluginId));
+    this.disabling.set(pluginId, disabling);
+    return disabling;
+  }
+
+  private async teardown(
+    pluginId: string,
+    plugin: PluginInstance,
+    opts?: { unload?: boolean; persistStatus?: boolean },
+  ): Promise<void> {
+    const persistStatus = opts?.persistStatus ?? true;
+    const wasEnabled = plugin.status === PluginStatus.ENABLED;
     try {
       const host = this.sandboxHosts.get(pluginId);
       if (host) {
         await this.sandboxBridge.teardownSandboxed(pluginId, host, opts);
-      } else {
+      } else if (wasEnabled) {
         const context = this.capabilities.createPluginContext(plugin);
         if (plugin.instance?.onDisable) {
           await plugin.instance.onDisable(context);
         }
       }
 
-      // Unregister all hooks for this plugin
+      // Unregister all hooks for this plugin (including any pre-egress shims retained in ERROR)
       this.hookManager.unregisterPlugin(pluginId);
       // Drop the plugin's search-provider entry (if any) so queries don't route to a terminated worker.
       unregisterPluginSearchProvider(this.hostServices.getSearchRegistryPort(), pluginId);
 
-      plugin.status = PluginStatus.DISABLED;
+      // Drain any in-flight async KV writes before marking the plugin disabled or returning control.
+      await this.pluginStorage?.flushPluginStorage?.(pluginId);
 
-      this.pluginStorage.setPluginStatus(pluginId, PluginStatus.DISABLED);
+      plugin.status = PluginStatus.DISABLED;
+      plugin.error = undefined;
+
+      if (persistStatus) {
+        this.pluginStorage.setPluginStatus(pluginId, PluginStatus.DISABLED);
+      }
       // A fresh enable starts with a clean hook-error slate (the state is per runtime, not persisted).
       this.lastSandboxHookError.delete(pluginId);
 
@@ -166,57 +334,117 @@ export class PluginLifecycle {
         action: 'plugin_disabled',
       });
     } catch (error) {
+      await this.pluginStorage?.flushPluginStorage?.(pluginId);
       plugin.status = PluginStatus.ERROR;
       plugin.error = error instanceof Error ? error.message : String(error);
       throw error;
     }
   }
 
-  async unloadPlugin(pluginId: string): Promise<void> {
+  async unloadPlugin(pluginId: string, opts?: { persistStatus?: boolean }): Promise<void> {
     const plugin = this.plugins.get(pluginId);
     if (!plugin) {
       throw new Error(`Plugin ${pluginId} not found`);
     }
 
-    // Disable first if enabled. `unload: true` so a SANDBOXED plugin also gets its onUnload hook:
-    // disable terminates the worker thread, which would otherwise make onUnload unreachable. An
-    // in-process plugin's onUnload runs below instead (its instance survives disable). A sandboxed
-    // plugin that is already disabled has no live worker left to notify — its resources were
-    // released when the worker terminated, so there is nothing to clean up.
-    if (plugin.status === PluginStatus.ENABLED) {
-      await this.disablePlugin(pluginId, { unload: true });
+    const addedUnloading = !this.unloading.has(pluginId);
+    this.unloading.add(pluginId);
+    try {
+      // Wait for any in-flight enable to settle before checking status and tearing down so a worker
+      // spawned mid-enable is cleanly disabled and terminated instead of orphaned.
+      while (this.enabling.has(pluginId)) {
+        await this.enabling.get(pluginId)?.catch(() => undefined);
+      }
+      if (this.plugins.get(pluginId) !== plugin) {
+        return;
+      }
+
+      // Disable first if enabled or errored. `unload: true` so a SANDBOXED plugin also gets its
+      // onUnload hook, and an ERROR plugin releases any retained fail-closed pre-egress shims.
+      if (plugin.status === PluginStatus.ENABLED || plugin.status === PluginStatus.ERROR) {
+        await this.disablePlugin(pluginId, { unload: true, persistStatus: opts?.persistStatus });
+      }
+      this.hookManager.unregisterPlugin(pluginId);
+
+      // Call onUnload (in-process plugins; a sandboxed one received it above, before terminate)
+      try {
+        if (plugin.instance?.onUnload) {
+          const context = this.capabilities.createPluginContext(plugin);
+          await plugin.instance.onUnload(context);
+        }
+      } finally {
+        // Ensure all async KV writes settle before callers copy state files or swap directories.
+        await this.pluginStorage?.flushPluginStorage?.(pluginId);
+      }
+
+      this.plugins.delete(pluginId);
+
+      // Drain any in-flight durable config/session mutations after removing the plugin from the live
+      // map (so no new mutation can start) before returning to callers that may immediately reload it.
+      while (this.configQueues.has(pluginId)) {
+        await this.configQueues.get(pluginId)?.catch(() => undefined);
+      }
+
+      this.logger.log(`Plugin unloaded: ${plugin.manifest.name}`, {
+        pluginId,
+        action: 'plugin_unloaded',
+      });
+    } finally {
+      if (addedUnloading) {
+        this.unloading.delete(pluginId);
+      }
     }
-
-    // Call onUnload (in-process plugins; a sandboxed one received it above, before terminate)
-    if (plugin.instance?.onUnload) {
-      const context = this.capabilities.createPluginContext(plugin);
-      await plugin.instance.onUnload(context);
-    }
-
-    this.plugins.delete(pluginId);
-
-    this.logger.log(`Plugin unloaded: ${plugin.manifest.name}`, {
-      pluginId,
-      action: 'plugin_unloaded',
-    });
   }
 
-  updatePluginConfig(pluginId: string, config: Record<string, unknown>): void {
-    const plugin = this.plugins.get(pluginId);
-    if (!plugin) {
-      throw new Error(`Plugin ${pluginId} not found`);
-    }
+  private effectiveConfigForStored(
+    plugin: PluginInstance,
+    pluginId: string,
+    stored: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const base = this.builtInBase.get(pluginId);
+    return base
+      ? deepMerge(restorableConfig(base, stored, plugin.manifest) ?? {}, stored)
+      : seedConfigDefaults(plugin.manifest.configSchema, { ...stored });
+  }
 
-    plugin.config = { ...plugin.config, ...config };
-
+  private planConfigUpdateForStored(
+    plugin: PluginInstance,
+    pluginId: string,
+    storedConfig: Record<string, unknown>,
+    config: Record<string, unknown>,
+  ) {
     // Persist only the operator's keys on top of what was persisted before, not the effective merge:
     // a built-in's effective config carries its env-derived defaults, and storing those would freeze
-    // them over later .env changes (see registerBuiltInPlugin).
-    this.pluginStorage.setPluginConfig(pluginId, {
-      ...(this.pluginStorage.getPluginConfig(pluginId) ?? {}),
-      ...config,
-    });
+    // them over later .env changes (see registerBuiltInPlugin). Persisted first: a write that must be stored
+    // and cannot be throws here and leaves the running config as it was.
+    // On a built-in a null at any depth removes the stored key, so the key goes back to its env-derived value; a
+    // stored null would outrank .env on every boot. An extension plugin stores the null as sent.
+    const base = this.builtInBase.get(pluginId);
+    const previousEffective = plugin.config;
+    const previous =
+      restorableConfig(storedConfig, config, plugin.manifest, base, {
+        nullRevertsToBeneath: Boolean(base),
+      }) ?? {};
+    const stored = base ? deepMerge(previous, config, true) : { ...previous, ...config };
+    const current = restorableConfig(previousEffective, config, plugin.manifest) ?? {};
+    const nextConfig = base
+      ? deepMerge(restorableConfig(base, stored, plugin.manifest) ?? {}, stored)
+      : { ...current, ...config };
+    const redirected = redirectedHostKeys(previousEffective, nextConfig, plugin.manifest);
+    const nextSessionConfig = sanitizeSessionConfigsForBaseRedirect(
+      plugin.sessionConfig,
+      previousEffective,
+      nextConfig,
+      plugin.manifest,
+    );
+    return { previousEffective, stored, nextConfig, redirected, nextSessionConfig };
+  }
 
+  private planConfigUpdate(plugin: PluginInstance, pluginId: string, config: Record<string, unknown>) {
+    return this.planConfigUpdateForStored(plugin, pluginId, this.pluginStorage.getPluginConfig(pluginId) ?? {}, config);
+  }
+
+  private notifyConfigChange(plugin: PluginInstance, pluginId: string): void {
     // Notify the running plugin of the config change (fire and forget). A sandboxed plugin's
     // onConfigChange lives in the worker (plugin.instance is null), so route it through the live worker
     // host so it refreshes ctx.config too; built-ins go through the in-process instance.
@@ -229,10 +457,252 @@ export class PluginLifecycle {
         void plugin.instance.onConfigChange(context, plugin.config);
       }
     }
+  }
+
+  private commitPlannedConfigUpdate(
+    plugin: PluginInstance,
+    pluginId: string,
+    plan: ReturnType<PluginLifecycle['planConfigUpdate']>,
+    opts?: RegistryWriteOptions,
+  ): void {
+    if (plan.nextSessionConfig !== undefined) {
+      this.pluginStorage.setPluginConfigAndSessionConfig(pluginId, plan.stored, plan.nextSessionConfig, opts);
+      plugin.sessionConfig = plan.nextSessionConfig;
+    } else {
+      this.pluginStorage.setPluginConfig(pluginId, plan.stored, opts);
+    }
+    plugin.config = plan.nextConfig;
+    this.notifyConfigChange(plugin, pluginId);
 
     this.logger.debug(`Plugin config updated: ${pluginId}`, {
       pluginId,
       action: 'plugin_config_updated',
+    });
+  }
+
+  private async commitPlannedConfigUpdateDurable(
+    plugin: PluginInstance,
+    pluginId: string,
+    plan: ReturnType<PluginLifecycle['planConfigUpdate']>,
+    opts?: RegistryWriteOptions,
+  ): Promise<void> {
+    if (plan.nextSessionConfig !== undefined) {
+      if (this.pluginStorage.setPluginConfigAndSessionConfigDurable) {
+        await this.pluginStorage.setPluginConfigAndSessionConfigDurable(
+          pluginId,
+          plan.stored,
+          plan.nextSessionConfig,
+          opts,
+        );
+      } else {
+        this.pluginStorage.setPluginConfigAndSessionConfig(pluginId, plan.stored, plan.nextSessionConfig, opts);
+      }
+      plugin.sessionConfig = plan.nextSessionConfig;
+    } else if (this.pluginStorage.setPluginConfigDurable) {
+      await this.pluginStorage.setPluginConfigDurable(pluginId, plan.stored, opts);
+    } else {
+      this.pluginStorage.setPluginConfig(pluginId, plan.stored, opts);
+    }
+    plugin.config = plan.nextConfig;
+    this.notifyConfigChange(plugin, pluginId);
+
+    this.logger.debug(`Plugin config updated: ${pluginId}`, {
+      pluginId,
+      action: 'plugin_config_updated',
+    });
+  }
+
+  private getPluginInstancePortOrUndefined(): ReturnType<PluginHostServices['getPluginInstancePort']> | undefined {
+    try {
+      return this.hostServices.getPluginInstancePort();
+    } catch {
+      return undefined;
+    }
+  }
+
+  updatePluginConfig(pluginId: string, config: Record<string, unknown>, opts?: RegistryWriteOptions): void {
+    const plugin = this.plugins.get(pluginId);
+    if (!plugin) {
+      throw new Error(`Plugin ${pluginId} not found`);
+    }
+    assertNotUninstalling(pluginId, plugin);
+
+    const plan = this.planConfigUpdate(plugin, pluginId, config);
+    this.commitPlannedConfigUpdate(plugin, pluginId, plan, opts);
+    if (plan.redirected.length > 0) {
+      this.sanitizeInstancesAfterBaseRedirect(pluginId, plan.previousEffective, plan.nextConfig, plugin.manifest);
+    }
+  }
+
+  /**
+   * Async durable counterpart to {@link updatePluginConfig}: sanitizes persisted `plugin_instances`
+   * rows in the database BEFORE committing a redirected base host to registry.json so a DB failure
+   * aborts cleanly and an immediate restart after return cannot resurrect stripped instance secrets.
+   */
+  async updatePluginConfigDurable(
+    pluginId: string,
+    config: PluginConfigInput,
+    opts?: RegistryWriteOptions,
+  ): Promise<void> {
+    return this.enqueueConfigMutation(pluginId, async () => {
+      const resolveConfig = (
+        current: PluginInstance,
+        storedConfig?: Record<string, unknown>,
+      ): Record<string, unknown> => (typeof config === 'function' ? config(current, storedConfig) : config);
+
+      let plugin = this.plugins.get(pluginId);
+      if (!plugin) {
+        throw new Error(`Plugin ${pluginId} not found`);
+      }
+      assertNotUninstalling(pluginId, plugin);
+
+      const sanitizedKeys = new Set<string>();
+
+      if (this.pluginStorage.isPostgresBacked?.() && this.pluginStorage.patchPluginConfigDurable) {
+        let persisted: PluginRegistryEntry | undefined;
+        let appliedNextConfig: Record<string, unknown> | undefined;
+        let appliedNextSessionConfig: Record<string, Record<string, unknown>> | undefined;
+
+        for (;;) {
+          const currentPlugin = plugin;
+          const port = this.getPluginInstancePortOrUndefined();
+          let pendingRedirect:
+            | { previousEffective: Record<string, unknown>; nextConfig: Record<string, unknown>; keys: string[] }
+            | undefined;
+
+          persisted = await this.pluginStorage.patchPluginConfigDurable(
+            pluginId,
+            dbEntry => {
+              const dbStored = dbEntry.config ?? {};
+              const liveEffective = this.effectiveConfigForStored(currentPlugin, pluginId, dbStored);
+              const livePlugin: PluginInstance = {
+                ...currentPlugin,
+                config: liveEffective,
+                sessionConfig: dbEntry.sessionConfig,
+              };
+              const livePlan = this.planConfigUpdateForStored(
+                livePlugin,
+                pluginId,
+                dbStored,
+                resolveConfig(livePlugin, dbStored),
+              );
+              const unsanitized = livePlan.redirected.filter(key => !sanitizedKeys.has(key));
+              if (unsanitized.length > 0 && port?.sanitizeForBaseRedirect) {
+                pendingRedirect = {
+                  previousEffective: livePlan.previousEffective,
+                  nextConfig: livePlan.nextConfig,
+                  keys: unsanitized,
+                };
+                return null;
+              }
+              appliedNextConfig = livePlan.nextConfig;
+              appliedNextSessionConfig = livePlan.nextSessionConfig;
+              return {
+                config: livePlan.stored,
+                ...(livePlan.nextSessionConfig !== undefined ? { sessionConfig: livePlan.nextSessionConfig } : {}),
+              };
+            },
+            opts,
+          );
+
+          if (!pendingRedirect) break;
+          if (port?.sanitizeForBaseRedirect) {
+            try {
+              await port.sanitizeForBaseRedirect(
+                pluginId,
+                pendingRedirect.previousEffective,
+                pendingRedirect.nextConfig,
+                currentPlugin.manifest,
+                { retryOnFailure: false },
+              );
+            } catch (error) {
+              throw new PluginInstanceSanitizationError(pluginId, error);
+            }
+          }
+          for (const key of pendingRedirect.keys) sanitizedKeys.add(key);
+
+          const refreshed = this.plugins.get(pluginId);
+          if (!refreshed) {
+            throw new Error(`Plugin ${pluginId} not found`);
+          }
+          assertNotUninstalling(pluginId, refreshed);
+          plugin = refreshed;
+        }
+
+        if (persisted) {
+          plugin.config = this.effectiveConfigForStored(plugin, pluginId, persisted.config ?? {});
+          if (persisted.sessionConfig !== undefined) {
+            plugin.sessionConfig = persisted.sessionConfig;
+          } else if (appliedNextSessionConfig !== undefined) {
+            plugin.sessionConfig = appliedNextSessionConfig;
+          }
+        } else if (appliedNextConfig !== undefined) {
+          plugin.config = appliedNextConfig;
+          if (appliedNextSessionConfig !== undefined) {
+            plugin.sessionConfig = appliedNextSessionConfig;
+          }
+        }
+        this.notifyConfigChange(plugin, pluginId);
+        this.logger.debug(`Plugin config updated: ${pluginId}`, {
+          pluginId,
+          action: 'plugin_config_updated',
+        });
+        return;
+      }
+
+      let plan = this.planConfigUpdate(
+        plugin,
+        pluginId,
+        resolveConfig(plugin, this.pluginStorage.getPluginConfig(pluginId) ?? {}),
+      );
+      while (plan.redirected.some(key => !sanitizedKeys.has(key))) {
+        const port = this.getPluginInstancePortOrUndefined();
+        if (!port?.sanitizeForBaseRedirect) break;
+        try {
+          await port.sanitizeForBaseRedirect(pluginId, plan.previousEffective, plan.nextConfig, plugin.manifest, {
+            retryOnFailure: false,
+          });
+        } catch (error) {
+          throw new PluginInstanceSanitizationError(pluginId, error);
+        }
+        for (const key of plan.redirected) sanitizedKeys.add(key);
+
+        plugin = this.plugins.get(pluginId);
+        if (!plugin) {
+          throw new Error(`Plugin ${pluginId} not found`);
+        }
+        assertNotUninstalling(pluginId, plugin);
+        plan = this.planConfigUpdate(
+          plugin,
+          pluginId,
+          resolveConfig(plugin, this.pluginStorage.getPluginConfig(pluginId) ?? {}),
+        );
+      }
+
+      await this.commitPlannedConfigUpdateDurable(plugin, pluginId, plan, opts);
+    });
+  }
+
+  /**
+   * Strip secrets from persisted plugin_instances rows that inherit a redirected base host key for
+   * synchronous callers. PluginInstanceService tracks the in-flight promise synchronously before
+   * returning, so subsequent instance reads wait for it and retry fail-closed if the write fails.
+   */
+  private sanitizeInstancesAfterBaseRedirect(
+    pluginId: string,
+    previousBase: Record<string, unknown>,
+    nextBase: Record<string, unknown>,
+    manifest: PluginManifest,
+  ): void {
+    const port = this.getPluginInstancePortOrUndefined();
+    if (!port?.sanitizeForBaseRedirect) return;
+    void port.sanitizeForBaseRedirect(pluginId, previousBase, nextBase, manifest).catch((error: unknown) => {
+      this.logger.warn(
+        `Failed to sanitize plugin instances for ${pluginId} after base host redirect: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+        { pluginId, action: 'plugin_instance_redirect_sanitize_failed' },
+      );
     });
   }
 
@@ -241,17 +711,18 @@ export class PluginLifecycle {
    * an explicit list scopes it to those sessions, `[]` deactivates it everywhere. Takes effect on the
    * next hook event (the gate reads plugin.activeSessions live) and survives a restart.
    */
-  setPluginSessions(pluginId: string, sessions: string[]): PluginInstance {
+  setPluginSessions(pluginId: string, sessions: string[], opts?: RegistryWriteOptions): PluginInstance {
     const plugin = this.plugins.get(pluginId);
     if (!plugin) {
       throw new Error(`Plugin ${pluginId} not found`);
     }
+    assertNotUninstalling(pluginId, plugin);
     if (plugin.manifest.sessionScoped === false) {
       throw new Error(`Plugin ${pluginId} is global (not session-scoped) and cannot be activated per session`);
     }
 
+    this.pluginStorage.setPluginSessions(pluginId, sessions, opts);
     plugin.activeSessions = sessions;
-    this.pluginStorage.setPluginSessions(pluginId, sessions);
 
     this.logger.log(`Plugin active sessions updated: ${pluginId}`, {
       pluginId,
@@ -261,6 +732,80 @@ export class PluginLifecycle {
     return plugin;
   }
 
+  /** Async durable counterpart to {@link setPluginSessions}. */
+  async setPluginSessionsDurable(
+    pluginId: string,
+    sessions: string[],
+    opts?: RegistryWriteOptions,
+  ): Promise<PluginInstance> {
+    return this.enqueueConfigMutation(pluginId, async () => {
+      const plugin = this.plugins.get(pluginId);
+      if (!plugin) {
+        throw new Error(`Plugin ${pluginId} not found`);
+      }
+      assertNotUninstalling(pluginId, plugin);
+      if (plugin.manifest.sessionScoped === false) {
+        throw new Error(`Plugin ${pluginId} is global (not session-scoped) and cannot be activated per session`);
+      }
+
+      if (this.pluginStorage.setPluginSessionsDurable) {
+        await this.pluginStorage.setPluginSessionsDurable(pluginId, sessions, opts);
+      } else {
+        this.pluginStorage.setPluginSessions(pluginId, sessions, opts);
+      }
+      plugin.activeSessions = sessions;
+
+      this.logger.log(`Plugin active sessions updated: ${pluginId}`, {
+        pluginId,
+        action: 'plugin_sessions_updated',
+        sessions,
+      });
+      return plugin;
+    });
+  }
+
+  /**
+   * Atomically apply a per-session delta to `activeSessions` so concurrent replicas adding or
+   * removing distinct concrete sessions never clobber one another, syncing `plugin.activeSessions`
+   * from the persisted registry entry.
+   */
+  async updatePluginSessionsDurable(
+    pluginId: string,
+    delta: PluginSessionsDelta,
+    opts?: RegistryWriteOptions,
+  ): Promise<PluginInstance> {
+    return this.enqueueConfigMutation(pluginId, async () => {
+      const plugin = this.plugins.get(pluginId);
+      if (!plugin) {
+        throw new Error(`Plugin ${pluginId} not found`);
+      }
+      assertNotUninstalling(pluginId, plugin);
+      if (plugin.manifest.sessionScoped === false) {
+        throw new Error(`Plugin ${pluginId} is global (not session-scoped) and cannot be activated per session`);
+      }
+
+      if (this.pluginStorage.updatePluginSessionsDurable) {
+        const persisted = await this.pluginStorage.updatePluginSessionsDurable(pluginId, delta, opts);
+        plugin.activeSessions = persisted?.activeSessions ?? applyPluginSessionsDelta(plugin.activeSessions, delta);
+      } else {
+        const next = applyPluginSessionsDelta(plugin.activeSessions, delta);
+        if (this.pluginStorage.setPluginSessionsDurable) {
+          await this.pluginStorage.setPluginSessionsDurable(pluginId, next, opts);
+        } else {
+          this.pluginStorage.setPluginSessions(pluginId, next, opts);
+        }
+        plugin.activeSessions = next;
+      }
+
+      this.logger.log(`Plugin active sessions updated: ${pluginId}`, {
+        pluginId,
+        action: 'plugin_sessions_updated',
+        sessions: plugin.activeSessions,
+      });
+      return plugin;
+    });
+  }
+
   /**
    * Set (or clear) a plugin's per-session config override for `sessionId`. Hooks for that session then
    * see the override deep-merged over the base via ctx.config (nested objects merge key by key; arrays
@@ -268,11 +813,17 @@ export class PluginLifecycle {
    * persisted across restart. An empty override removes it (the session falls back to the base).
    * Global plugins have no per-session config.
    */
-  setPluginSessionConfig(pluginId: string, sessionId: string, config: Record<string, unknown>): PluginInstance {
+  setPluginSessionConfig(
+    pluginId: string,
+    sessionId: string,
+    config: Record<string, unknown>,
+    opts?: RegistryWriteOptions,
+  ): PluginInstance {
     const plugin = this.plugins.get(pluginId);
     if (!plugin) {
       throw new Error(`Plugin ${pluginId} not found`);
     }
+    assertNotUninstalling(pluginId, plugin);
     if (plugin.manifest.sessionScoped === false) {
       throw new Error(`Plugin ${pluginId} is global (not session-scoped) and has no per-session config`);
     }
@@ -283,8 +834,8 @@ export class PluginLifecycle {
     } else {
       delete next[sessionId];
     }
+    this.pluginStorage.setPluginSessionConfig(pluginId, next, opts);
     plugin.sessionConfig = next;
-    this.pluginStorage.setPluginSessionConfig(pluginId, next);
 
     this.logger.debug(`Plugin session config updated: ${pluginId}`, {
       pluginId,
@@ -292,6 +843,101 @@ export class PluginLifecycle {
       sessionId,
     });
     return plugin;
+  }
+
+  /** Async durable counterpart to {@link setPluginSessionConfig}. */
+  async setPluginSessionConfigDurable(
+    pluginId: string,
+    sessionId: string,
+    config: PluginConfigInput,
+    opts?: RegistryWriteOptions,
+  ): Promise<PluginInstance> {
+    return this.enqueueConfigMutation(pluginId, async () => {
+      const plugin = this.plugins.get(pluginId);
+      if (!plugin) {
+        throw new Error(`Plugin ${pluginId} not found`);
+      }
+      assertNotUninstalling(pluginId, plugin);
+      if (plugin.manifest.sessionScoped === false) {
+        throw new Error(`Plugin ${pluginId} is global (not session-scoped) and has no per-session config`);
+      }
+
+      const resolved = typeof config === 'function' ? config(plugin) : config;
+      const entryValue = resolved && Object.keys(resolved).length > 0 ? resolved : undefined;
+      if (this.pluginStorage.updatePluginSessionConfigEntryDurable) {
+        const persisted = await this.pluginStorage.updatePluginSessionConfigEntryDurable(
+          pluginId,
+          sessionId,
+          entryValue,
+          opts,
+        );
+        if (persisted) {
+          plugin.sessionConfig = persisted.sessionConfig ?? {};
+        } else {
+          const next = { ...(plugin.sessionConfig ?? {}) };
+          if (entryValue) {
+            next[sessionId] = entryValue;
+          } else {
+            delete next[sessionId];
+          }
+          plugin.sessionConfig = next;
+        }
+      } else {
+        const next = { ...(plugin.sessionConfig ?? {}) };
+        if (entryValue) {
+          next[sessionId] = entryValue;
+        } else {
+          delete next[sessionId];
+        }
+        if (this.pluginStorage.setPluginSessionConfigDurable) {
+          await this.pluginStorage.setPluginSessionConfigDurable(pluginId, next, opts);
+        } else {
+          this.pluginStorage.setPluginSessionConfig(pluginId, next, opts);
+        }
+        plugin.sessionConfig = next;
+      }
+
+      this.logger.debug(`Plugin session config updated: ${pluginId}`, {
+        pluginId,
+        action: 'plugin_session_config_updated',
+        sessionId,
+      });
+      return plugin;
+    });
+  }
+
+  /**
+   * Apply refreshed registry entries (pushed from another replica via PostgreSQL + Redis pub/sub)
+   * onto live PluginInstance records so runtime config and session scoping stay converged.
+   */
+  syncFromRegistry(pluginId?: string): boolean {
+    const ids = pluginId ? [pluginId] : Array.from(this.plugins.keys());
+    let anyConfigChanged = false;
+    for (const id of ids) {
+      const plugin = this.plugins.get(id);
+      if (!plugin) continue;
+      const entry = this.pluginStorage.getPluginEntry(id);
+      if (!entry) continue;
+
+      const stored = entry.config ?? {};
+      const base = this.builtInBase.get(id);
+      const nextConfig = base
+        ? deepMerge(restorableConfig(base, stored, plugin.manifest) ?? {}, stored)
+        : seedConfigDefaults(plugin.manifest.configSchema, { ...stored });
+      const configChanged = JSON.stringify(plugin.config) !== JSON.stringify(nextConfig);
+
+      if (configChanged) {
+        plugin.config = nextConfig;
+      }
+      plugin.activeSessions = entry.activeSessions;
+      plugin.sessionConfig = entry.sessionConfig;
+
+      if (configChanged) {
+        anyConfigChanged = true;
+        this.notifyConfigChange(plugin, id);
+      }
+    }
+    return anyConfigChanged;
   }
 
   /** Built-in (trusted) enable: require + run the lifecycle in-process with the live capability context. */
@@ -326,7 +972,11 @@ export class PluginLifecycle {
     // persisted overrides win for the keys they actually set. Engine plugin config can carry such an
     // override too (PUT /api/plugins/:id/config), except the auth-dir bases, which EngineFactory
     // passes to every createEngine call from the env config.
-    const effectiveConfig = { ...config, ...(this.pluginStorage.getPluginConfig(manifest.id) ?? {}) };
+    const stored = this.pluginStorage.getPluginConfig(manifest.id) ?? {};
+    const effectiveConfig = deepMerge(restorableConfig(config, stored, manifest) ?? {}, stored);
+    // Kept so a stored key the operator removes can fall back to it (updatePluginConfig).
+    const baseCopy = { ...config };
+    this.builtInBase.set(manifest.id, baseCopy);
 
     const pluginInstance: PluginInstance = {
       manifest,
@@ -341,6 +991,7 @@ export class PluginLifecycle {
       activeSessions: this.pluginStorage.getPluginSessions(manifest.id) ?? undefined,
       sessionConfig: this.pluginStorage.getPluginSessionConfig(manifest.id) ?? undefined,
     };
+    builtInBaseByPlugin.set(pluginInstance, baseCopy);
 
     this.plugins.set(manifest.id, pluginInstance);
 

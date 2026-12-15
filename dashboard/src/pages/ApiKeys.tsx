@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef, type RefObject } from 'react';
+import { useState, useEffect, useMemo, useRef, useContext, useCallback, type RefObject } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
 import {
   useTable,
@@ -20,8 +20,9 @@ import {
   AlertTriangle,
   AlertCircle,
   Pencil,
+  Search,
 } from 'lucide-react';
-import type { ApiKey } from '../services/api';
+import { API_KEY_CAPABILITIES, type ApiKey, type ApiKeyCapability } from '../services/api';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
 import {
   useApiKeysQuery,
@@ -35,6 +36,8 @@ import { PageHeader } from '../components/PageHeader';
 import { Modal } from '../components/Modal';
 import { SessionScopePicker } from '../components/SessionScopePicker';
 import { useToast } from '../hooks/useToast';
+import { RoleContext, useDeniedPermissions } from '../hooks/useRole';
+import { getActiveApiKeyId } from '../utils/authLifecycle';
 import { copyToClipboard } from '../utils/clipboard';
 import { captionLength } from '../utils/bulkMedia';
 import {
@@ -42,11 +45,17 @@ import {
   apiKeyPatch,
   canScopeSessions,
   invalidChatEntry,
+  ALLOWED_CHATS_MAX,
+  ALLOWED_IPS_MAX,
+  ALLOWED_SESSIONS_MAX,
   invalidIpEntry,
+  invalidSessionEntry,
+  ipFence,
   isExpired,
   normalizeChatScope,
   parseScopeList,
   sameSessionScope,
+  sessionIdLabel,
   sessionScopeNames,
   toDateTimeLocal,
   type ApiKeyDraft,
@@ -55,39 +64,86 @@ import './ApiKeys.css';
 
 const roleNames = ['admin', 'operator', 'viewer'] as const;
 
-const emptyKeyForm = { name: '', role: 'operator', allowedSessions: [] as string[], ips: '', chats: '', expires: '' };
+const CAPABILITY_GROUPS = Object.entries(
+  API_KEY_CAPABILITIES.reduce<Record<string, ApiKeyCapability[]>>((groups, capability) => {
+    const namespace = capability.split(':', 1)[0];
+    (groups[namespace] ??= []).push(capability);
+    return groups;
+  }, {}),
+);
 
-// The key this dashboard signed in with: the list only carries each key's prefix, which is the first
-// 12 characters of the raw key.
-function isSignedInKey(apiKey: ApiKey): boolean {
-  return !!apiKey.keyPrefix && !!sessionStorage.getItem('openwa_api_key')?.startsWith(apiKey.keyPrefix);
-}
+const emptyKeyForm = {
+  name: '',
+  role: 'operator',
+  allowedSessions: [] as string[],
+  ips: '',
+  chats: '',
+  deniedPermissions: [] as ApiKeyCapability[],
+  expires: '',
+};
+
+const keyFormWithInheritedPermissions = (permissions: readonly ApiKeyCapability[]) => ({
+  ...emptyKeyForm,
+  deniedPermissions: [...permissions],
+});
+
+// What the gateway lists for the key seeded from API_MASTER_KEY: its first characters are secret, so none is shown.
+const MASTER_KEY_PREFIX = '(master key)';
 
 // The first IP or chat line the gateway would refuse, so the form can name it instead of the bare
 // "Bad Request" a production gateway answers with. On an edit, a list left as stored is not sent (see
 // apiKeyPatch), so an entry saved before the gateway checked it does not block an unrelated change.
+interface LimitErrors {
+  ip: string | null;
+  /** The first IP line outside the signed-in key's own list, which the gateway holds a restricted admin's keys to. */
+  ipOutside: string | null;
+  chat: string | null;
+  /** How many chats were listed, when that is more than the gateway takes. */
+  chatCount: number | null;
+  ipCount: number | null;
+  sessionCount: number | null;
+  /** The first session id the gateway would refuse, as a key written before it checked can hold. */
+  session: string | null;
+}
+
 function limitErrors(
   role: string,
   ips: string,
   chats: string,
-  stored?: Pick<ApiKey, 'allowedIps' | 'allowedChats'>,
-): { ip: string | null; chat: string | null } {
+  sessions: string[],
+  withinOwnList?: (entry: string) => boolean,
+  stored?: Pick<ApiKey, 'allowedIps' | 'allowedChats' | 'allowedSessions'>,
+): LimitErrors {
   const ipList = parseScopeList(ips);
   const chatList = normalizeChatScope(chats);
   const unchanged = (list: string[], storedList: string[] | undefined) =>
     !!stored && sameSessionScope(list, storedList ?? []);
+  const checksChats = canScopeSessions(role) && !unchanged(chatList, stored?.allowedChats);
+  const checksSessions = canScopeSessions(role) && !unchanged(sessions, stored?.allowedSessions);
+  const checksIps = !unchanged(ipList, stored?.allowedIps);
+  const invalidIp = checksIps ? invalidIpEntry(ipList) : null;
   return {
-    ip: unchanged(ipList, stored?.allowedIps) ? null : invalidIpEntry(ipList),
-    chat: !canScopeSessions(role) || unchanged(chatList, stored?.allowedChats) ? null : invalidChatEntry(chatList),
+    ip: invalidIp,
+    ipOutside:
+      checksIps && invalidIp === null && withinOwnList ? (ipList.find(entry => !withinOwnList(entry)) ?? null) : null,
+    chat: checksChats ? invalidChatEntry(chatList) : null,
+    chatCount: checksChats && chatList.length > ALLOWED_CHATS_MAX ? chatList.length : null,
+    ipCount: checksIps && ipList.length > ALLOWED_IPS_MAX ? ipList.length : null,
+    sessionCount: checksSessions && sessions.length > ALLOWED_SESSIONS_MAX ? sessions.length : null,
+    session: checksSessions ? invalidSessionEntry(sessions) : null,
   };
 }
 
-// The latest expiry the gateway takes: a UTC year past 9999 serializes with a six-digit year that it
-// refuses. West of UTC that is earlier than 9999-12-31T23:59 local. East of it the UTC cap falls in the
-// local year 10000, which new Date() cannot parse, so the local cap (still in 9999 UTC) is kept.
-function expiryMax(): string {
-  const utcCap = toDateTimeLocal('9999-12-31T23:59:00.000Z');
-  return utcCap.startsWith('9999-') ? utcCap : '9999-12-31T23:59';
+/** Each check passed, so the gateway takes the form as it stands. */
+const withinLimits = (errors: LimitErrors) => Object.values(errors).every(error => error === null);
+
+// The latest expiry the gateway takes: `limit`, the signed-in key's own expiry when it holds a key to it, else
+// one in the year 9999, as a UTC year past it serializes with a six-digit year that it refuses. West of UTC that
+// is earlier than 9999-12-31T23:59 local. East of it the UTC cap falls in the local year 10000, which new Date()
+// cannot parse, so the local cap (still in 9999 UTC) is kept.
+function expiryMax(limit?: string | null): string {
+  const cap = toDateTimeLocal(limit || '9999-12-31T23:59:00.000Z');
+  return /^\d{4}-/.test(cap) ? cap : '9999-12-31T23:59';
 }
 
 // IP, chat and expiry limits shared by the create and edit modals. Chats are offered only where
@@ -97,28 +153,172 @@ function KeyLimitFields({
   role,
   ips,
   chats,
+  deniedPermissions,
+  unknownPermissions = [],
   expires,
   errors,
   onChange,
   disabled,
+  lockedPermissions = [],
+  lockAllCapabilities = false,
   expiresRef,
+  ipsHint,
+  expiryHint,
+  keepsExpiry = false,
+  expiryLimit,
 }: {
   idPrefix: string;
   role: string;
   ips: string;
   chats: string;
+  deniedPermissions: ApiKeyCapability[];
+  /** Stored names this release does not know, which block the key from everything until the list is replaced. */
+  unknownPermissions?: readonly string[];
   expires: string;
-  errors: { ip: string | null; chat: string | null };
-  onChange: (patch: { ips?: string; chats?: string; expires?: string }) => void;
+  errors: LimitErrors;
+  onChange: (patch: { ips?: string; chats?: string; deniedPermissions?: ApiKeyCapability[]; expires?: string }) => void;
   disabled?: boolean;
+  lockedPermissions?: readonly ApiKeyCapability[];
+  lockAllCapabilities?: boolean;
   expiresRef: RefObject<HTMLInputElement | null>;
+  /** Shown in place of the default IP and expiry hints, which say an empty field leaves the key unlimited. */
+  ipsHint?: string;
+  expiryHint?: string;
+  /** The key's expiry may be changed but not removed: the gateway refuses an update that clears it. */
+  keepsExpiry?: boolean;
+  /** The signed-in key's own expiry, which a key it creates or changes may not pass. */
+  expiryLimit?: string | null;
 }) {
   const { t } = useTranslation();
   // A datetime-local with a blank segment reports value '', like an empty field, so only badInput says
   // there are leftover segments to clear.
   const [partialExpiry, setPartialExpiry] = useState(false);
+  const [capabilityExpanded, setCapabilityExpanded] = useState(() => deniedPermissions.length > 0);
+  const [capabilityQuery, setCapabilityQuery] = useState('');
+  const normalizedCapabilityQuery = capabilityQuery.trim().toLocaleLowerCase();
+  const matchingCapabilities = normalizedCapabilityQuery
+    ? API_KEY_CAPABILITIES.filter(capability => capability.toLocaleLowerCase().includes(normalizedCapabilityQuery))
+    : [];
+  const renderCapability = (capability: ApiKeyCapability) => (
+    <label
+      key={capability}
+      className="permission-option"
+      title={lockedPermissions.includes(capability) ? t('apiKeys.capabilities.inherited') : undefined}
+    >
+      <input
+        type="checkbox"
+        checked={deniedPermissions.includes(capability)}
+        disabled={disabled || lockAllCapabilities || lockedPermissions.includes(capability)}
+        onChange={() =>
+          onChange({
+            deniedPermissions: deniedPermissions.includes(capability)
+              ? deniedPermissions.filter(entry => entry !== capability)
+              : [...deniedPermissions, capability],
+          })
+        }
+      />
+      <code>{capability}</code>
+    </label>
+  );
+  const setCapabilityGroup = (capabilities: ApiKeyCapability[], blocked: boolean) => {
+    const group = new Set(capabilities);
+    onChange({
+      deniedPermissions: blocked
+        ? API_KEY_CAPABILITIES.filter(capability => group.has(capability) || deniedPermissions.includes(capability))
+        : deniedPermissions.filter(capability => !group.has(capability) || lockedPermissions.includes(capability)),
+    });
+  };
+  const lidHintId = normalizeChatScope(chats).some(entry => /@lid$/i.test(entry)) ? `${idPrefix}-chats-lid` : undefined;
   return (
     <>
+      {/* Both forms place the session picker right above these fields. */}
+      {errors.sessionCount !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.sessions.tooMany', { count: errors.sessionCount, max: ALLOWED_SESSIONS_MAX })}
+        </span>
+      )}
+      {errors.session !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.sessions.invalid', { value: sessionIdLabel(errors.session) })}
+        </span>
+      )}
+      <div className="access-scope-field key-permissions-field">
+        <span className="access-scope-label">
+          {t('apiKeys.capabilities.accessLabel')} ({t('common.optional')})
+        </span>
+        {unknownPermissions.length > 0 && (
+          <span className="key-field-hint" role="note">
+            {t('apiKeys.capabilities.unknownStored', { names: unknownPermissions.join(', ') })}
+          </span>
+        )}
+        <details
+          className="access-scope-picker key-permissions"
+          open={capabilityExpanded}
+          onToggle={event => setCapabilityExpanded(event.currentTarget.open)}
+        >
+          <summary className="access-scope-summary">
+            <span>{t('apiKeys.capabilities.label')}</span>
+            <span className="access-scope-count">
+              {t('apiKeys.restrictions.capabilities', { count: deniedPermissions.length })}
+            </span>
+          </summary>
+          <div className="access-scope-content">
+            <div className="permission-toolbar">
+              <span className="key-field-hint">{t('apiKeys.capabilities.hint')}</span>
+              <label className="permission-search">
+                <Search size={14} aria-hidden="true" />
+                <input
+                  type="search"
+                  value={capabilityQuery}
+                  disabled={disabled}
+                  aria-label={`${t('common.search')} ${t('apiKeys.capabilities.label')}`}
+                  placeholder={t('common.search')}
+                  onChange={event => setCapabilityQuery(event.target.value)}
+                />
+              </label>
+            </div>
+            {(lockAllCapabilities || lockedPermissions.length > 0) && (
+              <span className="key-field-hint" role="note">
+                {t(lockAllCapabilities ? 'apiKeys.capabilities.selfLocked' : 'apiKeys.capabilities.inherited')}
+              </span>
+            )}
+            {normalizedCapabilityQuery ? (
+              <div className="permission-options permission-search-results">
+                {matchingCapabilities.map(renderCapability)}
+              </div>
+            ) : (
+              <div className="permission-groups">
+                {CAPABILITY_GROUPS.map(([namespace, capabilities]) => {
+                  const blockedCount = capabilities.filter(capability => deniedPermissions.includes(capability)).length;
+                  return (
+                    <details key={namespace} className="permission-group">
+                      <summary>
+                        <code>{namespace}</code>
+                        <span>{t('apiKeys.restrictions.capabilities', { count: blockedCount })}</span>
+                      </summary>
+                      <div className="permission-group-content">
+                        <button
+                          type="button"
+                          className="permission-group-action"
+                          disabled={disabled || lockAllCapabilities}
+                          onClick={() => setCapabilityGroup(capabilities, blockedCount !== capabilities.length)}
+                        >
+                          {t(
+                            blockedCount === capabilities.length
+                              ? 'apiKeys.capabilities.clearAll'
+                              : 'apiKeys.capabilities.blockAll',
+                          )}
+                        </button>
+                        <div className="permission-options">{capabilities.map(renderCapability)}</div>
+                      </div>
+                    </details>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </details>
+      </div>
       <label htmlFor={`${idPrefix}-ips`}>{t('apiKeys.ips.label')}</label>
       <textarea
         id={`${idPrefix}-ips`}
@@ -133,7 +333,17 @@ function KeyLimitFields({
           {t('apiKeys.ips.invalid', { value: errors.ip })}
         </span>
       )}
-      <span className="key-field-hint">{t('apiKeys.ips.hint')}</span>
+      {errors.ipCount !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.ips.tooMany', { count: errors.ipCount, max: ALLOWED_IPS_MAX })}
+        </span>
+      )}
+      {errors.ipOutside !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.ips.outsideOwn', { value: errors.ipOutside })}
+        </span>
+      )}
+      <span className="key-field-hint">{ipsHint ?? t('apiKeys.ips.hint')}</span>
       {canScopeSessions(role) && (
         <>
           <label htmlFor={`${idPrefix}-chats`}>{t('apiKeys.chats.label')}</label>
@@ -143,6 +353,7 @@ function KeyLimitFields({
             spellCheck={false}
             value={chats}
             disabled={disabled}
+            aria-describedby={lidHintId}
             onChange={e => onChange({ chats: e.target.value })}
           />
           {errors.chat !== null && (
@@ -150,7 +361,17 @@ function KeyLimitFields({
               {t('apiKeys.chats.invalid', { value: errors.chat })}
             </span>
           )}
+          {errors.chatCount !== null && (
+            <span className="key-field-hint error" role="alert">
+              {t('apiKeys.chats.tooMany', { count: errors.chatCount, max: ALLOWED_CHATS_MAX })}
+            </span>
+          )}
           <span className="key-field-hint">{t('apiKeys.chats.hint')}</span>
+          {lidHintId && (
+            <span id={lidHintId} className="key-field-hint">
+              {t('apiKeys.chats.lidHint')}
+            </span>
+          )}
         </>
       )}
       <label htmlFor={`${idPrefix}-expires`}>{t('apiKeys.expiry.label')}</label>
@@ -159,7 +380,7 @@ function KeyLimitFields({
           id={`${idPrefix}-expires`}
           ref={expiresRef}
           type="datetime-local"
-          max={expiryMax()}
+          max={expiryMax(expiryLimit)}
           value={expires}
           disabled={disabled}
           onChange={e => {
@@ -170,7 +391,7 @@ function KeyLimitFields({
           // badInput is read again when focus leaves the field (clicking Create or Save does that).
           onBlur={e => setPartialExpiry(e.currentTarget.validity.badInput)}
         />
-        {(expires || partialExpiry) && (
+        {!keepsExpiry && (expires || partialExpiry) && (
           <button
             type="button"
             className="btn-secondary"
@@ -187,7 +408,7 @@ function KeyLimitFields({
           </button>
         )}
       </div>
-      <span className="key-field-hint">{t('apiKeys.expiry.hint')}</span>
+      <span className="key-field-hint">{expiryHint ?? t('apiKeys.expiry.hint')}</span>
     </>
   );
 }
@@ -214,7 +435,9 @@ export function ApiKeys() {
   const toast = useToast();
   useDocumentTitle(t('apiKeys.title'));
   const { data: apiKeys = [], isLoading: loading, error: apiKeysError } = useApiKeysQuery();
-  const { data: sessions = [] } = useSessionsQuery();
+  // The session list names the scoped sessions and feeds the picker; a key blocked from sessions:read is not sent it.
+  const sessionsReadable = !useDeniedPermissions().includes('sessions:read');
+  const { data: sessions = [] } = useSessionsQuery(undefined, sessionsReadable);
   const createMutation = useCreateApiKeyMutation();
   const updateMutation = useUpdateApiKeyMutation();
   const deleteMutation = useDeleteApiKeyMutation();
@@ -229,6 +452,29 @@ export function ApiKeys() {
     null,
   );
 
+  const confirmKey = confirmAction ? apiKeys.find(key => key.id === confirmAction.id) : undefined;
+  const roleContext = useContext(RoleContext);
+  const actorDeniedPermissions = roleContext?.deniedPermissions;
+  const inheritedDeniedPermissions = useMemo(
+    () => API_KEY_CAPABILITIES.filter(capability => actorDeniedPermissions?.includes(capability)),
+    [actorDeniedPermissions],
+  );
+  const signedInApiKeyId = roleContext?.apiKeyId !== undefined ? roleContext.apiKeyId : getActiveApiKeyId();
+  const isSignedInKey = (apiKey: ApiKey): boolean => Boolean(signedInApiKeyId && apiKey.id === signedInApiKeyId);
+  // The gateway holds a key with blocked capabilities to its own IP list and expiry: a key it creates with either field
+  // empty takes them, and an update that clears or widens them is refused. They are read from its own row in the list.
+  const ownLimits = inheritedDeniedPermissions.length > 0 ? apiKeys.find(isSignedInKey) : undefined;
+  const withinOwnIps = Boolean(ownLimits?.allowedIps?.length);
+  // Built once for the list, as every row and both forms are judged against it.
+  const ownIpFence = useMemo(
+    () => (ownLimits?.allowedIps?.length ? ipFence(ownLimits.allowedIps) : undefined),
+    [ownLimits],
+  );
+  // A list stored before the limit can be longer than a key may hold; a key it creates cannot take it and must name one.
+  const ownIpsTooLong = (ownLimits?.allowedIps?.length ?? 0) > ALLOWED_IPS_MAX;
+  const withinOwnExpiry = Boolean(ownLimits?.expiresAt);
+  const invalidExpiry = withinOwnExpiry ? t('apiKeys.expiry.ownInvalid') : t('apiKeys.expiry.invalid');
+
   const windowWidth = useWindowSize();
   const isMobile = windowWidth <= 768;
   const isSmall = windowWidth < 640;
@@ -241,7 +487,9 @@ export function ApiKeys() {
   const closeCreateModal = () => {
     setShowModal(false);
     setCreatedKey(null);
-    setNewKey(emptyKeyForm);
+    setNewKey(keyFormWithInheritedPermissions(inheritedDeniedPermissions));
+    // The answer holds the plaintext key too; drop it with the dialog.
+    createMutation.reset();
   };
 
   // A datetime-local with a blank segment reports an empty value, the same as no expiry at all, and
@@ -253,7 +501,7 @@ export function ApiKeys() {
   const handleCreate = async () => {
     if (!canCreate) return;
     if (newExpiresRef.current && !newExpiresRef.current.validity.valid) {
-      toast.error(t('apiKeys.createBtn'), t('apiKeys.expiry.invalid'));
+      toast.error(t('apiKeys.createBtn'), invalidExpiry);
       return;
     }
     const scoped = canScopeSessions(newKey.role);
@@ -266,33 +514,44 @@ export function ApiKeys() {
         ...(scoped ? { allowedSessions: newKey.allowedSessions } : {}),
         ...(allowedIps.length > 0 ? { allowedIps } : {}),
         ...(allowedChats.length > 0 ? { allowedChats } : {}),
+        ...(newKey.deniedPermissions.length > 0 ? { deniedPermissions: newKey.deniedPermissions } : {}),
         ...(newKey.expires ? { expiresAt: new Date(newKey.expires).toISOString() } : {}),
       });
       setCreatedKey(created.apiKey || null);
-      setNewKey(emptyKeyForm);
+      setNewKey(keyFormWithInheritedPermissions(inheritedDeniedPermissions));
     } catch (err) {
       console.error('Failed to create:', err);
       toast.error(t('apiKeys.createBtn'), err instanceof Error ? err.message : t('common.unknownError'));
     }
   };
 
-  const openEdit = (apiKey: ApiKey) => {
+  const editVisit = useRef<object | null>(null);
+
+  const openEdit = useCallback((apiKey: ApiKey) => {
+    editVisit.current = {};
     setEditingKey(apiKey);
+    // The draft keeps the stored list as it is, names this picker does not list included, so a save that leaves the
+    // picker alone sends no list (see apiKeyPatch) and the gateway keeps blocking everything for them. A change to the
+    // picker drops them (see the edit form's onChange): the save then sends the checked names in their place.
     setEditDraft(apiKeyDraft(apiKey));
-  };
+  }, []);
 
   const closeEdit = () => {
+    editVisit.current = null;
     setEditingKey(null);
     setEditDraft(null);
   };
 
   const handleSave = async () => {
     if (!editingKey || !editDraft || !canSave) return;
+    const visit = editVisit.current;
     // A stored expiry left as it is is not sent (see apiKeyPatch), so one past this browser's max (set
     // from another time zone or through the API) does not block an unrelated change.
     const expiryUntouched = editDraft.expires !== '' && editDraft.expires === toDateTimeLocal(editingKey.expiresAt);
-    if (!expiryUntouched && editExpiresRef.current && !editExpiresRef.current.validity.valid) {
-      toast.error(t('apiKeys.edit.title'), t('apiKeys.expiry.invalid'));
+    // Under a signed-in key that expires, the gateway refuses an update that removes the key's expiry too.
+    const expiryRemoved = withinOwnExpiry && editDraft.expires === '';
+    if (expiryRemoved || (!expiryUntouched && editExpiresRef.current && !editExpiresRef.current.validity.valid)) {
+      toast.error(t('apiKeys.edit.title'), invalidExpiry);
       return;
     }
     try {
@@ -303,24 +562,35 @@ export function ApiKeys() {
         return;
       }
       await updateMutation.mutateAsync({ id: editingKey.id, data });
-      closeEdit();
+      if (editVisit.current === visit) closeEdit();
     } catch (err) {
       console.error('Failed to update key:', err);
       toast.error(t('apiKeys.edit.title'), err instanceof Error ? err.message : t('common.unknownError'));
     }
   };
 
-  const newErrors = limitErrors(newKey.role, newKey.ips, newKey.chats);
+  const newErrors = limitErrors(newKey.role, newKey.ips, newKey.chats, newKey.allowedSessions, ownIpFence);
   const editErrors =
-    editDraft && editingKey ? limitErrors(editDraft.role, editDraft.ips, editDraft.chats, editingKey) : null;
+    editDraft && editingKey
+      ? limitErrors(editDraft.role, editDraft.ips, editDraft.chats, editDraft.sessions, ownIpFence, editingKey)
+      : null;
   // The gateway takes a name of 3 to 100 characters, counted the way its validators count them (an
   // emoji is one); Create is held outside that range.
   const nameTooShort = captionLength(newKey.name.trim()) < 3;
   const nameLength = [...newKey.name].length;
   const nameTooLong = nameLength > 100;
   const canCreate =
-    !createMutation.isPending && !nameTooShort && !nameTooLong && newErrors.ip === null && newErrors.chat === null;
-  const canSave = !updateMutation.isPending && editErrors?.ip === null && editErrors.chat === null;
+    !createMutation.isPending &&
+    !nameTooShort &&
+    !nameTooLong &&
+    withinLimits(newErrors) &&
+    (!ownIpsTooLong || parseScopeList(newKey.ips).length > 0);
+  const canSave =
+    !updateMutation.isPending &&
+    !!editErrors &&
+    withinLimits(editErrors) &&
+    // Under a signed-in key with an IP list, the gateway refuses an update that empties the key's list.
+    (!withinOwnIps || parseScopeList(editDraft?.ips ?? '').length > 0);
 
   const handleRevoke = async (id: string) => {
     try {
@@ -351,7 +621,7 @@ export function ApiKeys() {
     if (await copyToClipboard(text)) {
       setCopied(id);
       setTimeout(() => setCopied(null), 2000);
-    }
+    } else toast.error(t('common.copyFailed'));
   };
 
   const columns = useMemo(
@@ -359,21 +629,37 @@ export function ApiKeys() {
       columnHelper.columns([
         columnHelper.accessor('name', {
           header: () => t('apiKeys.columns.name'),
-          cell: info => <span className="name-cell">{info.getValue()}</span>,
+          cell: info => (
+            <span className="name-cell" title={info.getValue()}>
+              {info.getValue()}
+            </span>
+          ),
         }),
         columnHelper.accessor('keyPrefix', {
           id: 'key',
           header: () => t('apiKeys.columns.key'),
           // The list carries only the prefix: the full key exists once, in the post-creation modal.
-          cell: info => (
-            <span className="key-cell">
-              <code>{info.getValue()}****</code>
-            </span>
-          ),
+          cell: info => {
+            const label = info.getValue() === MASTER_KEY_PREFIX ? info.getValue() : `${info.getValue()}****`;
+            return (
+              <span className="key-cell">
+                {/* The bootstrap key seeded from API_MASTER_KEY carries a marker, not a prefix: nothing to mask. */}
+                <code title={label}>{label}</code>
+              </span>
+            );
+          },
         }),
         columnHelper.accessor('role', {
           header: () => t('apiKeys.columns.role'),
-          cell: info => <span className="permission-badge">{info.getValue()}</span>,
+          // The list keys on the API value; the badge names it as the role selects below do.
+          cell: info => {
+            const label = t(`apiKeys.roles.${info.getValue()}`, { defaultValue: info.getValue() });
+            return (
+              <span className="permission-badge" title={label}>
+                {label}
+              </span>
+            );
+          },
         }),
         columnHelper.accessor('allowedSessions', {
           id: 'sessions',
@@ -384,17 +670,33 @@ export function ApiKeys() {
               return <span className="sessions-cell all">{t('apiKeys.sessions.all')}</span>;
             }
             if (names.length <= 2) {
-              return <span className="sessions-cell">{names.join(', ')}</span>;
+              const joined = names.join(', ');
+              return (
+                <span className="sessions-cell" title={joined}>
+                  {joined}
+                </span>
+              );
             }
-            return <span className="sessions-cell">{t('apiKeys.sessions.restricted', { count: names.length })}</span>;
+            return (
+              <span className="sessions-cell" title={names.join(', ')}>
+                {t('apiKeys.sessions.restricted', { count: names.length })}
+              </span>
+            );
           },
         }),
         columnHelper.display({
           id: 'restrictions',
           header: () => t('apiKeys.columns.restrictions'),
           cell: info => {
-            const { allowedIps, allowedChats, expiresAt } = info.row.original;
+            const { allowedIps, allowedChats, deniedPermissions, expiresAt } = info.row.original;
             const badges = [];
+            if (deniedPermissions?.length) {
+              badges.push(
+                <span key="capabilities" className="restriction-badge" title={deniedPermissions.join('\n')}>
+                  {t('apiKeys.restrictions.capabilities', { count: deniedPermissions.length })}
+                </span>,
+              );
+            }
             if (allowedIps?.length) {
               badges.push(
                 <span key="ips" className="restriction-badge" title={allowedIps.join('\n')}>
@@ -411,11 +713,16 @@ export function ApiKeys() {
             }
             if (expiresAt) {
               const date = new Date(expiresAt).toLocaleString();
+              const label = isExpired(expiresAt)
+                ? t('apiKeys.restrictions.expired', { date })
+                : t('apiKeys.restrictions.expires', { date });
               badges.push(
-                <span key="expiry" className={`restriction-badge ${isExpired(expiresAt) ? 'expired' : ''}`}>
-                  {isExpired(expiresAt)
-                    ? t('apiKeys.restrictions.expired', { date })
-                    : t('apiKeys.restrictions.expires', { date })}
+                <span
+                  key="expiry"
+                  className={`restriction-badge ${isExpired(expiresAt) ? 'expired' : ''}`}
+                  title={label}
+                >
+                  {label}
                 </span>,
               );
             }
@@ -431,9 +738,10 @@ export function ApiKeys() {
           cell: info => {
             // A revoked key reads as revoked; an active one past its expiry is refused just the same.
             const status = !info.getValue() ? 'revoked' : isExpired(info.row.original.expiresAt) ? 'expired' : 'active';
+            const label = t(`apiKeys.statuses.${status}`);
             return (
-              <span className={`status-badge ${status === 'active' ? 'active' : 'inactive'}`}>
-                {t(`apiKeys.statuses.${status}`)}
+              <span className={`status-badge ${status === 'active' ? 'active' : 'inactive'}`} title={label}>
+                {label}
               </span>
             );
           },
@@ -441,27 +749,39 @@ export function ApiKeys() {
         columnHelper.accessor('lastUsedAt', {
           id: 'lastUsed',
           header: () => t('apiKeys.columns.lastUsed'),
-          cell: info => (
-            <span className="last-used">
-              {info.getValue() ? new Date(info.getValue()!).toLocaleDateString() : t('common.never')}
-            </span>
-          ),
+          cell: info => {
+            const label = info.getValue() ? new Date(info.getValue()!).toLocaleDateString() : t('common.never');
+            return (
+              <span className="last-used" title={label}>
+                {label}
+              </span>
+            );
+          },
         }),
         columnHelper.display({
           id: 'actions',
           header: () => t('apiKeys.columns.actions'),
           cell: info => {
             const apiKey = info.row.original;
+            // A restricted key may change or remove only keys that block everything it blocks and stay within its own
+            // IP list and expiry, and remove itself; the API refuses the rest.
+            const ips = apiKey.allowedIps ?? [];
+            const manageable =
+              inheritedDeniedPermissions.every(capability => apiKey.deniedPermissions?.includes(capability)) &&
+              (!ownIpFence || (ips.length > 0 && ips.every(ownIpFence))) &&
+              (!ownLimits?.expiresAt ||
+                (!!apiKey.expiresAt && new Date(apiKey.expiresAt) <= new Date(ownLimits.expiresAt)));
+            const mayRemove = manageable || apiKey.id === signedInApiKeyId;
             return (
               <span className="actions-cell">
                 {/* No per-row copy: the full key only exists once (post-creation modal); the row
                     only has the prefix, so a copy button here could only copy a useless fragment. */}
-                {apiKey.isActive && (
+                {apiKey.isActive && manageable && (
                   <button className="icon-btn" onClick={() => openEdit(apiKey)} title={t('apiKeys.actions.edit')}>
                     <Pencil size={16} />
                   </button>
                 )}
-                {apiKey.isActive && (
+                {apiKey.isActive && mayRemove && (
                   <button
                     className="icon-btn"
                     onClick={() => setConfirmAction({ type: 'revoke', id: apiKey.id, name: apiKey.name })}
@@ -470,19 +790,21 @@ export function ApiKeys() {
                     <RefreshCw size={16} />
                   </button>
                 )}
-                <button
-                  className="icon-btn danger"
-                  onClick={() => setConfirmAction({ type: 'delete', id: apiKey.id, name: apiKey.name })}
-                  title={t('apiKeys.actions.delete')}
-                >
-                  <Trash2 size={16} />
-                </button>
+                {mayRemove && (
+                  <button
+                    className="icon-btn danger"
+                    onClick={() => setConfirmAction({ type: 'delete', id: apiKey.id, name: apiKey.name })}
+                    title={t('apiKeys.actions.delete')}
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                )}
               </span>
             );
           },
         }),
       ]),
-    [t, sessions],
+    [t, sessions, openEdit, inheritedDeniedPermissions, signedInApiKeyId, ownLimits, ownIpFence],
   );
 
   const table = useTable({
@@ -510,7 +832,13 @@ export function ApiKeys() {
         title={t('apiKeys.title')}
         subtitle={t('apiKeys.subtitle')}
         actions={
-          <button className="btn-primary" onClick={() => setShowModal(true)}>
+          <button
+            className="btn-primary"
+            onClick={() => {
+              setNewKey(keyFormWithInheritedPermissions(inheritedDeniedPermissions));
+              setShowModal(true);
+            }}
+          >
             <Plus size={18} />
             {t('apiKeys.createBtn')}
           </button>
@@ -528,13 +856,18 @@ export function ApiKeys() {
         <Modal
           open
           // The key exists once the request lands, and its secret is shown only here, so the modal
-          // cannot be dismissed until the request settles.
-          onClose={createMutation.isPending ? () => {} : closeCreateModal}
-          hideCloseButton={createMutation.isPending}
+          // cannot be dismissed until the request settles. Once shown, an Escape or a click beside the
+          // dialog must not lose it either: it closes only on its own Close button.
+          onClose={createMutation.isPending || createdKey ? () => {} : closeCreateModal}
+          hideCloseButton={createMutation.isPending || !!createdKey}
           title={createdKey ? t('apiKeys.createdTitle') : t('apiKeys.modalTitle')}
           closeLabel={t('common.close')}
           footer={
-            !createdKey ? (
+            createdKey ? (
+              <button className="btn-primary" onClick={closeCreateModal}>
+                {t('common.close')}
+              </button>
+            ) : (
               <>
                 <button className="btn-secondary" onClick={closeCreateModal} disabled={createMutation.isPending}>
                   {t('common.cancel')}
@@ -543,7 +876,7 @@ export function ApiKeys() {
                   {createMutation.isPending ? <Loader2 className="animate-spin" size={16} /> : t('common.create')}
                 </button>
               </>
-            ) : undefined
+            )
           }
         >
           {createdKey ? (
@@ -554,14 +887,19 @@ export function ApiKeys() {
                   style={{
                     flex: 1,
                     padding: '0.75rem',
-                    background: 'var(--bg-secondary)',
+                    background: 'var(--bg-light)',
                     borderRadius: '6px',
                     wordBreak: 'break-all',
                   }}
                 >
                   {createdKey}
                 </code>
-                <button className="btn-primary" onClick={() => void handleCopy(createdKey, 'modal')}>
+                <button
+                  className="btn-primary"
+                  onClick={() => void handleCopy(createdKey, 'modal')}
+                  aria-label={t('apiKeys.copyKey')}
+                  title={t('apiKeys.copyKey')}
+                >
                   {copied === 'modal' ? <Check size={16} /> : <Copy size={16} />}
                 </button>
               </div>
@@ -615,11 +953,20 @@ export function ApiKeys() {
                 role={newKey.role}
                 ips={newKey.ips}
                 chats={newKey.chats}
+                deniedPermissions={newKey.deniedPermissions}
                 expires={newKey.expires}
                 errors={newErrors}
                 onChange={patch => setNewKey(prev => ({ ...prev, ...patch }))}
                 disabled={createMutation.isPending}
+                lockedPermissions={inheritedDeniedPermissions}
                 expiresRef={newExpiresRef}
+                ipsHint={
+                  withinOwnIps
+                    ? t(ownIpsTooLong ? 'apiKeys.ips.ownCreateNamedHint' : 'apiKeys.ips.ownCreateHint')
+                    : undefined
+                }
+                expiryHint={withinOwnExpiry ? t('apiKeys.expiry.ownCreateHint') : undefined}
+                expiryLimit={ownLimits?.expiresAt}
               />
             </>
           )}
@@ -678,11 +1025,36 @@ export function ApiKeys() {
             role={editDraft.role}
             ips={editDraft.ips}
             chats={editDraft.chats}
+            deniedPermissions={editDraft.deniedPermissions}
+            unknownPermissions={editingKey.deniedPermissions?.filter(name => !API_KEY_CAPABILITIES.includes(name))}
             expires={editDraft.expires}
-            errors={editErrors ?? { ip: null, chat: null }}
-            onChange={patch => setEditDraft(prev => (prev ? { ...prev, ...patch } : prev))}
+            errors={
+              editErrors ?? {
+                ip: null,
+                ipOutside: null,
+                chat: null,
+                chatCount: null,
+                ipCount: null,
+                sessionCount: null,
+                session: null,
+              }
+            }
+            onChange={patch =>
+              setEditDraft(prev => {
+                if (!prev) return prev;
+                // A change to the picker saves the names it lists, in place of any it does not (see openEdit).
+                const deniedPermissions = patch.deniedPermissions?.filter(name => API_KEY_CAPABILITIES.includes(name));
+                return { ...prev, ...patch, ...(deniedPermissions && { deniedPermissions }) };
+              })
+            }
             disabled={updateMutation.isPending}
+            lockedPermissions={inheritedDeniedPermissions}
+            lockAllCapabilities={isSignedInKey(editingKey) && inheritedDeniedPermissions.length > 0}
             expiresRef={editExpiresRef}
+            ipsHint={withinOwnIps ? t('apiKeys.ips.ownEditHint') : undefined}
+            expiryHint={withinOwnExpiry ? t('apiKeys.expiry.ownEditHint') : undefined}
+            keepsExpiry={withinOwnExpiry}
+            expiryLimit={ownLimits?.expiresAt}
           />
         </Modal>
       )}
@@ -718,11 +1090,20 @@ export function ApiKeys() {
               <thead>
                 {table.getHeaderGroups().map(headerGroup => (
                   <tr key={headerGroup.id} className="table-row header">
-                    {headerGroup.headers.map(header => (
-                      <th key={header.id}>
-                        {header.isPlaceholder ? null : flexRender(header.column.columnDef.header, header.getContext())}
-                      </th>
-                    ))}
+                    {headerGroup.headers.map(header => {
+                      const content = header.isPlaceholder
+                        ? null
+                        : flexRender(header.column.columnDef.header, header.getContext());
+                      return (
+                        <th
+                          key={header.id}
+                          className={`col-${header.column.id}`}
+                          title={typeof content === 'string' ? content : undefined}
+                        >
+                          {content}
+                        </th>
+                      );
+                    })}
                   </tr>
                 ))}
               </thead>
@@ -730,7 +1111,9 @@ export function ApiKeys() {
                 {table.getRowModel().rows.map(row => (
                   <tr key={row.id} className="table-row">
                     {row.getVisibleCells().map(cell => (
-                      <td key={cell.id}>{flexRender(cell.column.columnDef.cell, cell.getContext())}</td>
+                      <td key={cell.id} className={`col-${cell.column.id}`}>
+                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                      </td>
                     ))}
                   </tr>
                 ))}
@@ -749,6 +1132,16 @@ export function ApiKeys() {
               </div>
             ))}
           </div>
+          <details className="capabilities-reference">
+            <summary>{t('apiKeys.capabilities.label')}</summary>
+            <div className="permissions-list">
+              {API_KEY_CAPABILITIES.map(capability => (
+                <div key={capability} className="perm-item">
+                  <code>{capability}</code>
+                </div>
+              ))}
+            </div>
+          </details>
         </div>
       </div>
 
@@ -778,10 +1171,20 @@ export function ApiKeys() {
               i18nKey={
                 confirmAction.type === 'delete' ? 'apiKeys.confirm.deleteMessage' : 'apiKeys.confirm.revokeMessage'
               }
-              values={{ name: confirmAction.name }}
-              components={{ strong: <strong /> }}
+              // The key's name is free text, so it is a child of the message and not a value interpolated into it:
+              // as a value it was interpolated a second time (a name that held braces came back inside itself) and,
+              // unescaped, markup in it became elements of the message. As a child it is always the text it was
+              // typed as.
+              components={{ name: <strong>{confirmAction.name}</strong> }}
             />
           </p>
+          {/* Revoking or deleting the key this dashboard is signed in with ends the session at its next request. */}
+          {confirmKey && isSignedInKey(confirmKey) && (
+            <p className="key-signed-in-warning" role="note">
+              <AlertTriangle size={16} />
+              {t('apiKeys.confirm.signedIn')}
+            </p>
+          )}
         </Modal>
       )}
     </div>

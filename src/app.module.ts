@@ -1,5 +1,6 @@
 import { Module, DynamicModule, Type } from '@nestjs/common';
-import { ServeStaticModule } from '@nestjs/serve-static';
+import { APP_FILTER } from '@nestjs/core';
+import { ServeStaticModule, ServeStaticModuleOptions } from '@nestjs/serve-static';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -11,6 +12,7 @@ import configuration from './config/configuration';
 import { validateEnv } from './config/env.validation';
 import { createBootDataSource } from './database/pg-boot-migrations';
 import { createMainDataSource, mainConnectionOptions, SQLITE_BUSY_TIMEOUT_MS } from './database/main-connection';
+import { createSqlitePrepareDatabase, resolveSqliteJournalMode } from './database/sqlite-pragmas';
 import { SessionModule } from './modules/session/session.module';
 import { MessageModule } from './modules/message/message.module';
 import { TemplateModule } from './modules/template/template.module';
@@ -50,6 +52,7 @@ import { AgentToolsModule } from './core/agent-tools/agent-tools.module';
 import { IntegrationModule } from './modules/integration/integration.module';
 import { SearchModule } from './modules/search/search.module';
 import { SqlitePermissionsBoot } from './database/sqlite-file-permissions';
+import { DatabaseUnavailableFilter } from './common/filters/database-unavailable.filter';
 
 // Only import QueueModule if explicitly enabled to avoid Redis connection errors
 const queueModules: Array<Type | DynamicModule> = [];
@@ -94,41 +97,43 @@ export const DASHBOARD_DIST = path.resolve(__dirname, '..', 'dashboard', 'dist')
 export const dashboardServingEnabled = process.env.SERVE_DASHBOARD !== 'false';
 export const dashboardBuildPresent = fs.existsSync(path.join(DASHBOARD_DIST, 'index.html'));
 
+// Everything but the root, exported so the e2e suite boots these options and not a copy of them.
+export const DASHBOARD_STATIC_OPTIONS: Omit<ServeStaticModuleOptions, 'rootPath'> = {
+  // No `exclude`: the module's error handler rewrites every error raised on an excluded path into
+  // 404 "Cannot <method> <url>", which hid the body parsers' 413 and 400 under /api, /socket.io and
+  // /mcp. Nest answers unknown routes there on its own now that the fallback below is off.
+  // Disable this module's OWN catch-all SPA fallback. configure-app.ts already serves dashboard
+  // documents (it injects the per-response CSP nonce, which is why it must own them), and
+  // that handler is correctly narrow: it skips /assets and only answers extensionless paths
+  // or explicit text/html navigations. The built-in fallback here is not narrow — it answers
+  // EVERY unmatched GET with index.html, so a mistyped `<script src>` came back 200 HTML and
+  // the browser reported a JavaScript parse error instead of the real 404, hiding broken
+  // builds behind a confusing symptom. It is also outright broken when the install path
+  // contains a dot-segment (~/.openwa, a checkout under ~/.cache): it sends the index by
+  // ABSOLUTE path and Express's `send` refuses dot-segments, 404ing every client-side route.
+  // Turning it off fixes both, and makes behaviour identical on either path shape.
+  // ServeStaticModule has no explicit off switch, so this is a renderPath literal that no
+  // real request can match.
+  renderPath: '/__openwa_spa_fallback_owned_by_main_ts__',
+};
+
 const serveStaticModules: Array<Type | DynamicModule> = [];
 if (dashboardServingEnabled && dashboardBuildPresent) {
-  serveStaticModules.push(
-    ServeStaticModule.forRoot({
-      rootPath: DASHBOARD_DIST,
-      // Let Nest own these so unknown API/socket routes return real 404s/JSON rather
-      // than the SPA index.html fallback (Express 5 / path-to-regexp v8 wildcard syntax).
-      exclude: ['/api/{*splat}', '/socket.io/{*splat}', '/mcp', '/mcp/{*splat}'],
-      // Disable this module's OWN catch-all SPA fallback. configure-app.ts already serves dashboard
-      // documents (it injects the per-response CSP nonce, which is why it must own them), and
-      // that handler is correctly narrow: it skips /assets and only answers extensionless paths
-      // or explicit text/html navigations. The built-in fallback here is not narrow — it answers
-      // EVERY unmatched GET with index.html, so a mistyped `<script src>` came back 200 HTML and
-      // the browser reported a JavaScript parse error instead of the real 404, hiding broken
-      // builds behind a confusing symptom. It is also outright broken when the install path
-      // contains a dot-segment (~/.openwa, a checkout under ~/.cache): it sends the index by
-      // ABSOLUTE path and Express's `send` refuses dot-segments, 404ing every client-side route.
-      // Turning it off fixes both, and makes behaviour identical on either path shape.
-      // ServeStaticModule has no explicit off switch, so this is a renderPath literal that no
-      // real request can match.
-      renderPath: '/__openwa_spa_fallback_owned_by_main_ts__',
-    }),
-  );
+  serveStaticModules.push(ServeStaticModule.forRoot({ rootPath: DASHBOARD_DIST, ...DASHBOARD_STATIC_OPTIONS }));
 }
 
 @Module({
   imports: [
-    // Configuration
+    // Configuration. The .env and data/.env.generated layers belong to src/config/load-env.ts, which main.ts imports
+    // first; this validates the environment as it stands, so evaluating AppModule never reads a working directory's .env.
     ConfigModule.forRoot({
       isGlobal: true,
+      ignoreEnvFile: true,
       load: [configuration],
       validate: validateEnv,
     }),
 
-    // Main Database (always SQLite - boot config)
+    // Main Database (SQLite by default; opt-in PostgreSQL via MAIN_DATABASE_TYPE=postgres)
     TypeOrmModule.forRootAsync({
       name: 'main',
       imports: [ConfigModule],
@@ -146,7 +151,8 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
       inject: [ConfigService],
       // The postgres branch runs its boot migrations under a cross-replica advisory lock inside
       // this factory (see pg-boot-migrations.ts) instead of TypeORM's unsynchronized built-in
-      // migrationsRun; the sqlite branches keep the library's default construction + initialize.
+      // migrationsRun; SQLite with synchronize is initialized there too, to deduplicate terminal webhook
+      // failures before the schema sync, and other sqlite options keep the library's default path.
       dataSourceFactory: createBootDataSource,
       useFactory: (configService: ConfigService) => {
         const dbType = configService.get<'sqlite' | 'postgres'>('dataDatabase.type', 'sqlite');
@@ -168,7 +174,8 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
 
         if (dbType === 'postgres') {
           // Schema selection: 'public' (default) is a no-op vs the historical behavior. A non-public
-          // schema additionally sets the session search_path via pg's startup `options` parameter so
+          // schema additionally sets the session search_path (createBootDataSource runs it as a statement on
+          // connect rather than in the startup packet) so
           // the project's RAW, unqualified migration SQL (CREATE TABLE "x"..., ALTER TABLE "y"...)
           // resolves to the configured schema — TypeORM's `schema` option alone does NOT set
           // search_path, so without this raw DDL would land in `public` while the migration ledger
@@ -210,7 +217,8 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
               statement_timeout: configService.get<number>('dataDatabase.statementTimeoutMs', 30000),
               idleTimeoutMillis: configService.get<number>('dataDatabase.idleTimeoutMs', 30000),
               connectionTimeoutMillis: configService.get<number>('dataDatabase.connectionTimeoutMs', 10000),
-              // Only set for a non-public schema (see above). `<schema>,public` keeps public on the
+              // Only set for a non-public schema (see above); createBootDataSource sets it on connect.
+              // `<schema>,public` keeps public on the
               // path so pg_catalog + any public helpers still resolve; the configured schema wins.
               ...(useCustomSearchPath ? { options: `-c search_path=${schema},public` } : {}),
             },
@@ -222,12 +230,15 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
         // DATABASE_SYNCHRONIZE=true for zero-config synchronize instead. Computed once: the resolved
         // value is always a boolean, so a get(..., true) fallback would never fire (and would be a trap).
         const synchronize = configService.get<boolean>('dataDatabase.synchronize', false);
+        const database = configService.get<string>('dataDatabase.database', './data/openwa.sqlite');
+        const journalMode = resolveSqliteJournalMode(configService.get<string>('dataDatabase.journalMode'));
         return {
           ...baseConfig,
           name: 'data',
           type: 'better-sqlite3' as const,
-          database: configService.get<string>('dataDatabase.database', './data/openwa.sqlite'),
+          database,
           timeout: SQLITE_BUSY_TIMEOUT_MS,
+          prepareDatabase: createSqlitePrepareDatabase(database, journalMode),
           synchronize,
           migrationsRun: !synchronize,
         };
@@ -258,9 +269,10 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
             limit: configService.get<number>('api.rateLimit.longLimit', 1000),
           },
         ];
-        // Fail-open on Redis error (see RedisThrottlerStorage), so a Redis outage never blocks the
-        // API. The client is built fail-fast (see throttler-redis.client.ts) so that fail-open
-        // engages immediately instead of after a queue/timeout stall per request.
+        // Fall back to bounded per-process rate limiting on Redis error (see RedisThrottlerStorage),
+        // so a Redis outage never blocks the API. The client is built fail-fast (see
+        // throttler-redis.client.ts) so local fallback engages immediately instead of after a
+        // queue/timeout stall per request.
         const redisStorage =
           process.env.REDIS_ENABLED === 'true' ? new RedisThrottlerStorage(createThrottlerRedisClient()) : undefined;
         return { throttlers, ...(redisStorage ? { storage: redisStorage } : {}) };
@@ -269,7 +281,12 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
 
     // Core modules
     HooksModule, // Global hook system for plugin integration
-    PluginsModule, // Global plugin system
+    // Global plugin system, kept ahead of ...queueModules. Nest runs the init hooks of global modules in the
+    // order it first meets them among the imports, and PluginLoaderService.onModuleInit must mark the plugins
+    // it restores before BullRegistrar starts the workers that take queued ingress jobs. This line and
+    // QueueModule's own import of PluginsModule each keep it ahead of BullModule; test/queue-on.e2e-spec.ts
+    // fails when neither does.
+    PluginsModule,
     LoggerModule,
     CacheModule,
     StorageModule,
@@ -313,6 +330,7 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
   // Runs after every DataSource has initialized (they initialize eagerly in their provider
   // factories, and onApplicationBootstrap fires after every onModuleInit), tightening the SQLite
   // files that better-sqlite3 created with umask permissions back to owner-only.
-  providers: [SqlitePermissionsBoot],
+  // The filter answers every route's database failures, so a suite booting this module answers as production does.
+  providers: [SqlitePermissionsBoot, { provide: APP_FILTER, useClass: DatabaseUnavailableFilter }],
 })
 export class AppModule {}

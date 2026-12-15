@@ -176,8 +176,8 @@ export function AiAccountCard() {
                 title={t('automations.ai.connecting.copy')}
                 aria-label={t('automations.ai.connecting.copy')}
                 onClick={() =>
-                  void copyToClipboard(pendingAttempt.userCode ?? '').then(
-                    ok => ok && toast.success(t('automations.ai.connecting.copied')),
+                  void copyToClipboard(pendingAttempt.userCode ?? '').then(ok =>
+                    ok ? toast.success(t('automations.ai.connecting.copied')) : toast.error(t('common.copyFailed')),
                   )
                 }
                 type="button"

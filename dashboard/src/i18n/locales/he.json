@@ -42,6 +42,8 @@
     "optional": "אופציונלי",
     "fieldTooLong": "מוגבל ל-{{max}} תווים (כרגע {{count}}).",
     "language": "שפה",
+    "changeLanguage": "שינוי שפה",
+    "joinedName": "{{first}}, {{second}}",
     "back": "חזרה",
     "next": "הבא",
     "previous": "הקודם",
@@ -52,23 +54,23 @@
     "errorGeneric": "אירעה שגיאה",
     "unknownError": "שגיאה לא ידועה",
     "retry": "נסה שוב",
-    "showPassword": "Show password",
-    "hidePassword": "Hide password",
-    "edit": "Edit"
+    "showPassword": "הצגת סיסמה",
+    "hidePassword": "הסתרת סיסמה",
+    "edit": "עריכה",
+    "copyFailed": "ההעתקה ללוח נכשלה",
+    "noDashboardAccess": "מפתח API זה חסום מכל דפי לוח הבקרה."
   },
   "theme": {
     "light": "בהיר",
     "dark": "כהה",
     "system": "מערכת",
-    "label": "ערכת נושא: {{value}}",
-    "appearance": "מראה",
-    "mode": "מצב",
     "toggleTo": "עבור ל{{value}}"
   },
   "nav": {
     "dashboard": "דאשבורד",
     "sessions": "Sessions",
     "chats": "שיחות",
+    "numberChecker": "בודק מספרים",
     "webhooks": "Webhooks",
     "templates": "תבניות",
     "apiKeys": "מפתחות API",
@@ -76,19 +78,21 @@
     "infrastructure": "תשתית",
     "plugins": "תוספים",
     "logs": "לוגים",
-    "users": "Users",
-    "account": "My account",
-    "campaigns": "Campaigns",
-    "automations": "Autoreplies",
+    "users": "משתמשים",
+    "account": "החשבון שלי",
+    "campaigns": "קמפיינים",
+    "automations": "מענים אוטומטיים",
     "sections": {
-      "operation": "Operation",
-      "messages": "Messages",
-      "administration": "Administration"
+      "operation": "תפעול",
+      "messages": "הודעות",
+      "administration": "ניהול"
     }
   },
   "chats": {
+    "edited": "נערך",
     "media": {
       "location": "מיקום",
+      "contact": "איש קשר",
       "call": "שיחה",
       "callMissed": "שיחה שלא נענתה",
       "callVideo": "שיחת וידאו",
@@ -96,15 +100,15 @@
       "omitted": "מדיה",
       "image": "תמונה"
     },
-    "subtitle": "שליחה ומענה להודעות WhatsApp בזמן אמת",
-    "noSessionsTitle": "אין סשנים מחוברים",
-    "noSessionsDesc": "יש לחבר סשן WhatsApp מתפריט <1>Sessions</1> תחילה כדי להשתמש בתכונת הצ'אט.",
-    "sessionLabel": "סשן WhatsApp",
+    "noSessionsTitle": "אין Sessions מחוברים",
+    "noSessionsDesc": "יש לחבר Session WhatsApp מתפריט <1>Sessions</1> תחילה כדי להשתמש בתכונת הצ'אט.",
+    "sessionLabel": "Session WhatsApp",
     "noPhone": "אין מספר טלפון",
     "searchPlaceholder": "חיפוש שיחות...",
     "loadingChats": "טוען שיחות...",
     "empty": "אין שיחות",
     "noMessageYet": "אין הודעות עדיין",
+    "draftLabel": "טיוטה:",
     "unreadBadge": "{{count}} הודעה שלא נקראה",
     "unreadBadge_many": "{{count}} הודעות שלא נקראו",
     "unreadBadge_other": "{{count}} הודעות שלא נקראו",
@@ -113,6 +117,9 @@
     "loadingMessages": "טוען הודעות...",
     "loadingOlderMessages": "טוען הודעות ישנות יותר...",
     "loadOlderMessagesError": "טעינת ההודעות הישנות נכשלה. גלול למעלה כדי לנסות שוב.",
+    "loadOlderMessagesRetryHint": "גלול למעלה כדי לנסות שוב.",
+    "refreshMessagesError": "רענון ההודעות נכשל. הקש כדי לנסות שוב.",
+    "refreshMessagesRetryHint": "הקש כדי לנסות שוב.",
     "noMessagesInChat": "אין הודעות עדיין. שלח את ההודעה הראשונה כדי להתחיל!",
     "downloadDocument": "הורדת מסמך",
     "actions": {
@@ -189,6 +196,16 @@
       "backgroundColor": "צבע רקע",
       "font": "גופן",
       "fontDefault": "ברירת מחדל",
+      "fonts": {
+        "system": "מערכת",
+        "systemText": "טקסט מערכת",
+        "script": "כתב יד",
+        "bold": "מודגש",
+        "morningBreeze": "Morning Breeze",
+        "calistoga": "Calistoga",
+        "exo2": "Exo 2",
+        "courierPrime": "Courier Prime"
+      },
       "orLabel": "או",
       "post": "פרסם",
       "posted": "הסטטוס פורסם",
@@ -198,14 +215,14 @@
     "channels": {
       "notSupported": "ערוצים אינם נתמכים במנוע Baileys.",
       "empty": "עדיין אינך רשום/ה לאף ערוץ.",
-      "notReady": "הסשן עדיין אינו מוכן.",
+      "notReady": "ה-Session עדיין אינו מוכן.",
       "subscribers": "{{count}} מנוי",
       "subscribers_many": "{{count}} מנויים",
       "subscribers_other": "{{count}} מנויים",
       "subscribers_two": "שני מנויים"
     },
     "errors": {
-      "loadSessions": "טעינת הסשנים נכשלה",
+      "loadSessions": "טעינת ה-Sessions נכשלה",
       "loadChats": "טעינת השיחות נכשלה",
       "markRead": "סימון השיחה כנקראה נכשל",
       "send": "שליחת ההודעה נכשלה",
@@ -213,7 +230,10 @@
       "delete": "מחיקת ההודעה נכשלה",
       "clickButton": "לחיצה על הכפתור נכשלה",
       "fileTooLarge": "הקובץ גדול מדי (מקסימום 18 MB)",
-      "searchHitSessionNotReady": "הסשן של הודעה זו אינו מחובר"
+      "searchHitSessionNotReady": "ה-Session של הודעה זו אינו מחובר",
+      "searchHitChatNotListed": "לא ניתן למצוא את השיחה של הודעה זו ברשימה",
+      "sendUncertainTitle": "תוצאת השליחה אינה ודאית",
+      "sendUncertain": "התוצאה אינה ודאית. בדוק את הצ׳אט לפני שליחה חוזרת."
     },
     "loadMessagesError": "לא ניתן לטעון את ההודעות. בדקו את יומני השרת.",
     "messageStatus": {
@@ -222,6 +242,170 @@
       "delivered": "נמסר",
       "read": "נקרא",
       "failed": "נכשל"
+    },
+    "today": "היום",
+    "switchSession": "החלפת Session",
+    "searchMessages": "חיפוש הודעות",
+    "alerts": {
+      "toggle": "התראות על הודעות חדשות ל-Session הזה",
+      "blocked": "ההתראות חסומות לאתר הזה, ולכן רק הצליל מושמע. יש לאפשר אותן בהגדרות האתר בדפדפן כדי לראות מי כתב.",
+      "unsupported": "הדפדפן הזה לא יכול להציג התראות, ולכן רק הצליל מושמע.",
+      "insecure": "התראות דפדפן דורשות לפתוח את הדאשבורד דרך HTTPS או ב-localhost, ולכן רק הצליל מושמע."
+    },
+    "tooManySubscriptions": "חלק מהעדכונים בזמן אמת וההתראות חסרים: החיבור הזה עוקב אחרי יותר מדי Sessions. כבו את ההתראות של Sessions אחרים, או צמצמו את מספר ה-Sessions.",
+    "clearSearch": "ניקוי החיפוש",
+    "filters": {
+      "label": "סינון שיחות",
+      "all": "הכול",
+      "unread": "לא נקראו",
+      "direct": "צ׳אטים אישיים",
+      "groups": "קבוצות",
+      "unknown": "לא מוכרים"
+    },
+    "noFilterResults": "אין צ׳אטים שתואמים למסנן זה",
+    "contactInfo": "פרטי איש קשר",
+    "moreActions": "פעולות נוספות",
+    "copyChatId": "העתקת מזהה הצ׳אט",
+    "chatIdCopied": "מזהה הצ׳אט הועתק",
+    "closeChat": "סגירת הצ׳אט",
+    "phone": "מספר טלפון",
+    "chatId": "מזהה צ׳אט",
+    "newChat": {
+      "title": "צ׳אט חדש",
+      "searchPlaceholder": "חיפוש שם או מספר עם קידומת מדינה",
+      "startWithNumber": "התחלת צ׳אט עם {{number}}",
+      "contacts": "אנשי קשר",
+      "noContacts": "לא נמצאו אנשי קשר",
+      "loadingContacts": "טוען אנשי קשר...",
+      "contactsError": "לא ניתן לטעון את אנשי הקשר",
+      "checking": "בודק את המספר...",
+      "notOnWhatsApp": "{{number}} אינו רשום ב-WhatsApp",
+      "checkFailed": "לא ניתן לבדוק את המספר",
+      "numberHint": "יש להזין מספרים עם קידומת מדינה, למשל ‎+972 50 123 4567"
+    },
+    "newGroup": {
+      "title": "קבוצה חדשה",
+      "namePlaceholder": "שם הקבוצה",
+      "participantsPlaceholder": "חיפוש משתתפים או הזנת מספר",
+      "addNumber": "הוספת {{number}}",
+      "selected": "{{count}} נבחרו",
+      "create": "יצירת קבוצה",
+      "created": "הקבוצה \"{{name}}\" נוצרה",
+      "createFailed": "לא ניתן ליצור את הקבוצה",
+      "removeParticipant": "הסרת {{name}}"
+    },
+    "sessionPicker": {
+      "searchPlaceholder": "חיפוש Sessions...",
+      "noMatch": "אין Session תואם",
+      "addTitle": "קישור מספר נוסף",
+      "addHint": "יצירת Session וקישורו באמצעות קוד QR"
+    },
+    "group": {
+      "info": "פרטי הקבוצה",
+      "leave": "יציאה מהקבוצה",
+      "leaveConfirm": "לצאת מהקבוצה \"{{name}}\"?",
+      "left": "יצאת מ-\"{{name}}\"",
+      "leaveFailed": "לא ניתן לצאת מהקבוצה",
+      "editTitle": "עריכת קבוצה",
+      "tabInfo": "מידע",
+      "tabParticipants": "משתתפים",
+      "managedBy": "מנוהל דרך {{session}}",
+      "notAdmin": "אין הרשאת מנהל דרך {{session}}",
+      "name": "שם הקבוצה",
+      "picture": "תמונת הקבוצה",
+      "pictureHint": "לחצו על שדה זה כדי לבחור תמונת קבוצה חדשה.",
+      "readOnlyHint": "רק מנהלי הקבוצה יכולים לשנות אותה.",
+      "description": "תיאור",
+      "descriptionPlaceholder": "תיאור הקבוצה (אופציונלי)",
+      "save": "שמירת השינויים",
+      "saved": "הקבוצה עודכנה",
+      "saveFailed": "לא ניתן לשמור את הקבוצה",
+      "loadFailed": "לא ניתן לטעון את פרטי הקבוצה",
+      "participantCount": "משתתפים: {{count}}",
+      "admin": "מנהל",
+      "owner": "יוצר",
+      "makeAdmin": "הפיכה למנהל",
+      "removeAdmin": "הסרת הרשאת מנהל",
+      "remove": "הסרה",
+      "removeConfirm": "להסיר את {{name}} מהקבוצה?",
+      "add": "הוספה",
+      "addPlaceholder": "הוסיפו מספר עם קידומת מדינה",
+      "memberActionFailed": "הפעולה נכשלה",
+      "leaveWarning": "לא תקבלו עוד הודעות מהקבוצה, ורק מנהל קבוצה יוכל להוסיף אתכם שוב."
+    },
+    "rowActions": {
+      "actionsFor": "פעולות עבור {{name}}",
+      "markUnread": "סימון כלא נקרא",
+      "markUnreadFailed": "לא ניתן לסמן את השיחה כלא נקראה",
+      "clear": "ניקוי השיחה",
+      "clearConfirm": "למחוק את כל ההודעות בשיחה עם {{name}}?",
+      "clearWarning": "השיחה נשארת ברשימה. השער מוחק גם את העותק השמור של ההודעות, כולל מדיה; ייצאו את ההיסטוריה קודם אם אתם צריכים אותה.",
+      "cleared": "השיחה עם {{name}} נוקתה",
+      "clearFailed": "לא ניתן לנקות את השיחה",
+      "delete": "מחיקת השיחה",
+      "deleteConfirm": "למחוק את השיחה עם {{name}}?",
+      "deleteWarning": "השיחה נעלמת מהרשימה, והשער מוחק את העותק השמור של ההודעות, כולל מדיה.",
+      "deleted": "השיחה עם {{name}} נמחקה",
+      "deleteFailed": "לא ניתן למחוק את השיחה",
+      "saveContact": "שמירת איש קשר",
+      "renameContact": "שינוי שם איש קשר",
+      "firstName": "שם פרטי",
+      "lastName": "שם משפחה (אופציונלי)",
+      "contactSaved": "איש הקשר נשמר",
+      "contactSaveFailed": "לא ניתן לשמור את איש הקשר",
+      "pin": "הצמדת השיחה",
+      "unpin": "ביטול הצמדת השיחה",
+      "pinFailed": "לא ניתן להצמיד את השיחה. וואטסאפ מאפשרת עד שלוש שיחות מוצמדות.",
+      "unpinFailed": "לא ניתן לבטל את הצמדת השיחה",
+      "pinnedLabel": "מוצמדת",
+      "mute": "השתקת התראות",
+      "unmute": "ביטול השתקה",
+      "mutedLabel": "מושתקת",
+      "muteTitle": "השתקת \"{{name}}\"",
+      "muteHint": "המשתתפים האחרים לא יידעו שהשתקתם את השיחה. תקבלו התראה כשיזכירו אתכם.",
+      "muteFailed": "לא ניתן לשנות את ההתראות",
+      "archive": "העברה לארכיון",
+      "unarchive": "הוצאה מהארכיון",
+      "archived": "השיחה הועברה לארכיון",
+      "unarchived": "השיחה הוצאה מהארכיון",
+      "archiveFailed": "לא ניתן לשנות את הארכיון",
+      "archivedEntry": "בארכיון",
+      "archivedTitle": "שיחות בארכיון",
+      "archiveEmpty": "אין שיחות בארכיון",
+      "declined": "וואטסאפ דחתה את השינוי.",
+      "block": "חסימת איש קשר",
+      "unblock": "ביטול חסימה",
+      "blockConfirm": "לחסום את {{name}}?",
+      "blockWarning": "אנשי קשר חסומים לא יוכלו להתקשר אליכם או לשלוח לכם הודעות.",
+      "blocked": "{{name}} נחסם",
+      "unblocked": "החסימה של {{name}} בוטלה",
+      "blockFailed": "לא ניתן לשנות את החסימה",
+      "muteFor": {
+        "8h": "8 שעות",
+        "1w": "שבוע",
+        "always": "תמיד"
+      },
+      "saveContactUnavailable": "נדרש מספר טלפון ידוע: לשיחה זו יש רק מזהה פרטיות (‎@lid)."
+    },
+    "slash": {
+      "title": "תשובות מוכנות",
+      "hint": "Enter מכניס את התבנית המסומנת. שלחו כשהיא מוכנה.",
+      "placeholder": "הודעה או /תבנית…",
+      "empty": "אין תבנית תואמת",
+      "needsVars": "מלאו את המשתנים בתבנית לפני השליחה.",
+      "loading": "טוען תבניות… Enter ממתין לסיום הטעינה.",
+      "loadError": "לא ניתן לטעון את התבניות",
+      "close": "סגירת רשימת התבניות",
+      "more": "יש תבניות תואמות נוספות. המשיכו להקליד כדי לצמצם את הרשימה."
+    },
+    "roomSearch": {
+      "title": "חיפוש הודעות",
+      "placeholder": "חיפוש",
+      "date": "מעבר לתאריך",
+      "clearDate": "ניקוי התאריך",
+      "noDateHits": "אין הודעות טעונות ביום הזה",
+      "notLoaded": "ישן יותר מההודעות הטעונות בצ׳אט הזה. גלול למעלה בצ׳אט כדי לטעון הודעות ישנות יותר.",
+      "open": "חיפוש בצ׳אט"
     }
   },
   "errorBoundary": {
@@ -237,28 +421,30 @@
     "connecting": "מתחבר...",
     "invalidKey": "מפתח API שגוי",
     "connectionError": "לא ניתן להתחבר לשרת. יש לנסות שוב.",
+    "sessionNotKept": "המפתח התקבל, אבל הדפדפן הזה לא שמר את ה-Cookie של ה-Session. הדאשבורד וה-API צריכים להיות באותו אתר, או להיות מוגשים מאותו Origin.",
     "help": "צריך עזרה?",
     "viewDocs": "לצפייה בתיעוד",
     "footer": "נבנה באהבה על ידי Yudhi Armyndharis וקהילת OpenWA",
     "version": "v{{version}} · {{date}}",
-    "email": "Email",
+    "email": "אימייל",
     "emailPlaceholder": "you@company.com",
-    "password": "Password",
-    "passwordPlaceholder": "Your password",
-    "credentialsRequired": "Enter your email and password",
-    "invalidCredentials": "Invalid email or password",
-    "tooManyAttempts": "Too many attempts. Wait a few minutes and try again.",
-    "signIn": "Sign in",
-    "signingIn": "Signing in...",
-    "forgotHint": "Forgot your password? Ask an administrator to reset it.",
-    "choosePasswordHint": "Your password is temporary. Choose your own password to continue.",
-    "choosePasswordSubmit": "Save password and sign in"
+    "password": "סיסמה",
+    "passwordPlaceholder": "הסיסמה שלך",
+    "credentialsRequired": "יש להזין אימייל וסיסמה",
+    "invalidCredentials": "אימייל או סיסמה שגויים",
+    "tooManyAttempts": "יותר מדי ניסיונות. יש להמתין כמה דקות ולנסות שוב.",
+    "signIn": "כניסה",
+    "signingIn": "נכנס...",
+    "forgotHint": "שכחת את הסיסמה? אפשר לבקש ממנהל לאפס אותה.",
+    "choosePasswordHint": "הסיסמה שלך זמנית. יש לבחור סיסמה משלך כדי להמשיך.",
+    "choosePasswordSubmit": "שמירת הסיסמה וכניסה",
+    "logoutIncomplete": "ההתנתקות לא הגיעה אל השער. קובץ ה-cookie של ה-Session בדפדפן עשוי להישאר פעיל עד להתחברות מחדש או למחיקת קובצי ה-cookie של האתר."
   },
   "dashboard": {
     "title": "דאשבורד",
     "subtitle": "סקירה כללית של ה-Sessions והפעילות שלך ב-WhatsApp",
     "stats": {
-      "activeSessions": "סשנים מחוברים",
+      "activeSessions": "Sessions מחוברים",
       "sessionsDetail": "{{running}} רצים · {{total}} בסך הכול",
       "messagesToday": "הודעות היום",
       "webhooksConfigured": "Webhooks מוגדרים",
@@ -299,9 +485,7 @@
   },
   "sessionStatus": {
     "created": "חדש",
-    "idle": "בהמתנה",
     "initializing": "מאתחל...",
-    "connecting": "מתחבר...",
     "qr_ready": "סריקת QR",
     "ready": "מחובר",
     "disconnected": "מנותק",
@@ -323,7 +507,8 @@
     },
     "empty": {
       "title": "לא נמצאו Sessions",
-      "description": "יש ליצור Session חדש כדי להתחיל"
+      "description": "יש ליצור Session חדש כדי להתחיל",
+      "filtered": "אין Sessions התואמים לחיפוש או למסנן הסטטוס."
     },
     "create": {
       "title": "יצירת Session חדש",
@@ -359,7 +544,8 @@
       "preparing": "מכין קוד QR...",
       "showQr": "הצגת QR",
       "loading": "טוען...",
-      "scanToConnect": "יש לסרוק את ה-QR כדי להתחבר"
+      "scanToConnect": "יש לסרוק את ה-QR כדי להתחבר",
+      "refused": "קוד ה-QR אינו זמין"
     },
     "details": {
       "title": "פרטי Session",
@@ -383,11 +569,11 @@
       "configured": "{{host}} ({{type}})",
       "noProxy": "לא הוגדר proxy",
       "hasCredentials": "פרטי הגישה שמורים אך אינם מוצגים. כדי לשנות אותם יש להזין כתובת URL מלאה.",
-      "hint": "השינויים חלים בהפעלה הבאה של הסשן, ולא על חיבור פעיל. ה-proxy חייב להיות אמיתי ונגיש: ערך שאינו נגיש חוסם את קבלת ה-QR. ב-whatsapp-web.js ההפעלה מחזירה 504, וב-Baileys ההפעלה מצליחה והסשן ממשיך לנסות שוב.",
+      "hint": "השינויים חלים בהפעלה הבאה של ה-Session, ולא על חיבור פעיל. ה-proxy חייב להיות אמיתי ונגיש: ערך שאינו נגיש חוסם את קבלת ה-QR. ב-whatsapp-web.js ההפעלה מחזירה 504, וב-Baileys ההפעלה מצליחה וה-Session ממשיך לנסות שוב.",
       "createHint": "נדרש רק כשהרשת שלכם לא מצליחה להגיע ישירות ל-WhatsApp. חייב להיות proxy אמיתי ונגיש.",
       "invalidUrl": "יש להזין כתובת URL תקינה של proxy מסוג http, https, socks4 או socks5.",
       "saveSuccessTitle": "ה-proxy נשמר",
-      "saveSuccess": "הגדרות ה-proxy נשמרו. הן יחולו בהפעלה הבאה של הסשן.",
+      "saveSuccess": "הגדרות ה-proxy נשמרו. הן יחולו בהפעלה הבאה של ה-Session.",
       "saveError": "שמירת הגדרות ה-proxy נכשלה"
     },
     "actions": {
@@ -419,26 +605,26 @@
       "restriction": "הגבלה"
     },
     "forceKill": {
-      "title": "סגירת סשן תקוע",
-      "message": "האם אתם בטוחים שברצונכם לסגור בכוח את הסשן \"{{name}}\"?",
-      "warning": "פעולה זו תסיים בכוח את תהליך הדפדפן של WhatsApp. ייתכן שיהיה צורך לסרוק מחדש את הסשן לאחר ההפעלה מחדש.",
-      "confirm": "סגור סשן",
-      "successTitle": "הסשן נסגר",
-      "success": "הסשן נסגר בכוח. ניתן להפעיל אותו מחדש כעת.",
+      "title": "סגירת Session תקוע",
+      "message": "האם אתם בטוחים שברצונכם לסגור בכוח את ה-Session \"{{name}}\"?",
+      "warning": "פעולה זו תסיים בכוח את תהליך הדפדפן של WhatsApp. ייתכן שיהיה צורך לסרוק מחדש את ה-Session לאחר ההפעלה מחדש.",
+      "confirm": "סגור Session",
+      "successTitle": "ה-Session נסגר",
+      "success": "ה-Session נסגר בכוח. ניתן להפעיל אותו מחדש כעת.",
       "failedTitle": "הסגירה בכוח נכשלה",
-      "failed": "סגירת הסשן בכוח נכשלה."
+      "failed": "סגירת ה-Session בכוח נכשלה."
     },
     "unlink": {
       "title": "ביטול קישור המכשיר",
-      "message": "לבטל את קישור הסשן <strong>\"{{name}}\"</strong> מחשבון הוואטסאפ?",
-      "warning": "וואטסאפ תסיר מכשיר זה מרשימת המכשירים המקושרים של החשבון והסשן ייעצר. ההתחברות מחדש דורשת סריקת QR חדשה או קוד התאמה. כדי למחוק גם את כל הנתונים המקומיים, מחק את הסשן לאחר מכן.",
+      "message": "לבטל את קישור ה-Session <strong>\"{{name}}\"</strong> מחשבון הוואטסאפ?",
+      "warning": "וואטסאפ תסיר מכשיר זה מרשימת המכשירים המקושרים של החשבון וה-Session ייעצר. ההתחברות מחדש דורשת סריקת QR חדשה או קוד התאמה. כדי למחוק גם את כל הנתונים המקומיים, מחק את ה-Session לאחר מכן.",
       "confirm": "ביטול קישור",
       "successTitle": "המכשיר נותק",
-      "success": "ביטול הקישור הושלם: המכשיר נותק ואישורי הסשן המקומיים נמחקו. חיבור מחדש דורש סריקת QR חדשה או קוד הוראה.",
+      "success": "ביטול הקישור הושלם: המכשיר נותק ואישורי ה-Session המקומיים נמחקו. חיבור מחדש דורש סריקת QR חדשה או קוד הוראה.",
       "failedTitle": "ביטול הקישור נכשל",
-      "failed": "לא ניתן לבטל את קישור הסשן.",
+      "failed": "לא ניתן לבטל את קישור ה-Session.",
       "incompleteTitle": "ביטול קישור חלקי",
-      "incomplete": "הסשן נעצר מקומית, אך פעולת ההתנתקות אינה מושלמת — ייתכן שהמכשיר עדיין מקושר. הפעל את הסשן ונסה שוב את ביטול הקישור."
+      "incomplete": "ה-Session נעצר מקומית, אך פעולת ההתנתקות אינה מושלמת — ייתכן שהמכשיר עדיין מקושר. הפעל את ה-Session ונסה שוב את ביטול הקישור."
     },
     "pairing": {
       "tabQr": "קוד QR",
@@ -446,7 +632,7 @@
       "phoneLabel": "מספר טלפון",
       "phonePlaceholder": "לדוגמה: 919876543210",
       "phoneHint": "ספרות בלבד (ללא +, רווחים או מקפים) בפורמט בין-לאומי (קידומת מדינה + מספר).",
-      "relinkWarning": "במנוע whatsapp-web.js, בקשת קוד עבור מספר שכבר יש לו סשן מקושר עלולה לגרום לוואטסאפ לנתק את המכשיר הזה. השתמשו בלשונית ה-QR אם הסשן הזה חייב להישאר פעיל.",
+      "relinkWarning": "במנוע whatsapp-web.js, בקשת קוד עבור מספר שכבר יש לו Session מקושר עלולה לגרום לוואטסאפ לנתק את המכשיר הזה. השתמשו בלשונית ה-QR אם ה-Session הזה חייב להישאר פעיל.",
       "invalidPhone": "יש להזין מספר טלפון תקין: 6–15 ספרות, קידומת המדינה תחילה, ללא סימנים.",
       "generateButton": "יצירת קוד קישור",
       "generating": "יוצר קוד קישור...",
@@ -460,14 +646,16 @@
       "waitingConnection": "ממתין לקישור המכשיר שלך…"
     },
     "start": {
-      "teardownPendingTitle": "הפעלת סשן",
-      "teardownPending": "פירוק אישורים לסשן זה עדיין מתבצע. המתן רגע ונסה שוב.",
+      "teardownPendingTitle": "הפעלת Session",
+      "teardownPending": "פירוק אישורים ל-Session זה עדיין מתבצע. המתן רגע ונסה שוב.",
       "errorTitle": "ההפעלה נכשלה"
     },
     "restriction": {
       "reachout_timelock": "צ׳אטים חדשים חסומים",
       "tos_block": "נחסם על ידי WhatsApp",
       "proxy_block": "החיבור חסום",
+      "passkey_required": "נדרש מפתח גישה",
+      "passkey_required_note": "WhatsApp ביקש מפתח גישה כדי להשלים את קישור המכשיר. OpenWA אינו יכול להשיב לבקשה הזו, ולכן ניסיון נוסף עם קוד חדש לא ישלים את הקישור.",
       "until": "עד {{date}}"
     }
   },
@@ -483,6 +671,7 @@
     "session": "Session",
     "events": "אירועים",
     "noEvents": "בחרו לפחות אירוע אחד.",
+    "urlInvalid": "יש להזין כתובת מלאה שמתחילה ב-http:// או ב-https://, למשל https://example.com/webhook.",
     "available": "אירועים זמינים",
     "saveChanges": "שמירת שינויים",
     "filters": {
@@ -492,9 +681,10 @@
       "badge_two": "שני מסננים",
       "title": "מסננים (אופציונלי)",
       "hint": "הפעלה רק כאשר כל התנאים מתקיימים. חל על אירועי הודעות.",
-      "incomplete": "יש לתת ערך לכל תנאי סינון ולהשתמש בעד 20 תנאים, עד 100 ערכים לכל תנאי ועד 1000 תווי טקסט.",
+      "incomplete": "יש לתת ערך לכל תנאי סינון ולהשתמש בעד 20 תנאים, עד 100 ערכים לכל תנאי, עד 128 תווים לכל מזהה ועד 1000 תווי טקסט.",
       "addCondition": "הוספת תנאי",
       "removeCondition": "הסרת תנאי",
+      "removeValue": "הסרת {{value}}",
       "caseSensitive": "תלוי רישיות",
       "contactPlaceholder": "מספר או מזהה WhatsApp...",
       "textPlaceholder": "טקסט להתאמה...",
@@ -544,6 +734,7 @@
       "updateFailed": "עדכון ה-Webhook נכשל: {{message}}",
       "testOk": "בדיקת ה-Webhook הצליחה! סטטוס: {{status}}",
       "testFailed": "בדיקת ה-Webhook נכשלה: {{message}}",
+      "testStatus": "המקבל השיב HTTP {{status}}",
       "testError": "בדיקת ה-Webhook נכשלה: {{message}}"
     },
     "actions": {
@@ -555,6 +746,7 @@
       "message.received": "כאשר מתקבלת הודעה",
       "message.sent": "כאשר נשלחת הודעה",
       "message.ack": "כאשר סטטוס המסירה או הקריאה של הודעה משתנה",
+      "message.receipt": "כל נמען שמקבל, קורא או מנגן הודעת קבוצה או סטטוס ששלחת (Baileys בלבד; לא כלול ב-*)",
       "message.failed": "כאשר מסירת הודעה יוצאת נכשלת",
       "message.revoked": "כאשר הודעה נמחקת אצל כולם",
       "message.reaction": "כאשר תגובה נוספת, משתנה או מוסרת",
@@ -566,16 +758,19 @@
       "session.reconnect_loop": "כאשר Session נכשל שוב ושוב בהתחברות מחדש",
       "session.restriction": "כאשר WhatsApp מגביל את החשבון או מסיר הגבלה",
       "presence.update": "כאשר צ'אט במעקב מתחבר, מקליד או מתנתק",
+      "event.response": "כאשר אורח עונה להזמנה לאירוע בוואטסאפ (מגיע, לא מגיע, אולי) (Baileys בלבד)",
+      "poll.vote": "כאשר מישהו בוחר או מבטל אפשרויות בסקר",
+      "chat.update": "כאשר צ'אט מושתק, מבוטלת השתקתו, מועבר לארכיון או מוצא מהארכיון",
       "group.join": "כאשר משתתפים מצטרפים לקבוצה או מתווספים אליה",
       "group.leave": "כאשר משתתפים עוזבים קבוצה או מוסרים ממנה",
       "group.update": "כאשר השם, התיאור או ההגדרות של קבוצה משתנים",
       "group.join_request": "כאשר מישהו מבקש להצטרף לקבוצה שה-Session הזה מנהל",
       "call.received": "כאשר שיחה נכנסת מתחילה לצלצל",
-      "call.accepted": "כאשר עונים לשיחה",
-      "call.rejected": "כאשר שיחה נדחית",
-      "call.missed": "כאשר שיחה לא נענית",
+      "call.accepted": "כאשר עונים לשיחה (Baileys בלבד)",
+      "call.rejected": "כאשר שיחה נדחית (Baileys בלבד)",
+      "call.missed": "כאשר שיחה לא נענית (Baileys בלבד)",
       "status.received": "כאשר איש קשר מפרסם סטטוס",
-      "all": "כל האירועים"
+      "all": "כל האירועים מלבד message.receipt, שיש לציין במפורש"
     },
     "auth": {
       "title": "אימות משלוח",
@@ -607,14 +802,14 @@
   },
   "templates": {
     "title": "תבניות",
-    "subtitle": "צרו תבניות הודעה לשימוש חוזר עבור כל סשן WhatsApp",
+    "subtitle": "צרו תבניות הודעה לשימוש חוזר עבור כל Session WhatsApp",
     "createTitle": "יצירת תבנית",
     "editTitle": "עריכת תבנית",
     "newTemplate": "תבנית חדשה",
     "createTemplate": "צור תבנית",
     "saveChanges": "שמירת שינויים",
     "viewOnly": "צפייה בלבד",
-    "noSessions": "אין סשנים",
+    "noSessions": "אין Sessions",
     "sessionHint": "נשמר תחת {{name}}",
     "namePlaceholder": "לדוגמה, order-confirmation",
     "header": "כותרת",
@@ -638,8 +833,8 @@
       "title": "אין תבניות שמורות",
       "noMatch": "אין תבניות שתואמות לחיפוש.",
       "description": "צרו תבנית לשימוש חוזר כדי לזרז תשובות והתראות נפוצות.",
-      "noSessionsTitle": "אין סשנים זמינים",
-      "noSessionsDesc": "צרו סשן WhatsApp לפני הוספת תבניות.",
+      "noSessionsTitle": "אין Sessions זמינים",
+      "noSessionsDesc": "צרו Session WhatsApp לפני הוספת תבניות.",
       "loadErrorTitle": "לא ניתן לטעון את התבניות",
       "forbiddenTitle": "אין גישה לתבניות",
       "forbiddenDesc": "תבניות דורשות מפתח API עם תפקיד מפעיל או מנהל."
@@ -656,19 +851,30 @@
     "sessionSelect": "Session"
   },
   "apiKeys": {
+    "capabilities": {
+      "accessLabel": "גישה להרשאות",
+      "label": "יכולות חסומות",
+      "hint": "ריק = לא חסום דבר",
+      "blockAll": "חסימת הכול",
+      "clearAll": "ניקוי הכול",
+      "inherited": "לא ניתן להסיר הגבלות שעברו בירושה ממפתח ה-API הנוכחי.",
+      "selfLocked": "מפתח ה-API שבשימוש אינו יכול לשנות את ההגבלות של עצמו.",
+      "unknownStored": "המפתח הזה חסום מכל דבר: הרשימה השמורה שלו כוללת שמות שהגרסה הזו אינה מכירה ({{names}}). שמירת שינוי ברשימה הזו מחליפה אותה ביכולות שמוצגות כאן; שינויים אחרים משאירים אותה כפי שנשמרה."
+    },
     "title": "מפתחות API",
     "subtitle": "ניהול מפתחות API לאימות ובקרת גישה",
     "createBtn": "יצירת מפתח API",
     "modalTitle": "יצירת מפתח API",
     "createdTitle": "מפתח ה-API נוצר",
     "createdHint": "יש להעתיק את המפתח כעת. לא ניתן יהיה לצפות בו שוב.",
+    "copyKey": "העתקת המפתח",
     "namePlaceholder": "לדוגמה: Production Key",
     "nameTooShort": "השתמשו לפחות ב-3 תווים.",
     "rolesTitle": "מדריך תפקידים",
     "roles": {
-      "admin": "Admin",
-      "operator": "Operator",
-      "viewer": "Viewer"
+      "admin": "מנהל",
+      "operator": "מפעיל",
+      "viewer": "צופה"
     },
     "roleDescriptions": {
       "admin": "גישה מלאה לכל המשאבים",
@@ -682,7 +888,7 @@
       "status": "סטטוס",
       "lastUsed": "שימוש אחרון",
       "actions": "פעולות",
-      "sessions": "סשנים",
+      "sessions": "Sessions",
       "restrictions": "הגבלות"
     },
     "statuses": {
@@ -695,36 +901,40 @@
       "description": "יש ליצור מפתח API לאימות הבקשות",
       "loadErrorTitle": "לא ניתן לטעון את מפתחות ה-API",
       "forbiddenTitle": "אין גישה למפתחות ה-API",
-      "forbiddenDesc": "ניהול מפתחות API דורש מפתח מנהל שאינו מוגבל לסשנים מסוימים."
+      "forbiddenDesc": "ניהול מפתחות API דורש מפתח מנהל שאינו מוגבל ל-Sessions מסוימים."
     },
     "confirm": {
       "deleteTitle": "מחיקת מפתח API",
-      "revokeTitle": "ביטול מפתח API",
-      "deleteMessage": "האם למחוק לצמיתות את <strong>{{name}}</strong>? לא ניתן לשחזר פעולה זו.",
-      "revokeMessage": "האם לבטל את <strong>{{name}}</strong>? המפתח יפסיק לפעול.",
+      "revokeTitle": "שלילת מפתח API",
+      "deleteMessage": "האם למחוק לצמיתות את <name/>? לא ניתן לשחזר פעולה זו.",
+      "revokeMessage": "האם לשלול את <name/>? המפתח יפסיק לפעול.",
+      "signedIn": "לוח הבקרה הזה מחובר עם המפתח הזה. שלילה או מחיקה שלו ינתקו אתכם.",
       "delete": "מחיקה",
-      "revoke": "ביטול"
+      "revoke": "שלילה"
     },
     "actions": {
-      "revoke": "ביטול",
+      "revoke": "שלילה",
       "delete": "מחיקה",
       "edit": "עריכת גישה"
     },
     "sessions": {
-      "label": "גישה לסשנים",
-      "hint": "בחרו את הסשנים שהמפתח הזה יוכל להשתמש בהם.",
-      "all": "כל הסשנים",
-      "empty": "עדיין אין סשנים. המפתח הזה יוכל לגשת לכולם ברגע שיהיו.",
+      "label": "גישה ל-Sessions",
+      "hint": "בחרו את ה-Sessions שהמפתח הזה יוכל להשתמש בהם.",
+      "all": "כל ה-Sessions",
+      "empty": "עדיין אין Sessions. המפתח הזה יוכל לגשת לכולם ברגע שיהיו.",
       "restricted": "{{count}} נבחרו",
       "save": "שמירה",
-      "choose": "בחירת סשנים",
-      "leaveAll": "להשאיר לכל הסשנים"
+      "choose": "בחירת Sessions",
+      "leaveAll": "להשאיר לכל ה-Sessions",
+      "tooMany": "יותר מדי Sessions ({{count}}): מפתח יכול לכלול לכל היותר {{max}}.",
+      "invalid": "אינו מזהה Session שמפתח יכול לכלול: {{value}}. בטלו את הסימון שלו."
     },
     "edit": {
       "title": "עריכת הגישה של המפתח",
       "signedIn": "לוח הבקרה הזה מחובר עם המפתח הזה. שינוי התפקיד, כתובות ה-IP, הצ'אטים או התפוגה שלו עלול לנתק אתכם."
     },
     "restrictions": {
+      "capabilities": "{{count}} חסומות",
       "none": "אין",
       "ips": "כתובות IP: {{count}}",
       "chats": "צ'אטים: {{count}}",
@@ -734,18 +944,28 @@
     "ips": {
       "label": "כתובות IP מורשות (אופציונלי)",
       "hint": "כתובת IP אחת או טווח CIDR אחד בכל שורה. השאירו ריק כדי לקבל כל כתובת.",
-      "invalid": "אינה כתובת IPv4 או טווח CIDR: {{value}}"
+      "invalid": "אינה כתובת IPv4 או טווח CIDR: {{value}}",
+      "ownCreateHint": "כתובת IP אחת או טווח CIDR אחד בכל שורה, בתוך הרשימה של מפתח ה-API הנוכחי. השאירו ריק כדי להשתמש ברשימה הזו.",
+      "ownCreateNamedHint": "כתובת IP אחת או טווח CIDR אחד בכל שורה, בתוך הרשימה של מפתח ה-API הנוכחי. הרשימה הזו ארוכה יותר ממה שמפתח חדש יכול לקבל, ולכן לא ניתן להשאיר את השדה הזה ריק.",
+      "ownEditHint": "כתובת IP אחת או טווח CIDR אחד בכל שורה, בתוך הרשימה של מפתח ה-API הנוכחי. לא ניתן להשאיר את הרשימה של המפתח הזה ריקה.",
+      "outsideOwn": "מחוץ לרשימה של מפתח ה-API הנוכחי: {{value}}",
+      "tooMany": "יותר מדי כתובות IP וטווחים ({{count}}): מפתח יכול לכלול לכל היותר {{max}}."
     },
     "chats": {
       "label": "גישה לצ'אטים (אופציונלי)",
-      "hint": "צ'אט אחד בכל שורה: מזהה קבוצה שמסתיים ב-@g.us, מזהה איש קשר שמסתיים ב-@c.us או ב-@lid, או מספר טלפון. השאירו ריק לכל הצ'אטים. מפתח שמוגבל לצ'אטים יכול להשתמש רק בנתיבים הפתוחים למפתחות כאלה; ה-WebSocket של האירועים ו-MCP דוחים אותו.",
-      "invalid": "אינו מזהה צ'אט או מספר טלפון: {{value}}"
+      "hint": "צ'אט אחד בכל שורה: מזהה קבוצה שמסתיים ב-‎@g.us, מזהה איש קשר שמסתיים ב-‎@c.us או ב-‎@lid, או מספר טלפון. השאירו ריק לכל הצ'אטים. מפתח שמוגבל לצ'אטים יכול להשתמש רק בנתיבים הפתוחים למפתחות כאלה; הגישה שלו דרך ה-WebSocket של האירועים ו-MCP מוגבלת לצ'אטים האלה.",
+      "lidHint": "רשומת ‎@lid מאפשרת גם את מספר הטלפון שממופה אליה כרגע. אם המספר עובר לאדם אחר, המפתח הזה יכול להגיע אליו: בדקו את המפתח כשאיש קשר מחליף מספר.",
+      "invalid": "אינו מזהה צ'אט או מספר טלפון: {{value}}",
+      "tooMany": "יותר מדי צ'אטים ({{count}}): מפתח יכול לכלול לכל היותר {{max}}."
     },
     "expiry": {
       "label": "תפוגה (אופציונלי)",
       "hint": "לפי אזור הזמן של הדפדפן הזה. השאירו ריק למפתח שאינו פג לעולם.",
       "clear": "הסרת התפוגה",
-      "invalid": "הזינו תאריך ושעה מלאים, לא מאוחר משנת 9999, או רוקנו את השדה למפתח שאינו פג לעולם."
+      "invalid": "הזינו תאריך ושעה מלאים, לא מאוחר משנת 9999, או רוקנו את השדה למפתח שאינו פג לעולם.",
+      "ownCreateHint": "לפי אזור הזמן של הדפדפן הזה, לא מאוחר ממועד התפוגה של מפתח ה-API הנוכחי. השאירו ריק כדי להשתמש במועד התפוגה הזה.",
+      "ownEditHint": "לפי אזור הזמן של הדפדפן הזה, לא מאוחר ממועד התפוגה של מפתח ה-API הנוכחי. לא ניתן להסיר את מועד התפוגה של המפתח הזה.",
+      "ownInvalid": "הזינו תאריך ושעה מלאים, לא מאוחר ממועד התפוגה של מפתח ה-API הנוכחי."
     }
   },
   "logs": {
@@ -875,6 +1095,7 @@
     "groupsSentSummary": "נשלחו {{sent}}/{{total}}",
     "groupSendCancelled": "{{count}}, בוטלו",
     "groupSendStopped": "{{count}}, נעצר אחרי HTTP {{status}}",
+    "groupSendStoppedNoAnswer": "{{count}}, נעצר: השער לא השיב",
     "response": {
       "timestamp": "חותמת זמן",
       "messageId": "מזהה הודעה",
@@ -885,6 +1106,7 @@
     },
     "sendFailed": "שליחת ההודעה נכשלה",
     "notOnWhatsApp": "מספר זה אינו רשום בוואטסאפ",
+    "tooLong": "יותר מ-{{max}} ספרות אינן מספר טלפון אחד. הזינו מספר אחד.",
     "batch": {
       "status": {
         "pending": "ממתין",
@@ -896,6 +1118,132 @@
       "progress": "נשלחו {{sent}} מתוך {{total}} · {{failed}} נכשלו · {{pending}} ממתינים",
       "cancel": "ביטול אצווה",
       "cancelling": "מבטל..."
+    },
+    "uncertainLabel": "תוצאה לא ודאית",
+    "sendUncertain": "התוצאה אינה ודאית. בדוק את הצ׳אט לפני שליחה חוזרת."
+  },
+  "numberChecker": {
+    "subtitle": "בדיקה שקטה אם למספרי טלפון יש חשבונות WhatsApp פעילים, ללא שליחת הודעות",
+    "zeroMessages": "ללא שליחת הודעות",
+    "noSession": {
+      "title": "אין Session של WhatsApp מחובר ופעיל.",
+      "desc": "כדי לבדוק מספרי טלפון, OpenWA דורש לפחות Session אחד מאומת.",
+      "goToSessions": "מעבר אל Sessions"
+    },
+    "tabs": {
+      "single": "בדיקה בודדת",
+      "bulk": "בדיקת מספרים מרובה"
+    },
+    "session": {
+      "label": "Session של WhatsApp",
+      "none": "אין Sessions מוכנים",
+      "hint": "השאילתות מנותבות דרך חשבון WhatsApp המחובר הזה."
+    },
+    "single": {
+      "title": "בדיקת חשבון בודד",
+      "phoneLabel": "מספר טלפון",
+      "phonePlaceholder": "לדוגמה: 919876543210 או 6281234567890",
+      "check": "בדיקה",
+      "checking": "בודק...",
+      "tooLong": "יותר מ-{{max}} ספרות אינן מספר טלפון אחד. בדקו מספר אחד בכל פעם.",
+      "autoPrefix": "הוספה אוטומטית של הקידומת ‎<strong>+91</strong> למספרים בני 10 ספרות (מספרים בני 12 ספרות נשארים כפי שהם)",
+      "silent": "<strong>שקט לחלוטין:</strong> הבדיקה פונה ישירות למאגר הרישום של WhatsApp. איש הקשר לא מקבל התראה, צליל או הודעה.",
+      "resultTitle": "תוצאת הבדיקה",
+      "querying": "שולח שאילתה לשרתי WhatsApp...",
+      "empty": "יש להזין מספר טלפון וללחוץ על \"בדיקה\" כדי לראות את מצבו ב-WhatsApp."
+    },
+    "preview": {
+      "prefixed": "ייבדק בתור: ‎<strong>+{{number}}</strong> (10 ספרות ← נוספה אוטומטית הקידומת 91)",
+      "kept": "ייבדק בתור: ‎<strong>+{{number}}</strong> (12 ספרות ← נשאר ללא שינוי)",
+      "digits": "ייבדק בתור: ‎<strong>+{{number}}</strong> ({{digits}} ספרות)"
+    },
+    "prefixHint": {
+      "single": "הקידומת ‎+91 מתווספת למספרים בני 10 ספרות ולמספרים בני 11 ספרות שמתחילים ב-0. מספרים עם + או 00 נשארים כפי שהוקלדו.",
+      "bulk": "הקידומת ‎+91 מתווספת למספרים בני 10 ספרות (למשל 96...) ולמספרים בני 11 ספרות שמתחילים ב-0. מספרים עם + או 00 נשארים כפי שהוקלדו.",
+      "off": "המספרים נבדקים כפי שהוקלדו, ספרות בלבד, ולכן יש לכלול את קידומת המדינה."
+    },
+    "result": {
+      "registered": "רשום ב-WhatsApp",
+      "notRegistered": "לא רשום",
+      "avatarAlt": "תמונת פרופיל",
+      "status": "סטטוס",
+      "active": "חשבון פעיל",
+      "none": "לא נמצא חשבון",
+      "jid": "מזהה WhatsApp (JID)",
+      "copyJid": "העתקת JID",
+      "copy": "העתקה",
+      "copied": "הועתק",
+      "checkedAt": "זמן הבדיקה",
+      "openTester": "מעבר לבדיקת הודעות"
+    },
+    "recent": {
+      "title": "בדיקות אחרונות",
+      "clear": "ניקוי היסטוריה"
+    },
+    "table": {
+      "phone": "מספר טלפון",
+      "status": "סטטוס WhatsApp",
+      "id": "מזהה WhatsApp",
+      "time": "זמן"
+    },
+    "status": {
+      "registered": "רשום",
+      "unregistered": "לא רשום",
+      "notRegistered": "לא רשום",
+      "failed": "נכשל"
+    },
+    "bulk": {
+      "title": "בדיקת מספרים מרובה",
+      "delayLabel": "השהיה בטוחה בין בדיקות (אלפיות שנייה)",
+      "delay1": "1000 אלפיות שנייה / שנייה אחת (מומלץ)",
+      "delay2": "2000 אלפיות שנייה / 2 שניות (בטוח במיוחד)",
+      "delay3": "3000 אלפיות שנייה / 3 שניות (בטוח לכמויות גדולות)",
+      "delayHint": "ההמתנה בין השאילתות נועדה להישאר מתחת למגבלת הבקשות של השער (100 בדקה כברירת מחדל). הבדיקה נעצרת אם השער מסרב לשאילתות נוספות.",
+      "countryRule": "כלל קידומת המדינה",
+      "autoPrefix": "הוספה אוטומטית של הקידומת ‎<strong>+91</strong> (הודו) למספרים בני 10 ספרות",
+      "numbersLabel": "מספרים לבדיקה (אחד בכל שורה או מופרדים בפסיקים)",
+      "numbersHint": "יש להדביק מספרי טלפון עם קידומת המדינה, אחד בכל שורה או מופרדים בפסיקים. עד {{max}} מספרים בכל אצווה.",
+      "parsed": "זוהה <strong>{{count}}</strong> מספר ייחודי",
+      "parsed_many": "זוהו <strong>{{count}}</strong> מספרים ייחודיים",
+      "parsed_other": "זוהו <strong>{{count}}</strong> מספרים ייחודיים",
+      "parsed_two": "זוהו <strong>שני</strong> מספרים ייחודיים",
+      "tenDigitAdded": "({{ten}} מתוכם בני 10 ספרות ← נוספה ‎+91)",
+      "tenDigitAddedPreserved": "({{ten}} מתוכם בני 10 ספרות ← נוספה ‎+91, {{twelve}} בני 12 ספרות נשארו ללא שינוי)",
+      "tooMany": "יותר מדי מספרים: זוהו {{parsed}}, והמקסימום לכל אצווה הוא {{max}}. יש להסיר את העודף ({{excess}}) כדי להתחיל.",
+      "tooLong": "הושמטו, יותר מ-{{max}} ספרות (לא מספר אחד): {{count}}. שימו כל מספר בשורה משלו.",
+      "start": "התחלת בדיקה מרובה",
+      "stop": "עצירת הבדיקה",
+      "export": "ייצוא תוצאות (CSV)",
+      "exportHint": "הקובץ מכיל כל ספרה. גיליון אלקטרוני עשוי להציג מספרים ארוכים כ-9.19612E+11 או להשמיט אפס מוביל; ייבאו את הקובץ והגדירו את העמודה Phone Number כטקסט כדי לשמור אותם כפי שהם.",
+      "stoppedTitle": "האצווה נעצרה",
+      "checked": "נבדקו",
+      "remaining": "נותרו",
+      "all": "הכול"
+    },
+    "stopped": {
+      "reason409": "ה-Session אינו מחובר",
+      "reason429": "מגבלת הקצב של השער מוצתה",
+      "reason503": "WhatsApp לא השיב לשאילתה",
+      "reasonReloading": "WhatsApp Web טוען מחדש את הדף שלו",
+      "reasonOther": "השער סירב לשאילתה",
+      "partial": "{{reason}} (HTTP {{status}}). הבדיקה נעצרה במספר {{attempted}} מתוך {{total}}; {{count}} מספר לא נשלח. יש לנסות שוב מאוחר יותר.",
+      "partial_many": "{{reason}} (HTTP {{status}}). הבדיקה נעצרה במספר {{attempted}} מתוך {{total}}; {{count}} מספרים לא נשלחו. יש לנסות שוב מאוחר יותר.",
+      "partial_other": "{{reason}} (HTTP {{status}}). הבדיקה נעצרה במספר {{attempted}} מתוך {{total}}; {{count}} מספרים לא נשלחו. יש לנסות שוב מאוחר יותר.",
+      "partial_two": "{{reason}} (HTTP {{status}}). הבדיקה נעצרה במספר {{attempted}} מתוך {{total}}; שני מספרים לא נשלחו. יש לנסות שוב מאוחר יותר.",
+      "noAnswer": "השער לא השיב. הבדיקה נעצרה במספר {{attempted}} מתוך {{total}}. יש לנסות שוב מאוחר יותר.",
+      "last": "{{reason}} (HTTP {{status}}). השאילתה האחרונה נכשלה. יש לנסות שוב מאוחר יותר."
+    },
+    "toast": {
+      "enterNumber": "יש להזין מספר טלפון לבדיקה.",
+      "noSession": "אין Session של WhatsApp מוכן.",
+      "checkFailed": "הבדיקה נכשלה",
+      "unknownError": "שגיאת שאילתה לא ידועה",
+      "lookupFailed": "השאילתה נכשלה",
+      "enterNumbers": "יש להזין מספרי טלפון תקינים (אחד בכל שורה או מופרדים בפסיקים).",
+      "completed": "הושלמה בדיקת {{count}} מספר.",
+      "completed_many": "הושלמה בדיקת {{count}} מספרים.",
+      "completed_other": "הושלמה בדיקת {{count}} מספרים.",
+      "completed_two": "הושלמה בדיקת שני מספרים."
     }
   },
   "infrastructure": {
@@ -928,7 +1276,7 @@
       "builtIn": "מובנה",
       "headless": "מצב ללא ממשק",
       "headlessDesc": "הרצת הדפדפן ללא ממשק גלוי (מומלץ לסביבת ייצור).",
-      "sessionDataPath": "נתיב נתוני הפעלה",
+      "sessionDataPath": "נתיב נתוני Session",
       "browserArgs": "ארגומנטים של הדפדפן",
       "noBrowser": "מנוע זה מתחבר באמצעות WebSocket — אין לו דפדפן, ולכן אין הגדרות למצב ללא ממשק או לארגומנטים של הדפדפן. המנוע הפעיל מוחל לאחר הפעלה מחדש.",
       "restartNote": "החלפת המנוע נכנסת לתוקף לאחר הפעלה מחדש של השרת.",
@@ -971,8 +1319,8 @@
       "storagePath": "נתיב אחסון",
       "bucket": "שם Bucket",
       "region": "אזור (Region)",
-      "accessKey": "Access Key",
-      "secretKey": "Secret Key",
+      "accessKey": "מפתח גישה",
+      "secretKey": "מפתח סודי",
       "endpoint": "Endpoint מותאם (אופציונלי)",
       "endpointHint": "עבור MinIO או שירותים אחרים תואמי S3",
       "s3Unreachable": "S3 (לא נגיש)"
@@ -989,6 +1337,7 @@
       "successTitle": "✅ השרת מוכן",
       "errorTitle": "❌ האתחול נכשל",
       "idleDesc": "התצורה נשמרה ל-<code>.env.generated</code>.<br/>נדרש אתחול שרת כדי להחיל את השינויים.",
+      "stopsContainers": "האתחול יעצור גם את הקונטיינרים המובנים האלה, שנשמרים עם הנתונים שלהם ואינם נמחקים:",
       "later": "אתחול מאוחר יותר",
       "now": "אתחול עכשיו",
       "restartingMsg": "השרת מתאתחל... {{count}} שניות",
@@ -1003,24 +1352,31 @@
       "saveFailed": "השמירה נכשלה"
     },
     "envPinNote": "מקובע על ידי משתנה הסביבה {{name}} — זהו הערך הפעיל; שינויים בלוח הבקרה לא ייכנסו לתוקף עד שמשתנה זה יבוטל.",
+    "envPinFlagNote": "מקובע על ידי משתנה הסביבה {{name}}: כל עוד ערכו true ושירות זה נמצא בשימוש, הקונטיינר המובנה מופעל בכל הפעלה של השרת, גם כשמתג זה כבוי.",
     "pendingRestartNote": "נשמר, אך טרם הוחל — הפעילו מחדש את השרת כדי שהשינוי ייכנס לתוקף.",
+    "pendingBuiltInNote": "נשמר, אך טרם הוחל: השרת פועל כעת עם שירות חיצוני, והפעלה מחדש תעביר אותו לקונטיינר המובנה.",
+    "pendingExternalNote": "נשמר, אך טרם הוחל: השרת פועל כעת עם הקונטיינר המובנה, והפעלה מחדש תעביר אותו לשירות חיצוני.",
     "migration": {
       "title": "שימו לב — פעולה זו משנה את מנגנון אחסון הנתונים",
       "dbWarning": "מסד הנתונים החדש מתחיל ריק. הורידו עכשיו גיבוי של הנתונים הנוכחיים (בעודכם עדיין על מסד הנתונים הישן), ולאחר מכן שחזרו אותו לאחר ההפעלה מחדש.",
       "storageWarning": "קובצי מדיה קיימים אינם מועברים אוטומטית למנגנון האחסון החדש; הם יישארו במיקום הישן.",
       "downloadBackup": "הורידו גיבוי תחילה",
       "backupTitle": "גיבוי ושחזור נתונים",
-      "backupHint": "ייצאו את כל הנתונים כ-JSON לפני החלפת מסדי הנתונים, ולאחר מכן ייבאו אותם לאחר ההחלפה. סודות החתימה של ה-webhook, כותרות webhook מותאמות ופרטי הגישה של ה-proxy אינם נכללים; הזינו אותם מחדש לאחר השחזור. הסודות וההגדרות של מופעי האינטגרציה נכללים בטקסט גלוי, לכן אחסנו את הקובץ באופן מאובטח ומחקו אותו לאחר השחזור.",
+      "backupHint": "ייצאו את כל הנתונים כ-JSON לפני החלפת מסדי הנתונים, ולאחר מכן ייבאו אותם לאחר ההחלפה. סודות החתימה של ה-webhook, כותרות webhook מותאמות ופרטי הגישה של ה-proxy אינם נכללים; הזינו אותם מחדש לאחר השחזור. סודות של מופעי אינטגרציה מושמטים כברירת מחדל ונכללים רק אם תבחרו באפשרות שלמטה.",
+      "includePluginSecrets": "לכלול סודות של מופעי תוספים",
+      "includePluginSecretsHint": "כולל סודות כניסה של אינטגרציות ושדות תצורה סודיים של תוספים בטקסט גלוי. אחסנו את הקובץ באופן מאובטח ומחקו אותו לאחר השחזור.",
       "export": "ייצוא נתונים",
       "import": "ייבוא נתונים",
       "exportFailed": "לא ניתן לייצא את הנתונים",
       "exportPartialTitle": "חלק מהמדיה חסר בגיבוי",
       "exportPartial": "קבצים מצורפים שחרגו ממכסת המדיה של הייצוא: {{count}}. הם נשמרו כמצייני מיקום. ההודעות משוחזרות; המדיה שלהן לא.",
+      "exportIncomplete": "ההורדה הסתיימה לפני שהגיבוי הושלם, ולכן דבר לא נשמר. נסו שוב.",
       "importFailed": "לא ניתן לייבא את הנתונים",
       "importOk": "הנתונים יובאו",
       "importConfirm": "הייבוא יחליף את כל הנתונים הנוכחיים בגיבוי ({{rows}} שורות). לא ניתן לבטל פעולה זו. להמשיך?",
       "invalidFile": "הקובץ הזה אינו גיבוי נתונים תקין של OpenWA.",
-      "importTooLarge": "הגיבוי גדול מדי עבור מגבלת הבקשה. הגדילו את BODY_SIZE_LIMIT בשרת ונסו שוב."
+      "importTooLarge": "הגיבוי גדול מדי עבור מגבלת הבקשה. הגדילו את BODY_SIZE_LIMIT בשרת ונסו שוב.",
+      "importStopped": "השרת נעצר במהלך הייבוא וביטל אותו, כך שהנתונים לא השתנו. ייבאו שוב את אותו הקובץ כשהשרת יחזור לפעול."
     },
     "statusLoadError": "לא ניתן לטעון את מצב התשתית הנוכחי. רעננו כדי לנסות שוב.",
     "configLoadError": "לא ניתן לטעון את התצורה השמורה, ולכן אי אפשר לערוך אותה כאן. רעננו כדי לנסות שוב."
@@ -1094,6 +1450,7 @@
       "installed": "התוסף הותקן",
       "installFailed": "ההתקנה נכשלה",
       "uninstalled": "התוסף הוסר",
+      "uninstalledWithWarning": "התוסף הוסר, עם אזהרה",
       "uninstallFailed": "ההסרה נכשלה",
       "enableFailedTitle": "ההפעלה נכשלה",
       "disableFailedTitle": "ההשבתה נכשלה",
@@ -1199,7 +1556,7 @@
     "error": "החיפוש נכשל. נסה שוב.",
     "unavailable": "החיפוש אינו מוגדר.",
     "scope": {
-      "current": "הפעלה זו"
+      "current": "Session זה"
     },
     "loading": "מחפש…"
   },

@@ -1,7 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Expose, plainToInstance } from 'class-transformer';
 import { IsBoolean, IsInt, IsNotEmpty, IsOptional, IsString, Max, MaxLength, Min, ValidateIf } from 'class-validator';
-import { ToStrictBoolean, ToStrictNumber } from '../../../common/utils/strict-boolean';
+import { ToStrictBoolean, ToStrictNumber, ToStrictString } from '../../../common/utils/strict-boolean';
 import { MaxCodePoints } from '../../../common/validation/max-code-points';
 import { NoNulCharacter } from '../../../common/validation/no-nul-character';
 import { MESSAGE_TEXT_MAX_LENGTH } from '../../message/dto/send-message.dto';
@@ -35,6 +35,7 @@ const COOLDOWN_DESCRIPTION =
 
 export class CreateAutomationRuleDto {
   @ApiProperty({ description: 'Display name for the rule', example: 'Greet new enquiries', maxLength: 100 })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxCodePoints(100)
@@ -46,6 +47,7 @@ export class CreateAutomationRuleDto {
     example: 'Thanks for reaching out — we reply within the hour.',
     maxLength: MESSAGE_TEXT_MAX_LENGTH,
   })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(MESSAGE_TEXT_MAX_LENGTH)
@@ -71,6 +73,7 @@ export class CreateAutomationRuleDto {
   @ApiPropertyOptional({
     description: COOLDOWN_DESCRIPTION,
     default: 60,
+    type: 'integer',
     minimum: 0,
     maximum: AUTOMATION_COOLDOWN_MAX_SECONDS,
   })
@@ -92,6 +95,7 @@ export class UpdateAutomationRuleDto {
   @ApiPropertyOptional({ description: 'Display name for the rule', maxLength: 100 })
   // Not @IsOptional on the NOT NULL columns: that also skips null, which then reaches save() as a 500.
   @ValidateIf((o: UpdateAutomationRuleDto) => o.name !== undefined)
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxCodePoints(100)
@@ -103,6 +107,7 @@ export class UpdateAutomationRuleDto {
     maxLength: MESSAGE_TEXT_MAX_LENGTH,
   })
   @ValidateIf((o: UpdateAutomationRuleDto) => o.replyText !== undefined)
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(MESSAGE_TEXT_MAX_LENGTH)
@@ -125,7 +130,12 @@ export class UpdateAutomationRuleDto {
   @IsValidWebhookFilters()
   conditions?: WebhookFilters | null;
 
-  @ApiPropertyOptional({ description: COOLDOWN_DESCRIPTION, minimum: 0, maximum: AUTOMATION_COOLDOWN_MAX_SECONDS })
+  @ApiPropertyOptional({
+    description: COOLDOWN_DESCRIPTION,
+    type: 'integer',
+    minimum: 0,
+    maximum: AUTOMATION_COOLDOWN_MAX_SECONDS,
+  })
   @ValidateIf((o: UpdateAutomationRuleDto) => o.cooldownSeconds !== undefined)
   @ToStrictNumber()
   @IsInt()

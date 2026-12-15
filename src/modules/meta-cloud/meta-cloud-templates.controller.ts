@@ -1,7 +1,8 @@
 import { Body, Controller, Get, Param, ParseUUIDPipe, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ENGINE_NOT_READY_409 } from '../../common/openapi/engine-status-responses';
-import { ChatScoped, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { Capability, ChatScoped, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { MessageResponseDto } from '../message/dto';
 import { IdempotentSend } from '../message/idempotency/idempotent-send.decorator';
@@ -31,6 +32,7 @@ export class MetaCloudTemplatesController {
     private readonly sender: MetaCloudTemplateSendService,
   ) {}
 
+  @Capability(ApiKeyCapability.TEMPLATES_READ)
   @Get('templates')
   @RequireUnscopedKey()
   @ApiOperation({
@@ -42,6 +44,7 @@ export class MetaCloudTemplatesController {
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiQuery({ name: 'refresh', required: false, type: Boolean, description: 'Bypass the 5-minute cache' })
   @ApiResponse({ status: 200, type: MetaTemplateListResponseDto })
+  @ApiResponse({ status: 400, description: 'The session id is not a UUID' })
   @ApiResponse({ status: 404, description: 'Session not found' })
   @ApiResponse({
     status: 409,
@@ -59,6 +62,7 @@ export class MetaCloudTemplatesController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.CHATS_READ)
   @Get('chats/:chatId/window')
   @ApiOperation({
     summary: 'Get the 24-hour customer service window of a WhatsApp Cloud API chat',
@@ -69,6 +73,7 @@ export class MetaCloudTemplatesController {
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiParam({ name: 'chatId', description: 'Chat ID (`<digits>@c.us`)' })
   @ApiResponse({ status: 200, type: MetaChatWindowResponseDto })
+  @ApiResponse({ status: 400, description: 'The session id is not a UUID' })
   @ApiResponse({ status: 404, description: 'Session not found' })
   @ApiResponse({ status: 501, description: NOT_CLOUD_501 })
   getWindow(
@@ -79,6 +84,7 @@ export class MetaCloudTemplatesController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-template')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)

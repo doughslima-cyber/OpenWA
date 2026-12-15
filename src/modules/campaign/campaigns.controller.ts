@@ -1,6 +1,7 @@
 import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query } from '@nestjs/common';
 import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { CampaignsService } from './campaigns.service';
 import {
@@ -23,6 +24,7 @@ const CHAT_RESTRICTED_403 =
 export class CampaignsController {
   constructor(private readonly campaigns: CampaignsService) {}
 
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post()
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.CREATED)
@@ -45,6 +47,7 @@ export class CampaignsController {
     return this.campaigns.create(sessionId, dto);
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get()
   @ApiOperation({ summary: "List the session's campaigns, newest first" })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -55,6 +58,7 @@ export class CampaignsController {
     return this.campaigns.list(sessionId);
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':campaignId')
   @ApiOperation({ summary: 'Get a campaign, its counts and why it is waiting' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -66,6 +70,7 @@ export class CampaignsController {
     return this.campaigns.findOne(sessionId, campaignId);
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':campaignId/recipients')
   @ApiOperation({ summary: "List a campaign's recipients in list order, filtered by status and paged" })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -82,6 +87,7 @@ export class CampaignsController {
     return this.campaigns.listRecipients(sessionId, campaignId, query);
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post(':campaignId/cancel')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)

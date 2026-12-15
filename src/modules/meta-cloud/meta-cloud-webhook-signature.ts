@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { safeEqualStr } from '../integration/ingress-signature';
+import { constantTimeEqual } from '../../common/security/constantTimeEqual';
 
 const PREFIX = 'sha256=';
 
@@ -15,5 +15,5 @@ export function isValidMetaSignature(
 ): boolean {
   if (rawBody === undefined || !header || !header.startsWith(PREFIX) || !appSecret) return false;
   const expected = createHmac('sha256', appSecret).update(rawBody).digest('hex');
-  return safeEqualStr(header.slice(PREFIX.length), expected);
+  return constantTimeEqual(header.slice(PREFIX.length), expected);
 }

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Plus,
@@ -20,6 +20,8 @@ import { filterValueLabel } from '../utils/enumLabels';
 import { buildHeaderMap, generateSecret, secretError, type HeaderRow } from '../utils/webhookAuth';
 import { copyToClipboard } from '../utils/clipboard';
 import { filtersIncomplete } from '../utils/webhookFilters';
+import { isComposingKey } from '../utils/composition';
+import { isHttpMediaUrl } from '../utils/bulkMedia';
 import { useRole } from '../hooks/useRole';
 import { useToast } from '../hooks/useToast';
 import {
@@ -65,12 +67,40 @@ function conditionSummary(c: WebhookFilterCondition, t: TFn): string {
 // fixed-positioned from the badge's rect so the card's `overflow: hidden` doesn't clip it.
 function FilterBadge({ filters }: { filters: WebhookFilters }) {
   const { t } = useTranslation();
-  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
-  const openAt = (el: HTMLElement) => {
-    const r = el.getBoundingClientRect();
-    setCoords({ top: r.bottom + 6, left: r.left });
-  };
-  const close = () => setCoords(null);
+  const [anchor, setAnchor] = useState<DOMRect | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const openAt = (el: HTMLElement) => setAnchor(el.getBoundingClientRect());
+  const close = () => setAnchor(null);
+
+  // Below the badge at its left edge when that fits; otherwise above it, and pulled back from the screen edges.
+  useLayoutEffect(() => {
+    const popover = popoverRef.current;
+    if (!anchor || !popover) return;
+    const gap = 6;
+    const margin = 8;
+    // Measured with all the room the viewport allows, because the box shrinks to the space left of its edge.
+    popover.style.left = `${margin}px`;
+    const { offsetWidth: width, offsetHeight: height } = popover;
+    const fitsBelow = anchor.bottom + gap + height <= window.innerHeight - margin;
+    Object.assign(popover.style, {
+      top: `${fitsBelow ? anchor.bottom + gap : Math.max(margin, anchor.top - gap - height)}px`,
+      left: `${Math.min(Math.max(margin, anchor.left), window.innerWidth - width - margin)}px`,
+    });
+  }, [anchor]);
+
+  // Escape puts the popover away without moving the pointer or focus, whether hover or focus opened it. Bound as the
+  // popover is committed: a hover is no discrete event, so a passive effect would bind after it is on screen.
+  const isOpen = anchor !== null;
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || isComposingKey(event) || event.defaultPrevented) return;
+      event.preventDefault();
+      setAnchor(null);
+    };
+    document.addEventListener('keydown', closeOnEscape);
+    return () => document.removeEventListener('keydown', closeOnEscape);
+  }, [isOpen]);
 
   return (
     <span
@@ -83,8 +113,13 @@ function FilterBadge({ filters }: { filters: WebhookFilters }) {
     >
       <Filter size={12} />
       {t('webhooks.filters.badge', { count: filters.conditions.length })}
-      {coords && (
-        <div className="filter-popover" style={{ top: coords.top, left: coords.left }} role="tooltip">
+      {anchor && (
+        <div
+          className="filter-popover"
+          ref={popoverRef}
+          style={{ top: anchor.bottom + 6, left: anchor.left }}
+          role="tooltip"
+        >
           <div className="filter-popover-title">{t('webhooks.filters.title')}</div>
           {filters.conditions.map((condition, i) => (
             <div key={i} className="filter-popover-row">
@@ -181,6 +216,7 @@ function SecretField({
         disabled={disabled || !value}
         onClick={async () => {
           if (await copyToClipboard(value)) toast.success(t('webhooks.auth.secretCopied'));
+          else toast.error(t('common.copyFailed'));
         }}
       >
         {t('webhooks.auth.copySecret')}
@@ -197,9 +233,15 @@ const emptyEditAuth = { secret: '', removeSecret: false, replaceHeaders: false, 
 export function Webhooks() {
   const { t } = useTranslation();
   useDocumentTitle(t('webhooks.title'));
-  const { canWrite } = useRole();
-  const { data: webhooks = [], isLoading: loadingWebhooks, error: webhooksError } = useWebhooksQuery();
-  const { data: sessions = [] } = useSessionsQuery();
+  const { canWrite, deniedPermissions = [] } = useRole();
+  // GET /webhooks is OPERATOR-only and the gateway records every refusal as a failed authentication, so a key
+  // that cannot write is not sent it. For the same reason a key blocked from sessions:read is not sent the session
+  // list (it only names the cards' sessions and feeds Add webhook's picker, so Add webhook is not offered either),
+  // nor one blocked from the chat list's capabilities the chats behind the filter suggestions.
+  const { data: webhooks = [], isLoading: loadingWebhooks, error: webhooksError } = useWebhooksQuery(canWrite);
+  const canReadSessions = !deniedPermissions.includes('sessions:read');
+  const canReadChats = !deniedPermissions.includes('chats:read') && !deniedPermissions.includes('messages:read');
+  const { data: sessions = [] } = useSessionsQuery(undefined, canReadSessions);
   const loading = loadingWebhooks;
   const createMutation = useCreateWebhookMutation();
   const updateMutation = useUpdateWebhookMutation();
@@ -224,7 +266,10 @@ export function Webhooks() {
 
   // Single source for the contact/group autocomplete in whichever modal is open.
   const activeSessionId = showEditModal ? (editWebhook?.sessionId ?? '') : newWebhook.sessionId;
-  const { data: chats = [] } = useSessionChatsQuery(activeSessionId, showCreateModal || showEditModal);
+  const { data: chats = [] } = useSessionChatsQuery(
+    activeSessionId,
+    canReadChats && (showCreateModal || showEditModal),
+  );
 
   const eventDescription = (name: string) => {
     if (name === '*') return t('webhooks.eventDescriptions.all');
@@ -239,9 +284,22 @@ export function Webhooks() {
   const editAuthError =
     (editAuth.removeSecret ? null : secretError(editAuth.secret)) ??
     (editAuth.replaceHeaders && !editHeaders.ok ? editHeaders.error : null);
+  // The gateway takes an http(s) URL of at most 2048 code points (webhook.dto.ts). A production gateway answers anything
+  // else with a bare "Bad Request" that names no field, and a URL stored before the scheme was required fails each edit.
+  const urlError = (url: string): string | null => {
+    if (!url.trim()) return null;
+    if (/[\s<>]/.test(url) || !isHttpMediaUrl(url) || new URL(url).hostname.includes('_')) {
+      return t('webhooks.urlInvalid');
+    }
+    const count = [...url].length;
+    return count > 2048 ? t('common.fieldTooLong', { max: 2048, count }) : null;
+  };
+  const newUrlError = urlError(newWebhook.url);
+  const editUrlError = editWebhook ? urlError(editWebhook.url) : null;
   const canCreate =
     !createMutation.isPending &&
     !!newWebhook.url.trim() &&
+    !newUrlError &&
     !!newWebhook.sessionId &&
     newWebhook.events.length > 0 &&
     !filtersInvalid(newWebhook.events, newWebhook.filters) &&
@@ -250,6 +308,7 @@ export function Webhooks() {
     !!editWebhook &&
     !updateMutation.isPending &&
     !!editWebhook.url.trim() &&
+    !editUrlError &&
     editWebhook.events.length > 0 &&
     !filtersInvalid(editWebhook.events, editWebhook.filters) &&
     !editAuthError;
@@ -310,7 +369,11 @@ export function Webhooks() {
       if (result.success) {
         toast.success(t('webhooks.toasts.testOk', { status: result.statusCode }));
       } else {
-        toast.error(t('webhooks.toasts.testFailed', { message: result.error || `Status ${result.statusCode}` }));
+        toast.error(
+          t('webhooks.toasts.testFailed', {
+            message: result.error || t('webhooks.toasts.testStatus', { status: result.statusCode }),
+          }),
+        );
       }
     } catch (err) {
       toast.error(
@@ -398,7 +461,8 @@ export function Webhooks() {
         title={t('webhooks.title')}
         subtitle={t('webhooks.subtitle')}
         actions={
-          canWrite && (
+          canWrite &&
+          canReadSessions && (
             <button className="btn-primary" onClick={() => setShowCreateModal(true)}>
               <Plus size={18} />
               {t('webhooks.addWebhook')}
@@ -460,6 +524,11 @@ export function Webhooks() {
             value={newWebhook.url}
             onChange={e => setNewWebhook({ ...newWebhook, url: e.target.value })}
           />
+          {newUrlError && (
+            <span className="hint error" role="status">
+              {newUrlError}
+            </span>
+          )}
           <label>{t('webhooks.events')}</label>
           <div className="event-tags">
             {availableEventNames.map(name => {
@@ -468,6 +537,7 @@ export function Webhooks() {
                 <button
                   key={name}
                   type="button"
+                  aria-pressed={isSelected}
                   className={`event-tag ${isSelected ? 'selected' : ''}`}
                   onClick={() => toggleNewEvent(name)}
                 >
@@ -493,7 +563,7 @@ export function Webhooks() {
             <span className="hint error" role="status">
               {t(
                 'webhooks.filters.incomplete',
-                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition and 1000 characters of text.',
+                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition, 128 characters per ID and 1000 characters of text.',
               )}
             </span>
           )}
@@ -548,6 +618,11 @@ export function Webhooks() {
             value={editWebhook.url}
             onChange={e => setEditWebhook({ ...editWebhook, url: e.target.value })}
           />
+          {editUrlError && (
+            <span className="hint error" role="status">
+              {editUrlError}
+            </span>
+          )}
           <label>{t('webhooks.events')}</label>
           <div className="event-tags">
             {availableEventNames.map(name => {
@@ -556,6 +631,7 @@ export function Webhooks() {
                 <button
                   key={name}
                   type="button"
+                  aria-pressed={isSelected}
                   className={`event-tag ${isSelected ? 'selected' : ''}`}
                   onClick={() => toggleEditEvent(name)}
                 >
@@ -581,7 +657,7 @@ export function Webhooks() {
             <span className="hint error" role="status">
               {t(
                 'webhooks.filters.incomplete',
-                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition and 1000 characters of text.',
+                'Give every filter condition a value, and use at most 20 conditions, 100 values per condition, 128 characters per ID and 1000 characters of text.',
               )}
             </span>
           )}
@@ -677,7 +753,7 @@ export function Webhooks() {
               display: 'block',
               marginTop: '0.5rem',
               padding: '0.5rem',
-              background: 'var(--color-bg-secondary)',
+              background: 'var(--bg-light)',
               borderRadius: '4px',
               fontSize: '0.85rem',
               wordBreak: 'break-all',
@@ -690,20 +766,23 @@ export function Webhooks() {
 
       <div className="webhooks-content">
         <div className="webhooks-list-container">
-          {webhooksError && webhooks.length === 0 ? (
-            // A failed read is not an empty list: a viewer key always gets 403 here (the route is
-            // OPERATOR-only), and a gateway error would otherwise read as "no webhooks configured".
+          {(webhooksError || !canWrite) && webhooks.length === 0 ? (
+            // A failed read is not an empty list: a key below operator is refused here (the route is
+            // OPERATOR-only, so it is never sent), and a gateway error would otherwise read as "no webhooks
+            // configured". The 403 branch stays for a key whose role the page took for a writer's. For such a key the
+            // role copy may be wrong (a key restricted to selected chats is refused every webhook route), so it gets
+            // the gateway's own reason.
             <div className="empty-table-state" role="alert">
               <AlertCircle size={48} strokeWidth={1} />
-              {(webhooksError as { status?: number }).status === 403 ? (
+              {!canWrite || (webhooksError as { status?: number } | null)?.status === 403 ? (
                 <>
                   <h3>{t('webhooks.empty.forbiddenTitle')}</h3>
-                  <p>{t('webhooks.empty.forbiddenDesc')}</p>
+                  <p>{canWrite ? webhooksError?.message : t('webhooks.empty.forbiddenDesc')}</p>
                 </>
               ) : (
                 <>
                   <h3>{t('webhooks.empty.loadErrorTitle')}</h3>
-                  <p>{webhooksError.message}</p>
+                  <p>{webhooksError?.message}</p>
                 </>
               )}
             </div>

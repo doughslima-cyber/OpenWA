@@ -35,6 +35,10 @@ export const PUBLIC_PATHS = [
   '/api/meta-webhook',
 ];
 
+// Single @Public() operations on paths that also host authenticated methods.
+// Clearing only the named method preserves the global X-API-Key requirement on sibling methods.
+export const PUBLIC_OPERATIONS = [{ path: '/api/auth/session', method: 'delete' }] as const;
+
 const HTTP_METHODS = ['get', 'post', 'put', 'delete', 'patch', 'options', 'head', 'trace', 'search'] as const;
 
 type PathItem = Record<string, { security?: unknown } | undefined>;
@@ -98,6 +102,11 @@ export function exemptPublicOperations(document: OpenAPIObject): OpenAPIObject {
       if (op) op.security = [];
     }
   }
+  for (const { path, method } of PUBLIC_OPERATIONS) {
+    const item = document.paths?.[path] as PathItem | undefined;
+    const op = item?.[method];
+    if (op) op.security = [];
+  }
   return document;
 }
 
@@ -123,15 +132,52 @@ const ERROR_RESPONSE: SchemaObject = {
     code: {
       type: 'string',
       description:
-        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING (409), ' +
+        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING and ' +
+        'SESSION_CREDENTIALS_ON_OTHER_NODE (409), ' +
         'SESSION_STOP_INCOMPLETE, SESSION_LOGOUT_INCOMPLETE and SESSION_FORCE_KILL_INCOMPLETE (502), ' +
         'SEND_PACING_LIMITED (429), ' +
         'ENGINE_PAGE_ERROR (500, whatsapp-web.js: WhatsApp Web threw inside the page during a send or status post), ' +
-        'IMPORT_ALREADY_RUNNING, EXPORT_IN_PROGRESS, IMPORT_WOULD_ORPHAN_ENGINES and IMPORT_NESTED_TRANSACTION (409).',
+        'ENGINE_PAGE_RELOADING (409, whatsapp-web.js: WhatsApp Web is reloading its page; the request is safe to repeat, except that a repeated channel delete or unsubscription that the first attempt had already applied answers 403), ' +
+        'IMPORT_ALREADY_RUNNING, EXPORT_IN_PROGRESS, IMPORT_WOULD_ORPHAN_ENGINES, IMPORT_NESTED_TRANSACTION, ' +
+        'IMPORT_SESSION_DELETE_RUNNING, ' +
+        'RESTART_DATABASE_NOT_STARTED and RESTART_ALREADY_RUNNING (409), ' +
+        'IMPORT_TOO_LARGE (413), ' +
+        'EXPORT_STOPPED and IMPORT_STOPPED (503), EXPORT_NO_ROOM_FOR_SNAPSHOT (507), ' +
+        'IDEMPOTENCY_KEY_INVALID (400), IDEMPOTENCY_KEY_REUSED (422), ' +
+        'IDEMPOTENCY_KEY_IN_PROGRESS and IDEMPOTENCY_OUTCOME_UNKNOWN (409), ' +
+        'ALBUM_PARTIALLY_SENT (409, send-album: the album failed after its header went out; do not resend it whole), ' +
+        'POLL_OPTION_NOT_FOUND (400, whatsapp-web.js vote-poll). ' +
+        // OpenMsg: dashboard sign-in, AI autoreplies and the WhatsApp Cloud API engine (docs/32).
+        'OpenMsg: INVALID_CREDENTIALS (401), WRONG_PASSWORD, SAME_PASSWORD and LLM_INVALID_SETTINGS (400), TOO_MANY_ATTEMPTS (429), ' +
+        'LLM_CONNECT_NOT_FOUND (404), LLM_NOT_CONFIGURED (503), LLM_GATEWAY_UNAVAILABLE (502), ' +
+        'META_CLOUD_DISABLED, META_CLOUD_NOT_CONFIGURED, META_INVALID_PARAMETER, META_RECIPIENT_UNAVAILABLE and META_TEMPLATE_INVALID (400), ' +
+        'META_PHONE_NUMBER_IN_USE, META_ACCOUNT_RESTRICTED, META_OUTSIDE_SERVICE_WINDOW, META_TOKEN_INVALID and META_TOKEN_MISSING (409), ' +
+        'META_RATE_LIMITED and META_LIMIT_REACHED (429), META_UPSTREAM_ERROR (502).',
     },
     retryAfterSeconds: {
       type: 'integer',
-      description: 'With SEND_PACING_LIMITED: seconds until the session accepts sends again.',
+      description:
+        'With SEND_PACING_LIMITED: seconds until the session accepts sends again. ' +
+        'With ENGINE_PAGE_RELOADING: the interval, in seconds, to ask again at until the page is back.',
+    },
+    albumId: {
+      type: 'string',
+      description: "With ALBUM_PARTIALLY_SENT: the album's id, which every photo that went out carries as album.id.",
+    },
+    sent: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['index', 'messageId'],
+        properties: { index: { type: 'integer' }, messageId: { type: 'string' } },
+      },
+      description:
+        'With ALBUM_PARTIALLY_SENT: the photos that went out, by their place in the request. The failed one may have too.',
+    },
+    validOptions: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'With POLL_OPTION_NOT_FOUND: the option texts the poll offers.',
     },
     pageError: {
       type: 'object',
@@ -147,7 +193,8 @@ const ERROR_RESPONSE: SchemaObject = {
 };
 
 /** The auth guard's 403, answered before any handler runs. */
-const AUTH_FORBIDDEN = "API key's role, session or chat scope, or IP allow-list does not allow this operation";
+const AUTH_FORBIDDEN =
+  "API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation";
 
 /**
  * Give every API-key operation its auth refusals, a 400 when it takes a body (the JSON parser and the
@@ -215,7 +262,9 @@ export function createSwaggerConfig(): Omit<OpenAPIObject, 'paths'> {
           'hold in flight for this caller even when idle. The body is not read; retrying it unchanged ' +
           'cannot succeed.\n' +
           '- `503 Service Unavailable` with `Retry-After` — the gateway already has too much ' +
-          'request body data in flight. The body is not read; retry after the given delay.\n\n' +
+          'request body data in flight (the body is not read; retry after the given delay), or, without ' +
+          '`Retry-After`, shutdown teardown has begun: every route except `/api/health` and ' +
+          '`/api/health/*` then answers it with `Connection: close`.\n\n' +
           'Every operation that takes an API key can also answer `429 Too Many Requests` (the per-IP ' +
           'rate-limit windows; with send pacing on, a send can also be refused with `code: ' +
           'SEND_PACING_LIMITED` and `retryAfterSeconds`) and `500 Internal Server Error` (an ' +
@@ -261,6 +310,12 @@ export function createSwaggerConfig(): Omit<OpenAPIObject, 'paths'> {
       .addTag('audit', 'Audit log')
       .addTag('metrics', 'Prometheus metrics')
       .addTag('health', 'Health check endpoints')
+      .addTag('automation', 'Automation rules (auto-reply)')
+      .addTag('media', 'Media conversion')
+      // OpenMsg resources: dashboard users, campaigns and the AI account behind autoreplies.
+      .addTag('users', 'Dashboard users (OpenMsg email/password sign-in)')
+      .addTag('campaigns', 'Campaigns: one text paced out to a list of numbers (OpenMsg)')
+      .addTag('llm', 'ChatGPT account behind AI autoreplies (OpenMsg)')
       // ORDER MATTERS. Swagger UI resolves "Try it" against servers[0], substituting the variable
       // defaults — it does not consider the origin the page was served from. A templated server
       // alone therefore aimed every request at `http://localhost:2785`, so on any deployment that

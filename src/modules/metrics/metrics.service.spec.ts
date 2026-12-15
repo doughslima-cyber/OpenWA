@@ -3,6 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import { Queue } from 'bullmq';
 import { MetricsService, METRICS_RENDER_TTL_MS, QUEUE_READ_TIMEOUT_MS } from './metrics.service';
 import { StatsService, OverviewStats } from '../stats/stats.service';
+import { producerConnectWaitMs } from '../queue/redis-connection';
 import { getWebhookDeliveryFailuresTotal } from '../../common/metrics/webhook-delivery-metrics';
 import {
   getSessionReconnectAttemptsTotal,
@@ -10,6 +11,10 @@ import {
 } from '../../common/metrics/session-reconnect-metrics';
 import { setRestrictedSessionCount } from '../../common/metrics/session-restriction-metrics';
 import { getUnhandledRejections, incrementUnhandledRejections } from '../../common/metrics/process-error-metrics';
+import {
+  getInboundMediaDownloads,
+  incrementInboundMediaDownload,
+} from '../../engine/adapters/wwebjs-inbound-media-metrics';
 
 describe('MetricsService', () => {
   const overview: OverviewStats = {
@@ -97,6 +102,8 @@ describe('MetricsService', () => {
       // Webhook terminal-failure counter is emitted with correct counter typing + current total.
       expect(out).toContain('# TYPE openwa_webhook_delivery_failures_total counter');
       expect(out).toContain(`openwa_webhook_delivery_failures_total ${getWebhookDeliveryFailuresTotal()}`);
+      expect(out).toContain('# TYPE openwa_ingress_dedup_body_mismatches_total counter');
+      expect(out).toMatch(/^openwa_ingress_dedup_body_mismatches_total \d+$/m);
       // Reconnect observability counters are emitted with correct counter typing + current totals.
       expect(out).toContain('# TYPE openwa_session_reconnect_attempts_total counter');
       expect(out).toContain(`openwa_session_reconnect_attempts_total ${getSessionReconnectAttemptsTotal()}`);
@@ -200,7 +207,8 @@ describe('MetricsService runtime series', () => {
   };
   const config = { get: () => undefined } as unknown as ConfigService;
   const stats = { getOverview: jest.fn().mockResolvedValue(overview) } as unknown as StatsService;
-  const queue = (getJobCounts: () => Promise<Record<string, number>>): Queue => ({ getJobCounts }) as unknown as Queue;
+  const queue = (getJobCounts: () => Promise<Record<string, number>>): Queue =>
+    ({ waitUntilReady: () => Promise.resolve(), getJobCounts }) as unknown as Queue;
   const services: MetricsService[] = [];
   const make = (webhook?: Queue, ingress?: Queue): MetricsService => {
     const svc = new MetricsService(config, stats, webhook, ingress);
@@ -279,6 +287,25 @@ describe('MetricsService runtime series', () => {
     expect(sample(text, 'openwa_unhandled_rejections_total{kind="page_context_lost"}')).toBe(before.page_context_lost);
   });
 
+  it('counts inbound media download outcomes by outcome label', async () => {
+    const before = getInboundMediaDownloads();
+    incrementInboundMediaDownload('ok');
+    incrementInboundMediaDownload('omitted_cap');
+    incrementInboundMediaDownload('omitted_error');
+    incrementInboundMediaDownload('omitted_timeout');
+    const text = await make().render();
+
+    expect(text).toContain('# TYPE openwa_inbound_media_downloads_total counter');
+    expect(sample(text, 'openwa_inbound_media_downloads_total{outcome="ok"}')).toBe(before.ok + 1);
+    expect(sample(text, 'openwa_inbound_media_downloads_total{outcome="omitted_cap"}')).toBe(before.omitted_cap + 1);
+    expect(sample(text, 'openwa_inbound_media_downloads_total{outcome="omitted_error"}')).toBe(
+      before.omitted_error + 1,
+    );
+    expect(sample(text, 'openwa_inbound_media_downloads_total{outcome="omitted_timeout"}')).toBe(
+      before.omitted_timeout + 1,
+    );
+  });
+
   it('reports job counts per queue and state', async () => {
     const text = await make(
       queue(() => Promise.resolve({ wait: 4, active: 1, delayed: 2, failed: 3 })),
@@ -302,6 +329,22 @@ describe('MetricsService runtime series', () => {
 
     expect(text).toContain('openwa_up 1');
     expect(text).not.toContain('openwa_queue_jobs');
+  });
+
+  it('leaves no job-count read pending on a queue whose Redis has never connected', async () => {
+    jest.useFakeTimers();
+    const getJobCounts = jest.fn(() => Promise.resolve({ wait: 1, active: 0, delayed: 0, failed: 0 }));
+    const svc = make({ waitUntilReady: () => new Promise(() => undefined), getJobCounts } as unknown as Queue);
+
+    const rendering = svc.render();
+    await jest.advanceTimersByTimeAsync(QUEUE_READ_TIMEOUT_MS);
+    expect(await rendering).not.toContain('openwa_queue_jobs');
+
+    // Once the first-connect wait has passed, a scrape skips the queue without waiting.
+    await jest.advanceTimersByTimeAsync(producerConnectWaitMs());
+    (svc as unknown as { cachedRender: unknown }).cachedRender = null;
+    expect(await svc.render()).not.toContain('openwa_queue_jobs');
+    expect(getJobCounts).not.toHaveBeenCalled();
   });
 
   it('keeps the healthy queue when only the other one fails', async () => {

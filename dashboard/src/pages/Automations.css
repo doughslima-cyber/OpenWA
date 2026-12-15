@@ -387,9 +387,11 @@
 .automations-page .automations-form input:not([type='checkbox']):not([type='radio']):focus,
 .automations-page .automations-form textarea:focus {
   outline: none;
-  border-color: var(--primary);
+  border-color: var(--focus-ring);
   background: var(--bg-white);
-  box-shadow: 0 0 0 3px var(--primary-soft);
+  box-shadow:
+    0 0 0 1px var(--focus-ring),
+    0 0 0 3px var(--primary-soft);
 }
 
 .automations-page .automations-form input:disabled,
@@ -587,5 +589,18 @@
   .automations-page .automations-mode-options,
   .automations-page .automations-row {
     grid-template-columns: 1fr;
+  }
+}
+
+/* Forced colours drop fills and shadows: the selected rule and answer mode draw a heavier border, and the mode box
+   that holds keyboard focus draws an outline. */
+@media (forced-colors: active) {
+  .automations-page .automations-mode-options label:focus-within {
+    outline: 2px solid var(--focus-ring);
+  }
+
+  .automations-page .automations-rule-row.selected,
+  .automations-page .automations-mode-options label.checked {
+    border: 3px solid CanvasText;
   }
 }

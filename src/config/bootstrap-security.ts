@@ -1,3 +1,5 @@
+import { namesBundledContainer } from '../modules/docker/bundled-host';
+
 export interface CorsPolicy {
   /** Explicit origin allowlist (empty when none / wildcard blocked). */
   origins: string[];
@@ -5,6 +7,29 @@ export interface CorsPolicy {
   allowAnyOrigin: boolean;
   /** CORS credentials are only allowed with an explicit allowlist (never with a wildcard). */
   credentials: boolean;
+}
+
+/**
+ * A CORS_ORIGINS entry as a browser sends it in `Origin`: scheme, host and port, with no path or trailing
+ * slash. An address copied from the bar of a browser carries both and would never equal a header.
+ * Anything that is not an http(s) URL is kept as written.
+ */
+function asOrigin(entry: string): string {
+  if (entry === '*') return entry;
+  try {
+    const url = new URL(entry);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : entry;
+  } catch {
+    return entry;
+  }
+}
+
+/** The CORS_ORIGINS entries that are used without part of what was written (a path or a trailing slash). */
+export function rewrittenCorsOrigins(corsOriginsEnv?: string): string[] {
+  return (corsOriginsEnv ?? '')
+    .split(',')
+    .map(o => o.trim())
+    .filter(o => o && asOrigin(o) !== o);
 }
 
 /**
@@ -17,7 +42,8 @@ export function resolveCorsPolicy(corsOriginsEnv?: string, nodeEnv?: string): Co
   const origins = corsOriginsEnv
     ?.split(',')
     .map(o => o.trim())
-    .filter(Boolean) ?? ['*'];
+    .filter(Boolean)
+    .map(asOrigin) ?? ['*'];
   const hasWildcard = origins.includes('*');
 
   // In production a wildcard origin is refused: collapse to same-origin only.
@@ -127,6 +153,13 @@ const FORBIDDEN_PROD_SECRETS = new Set([
 ]);
 
 /**
+ * The METRICS_TOKEN value .env.example ships (commented out). Kept apart from the list above, which is
+ * shared by every secret: this string is a placeholder only for the scrape token, and is a publicly known
+ * credential for the endpoint once someone uncomments the line unchanged.
+ */
+const METRICS_TOKEN_PLACEHOLDER = 'change-me-to-a-long-random-string';
+
+/**
  * Whether to warn that API_KEY_PEPPER is unset in production. Without a pepper, stored API-key hashes
  * fall back to plain SHA-256 (still functional). Advisory only: enabling a pepper on an install with keys
  * locks every key out (see api-key-hash.ts), so it stays opt-in and must never be enforced.
@@ -154,26 +187,20 @@ export function isNodeEnvUnset(nodeEnv?: string): boolean {
   return !nodeEnv?.trim();
 }
 
-/** A built-in S3 endpoint is the bundled MinIO (host `minio`). An unset endpoint means the standard
- * AWS regional endpoint, so it is external and its credentials must never be exempted. */
-function isInternalS3Endpoint(endpoint?: string): boolean {
-  const e = endpoint?.trim();
-  if (!e) return false;
-  try {
-    return new URL(e).hostname === 'minio';
-  } catch {
-    return false;
-  }
-}
-
 export interface SecretCheckEnv {
   nodeEnv?: string;
   databaseType?: string;
   databasePassword?: string;
-  /** POSTGRES_BUILTIN — when 'true', OpenWA runs the bundled Postgres on the internal-only network. */
+  /** POSTGRES_BUILTIN: when 'true', OpenWA runs the bundled Postgres on the internal-only network. */
   postgresBuiltIn?: string;
-  /** DATABASE_HOST — used to confirm a built-in exemption really points at the internal `postgres`. */
+  /** DATABASE_HOST: used to confirm a built-in exemption really points at the internal `postgres`. */
   databaseHost?: string;
+  /** MAIN_DATABASE_TYPE: when 'postgres', the main DB connects to PostgreSQL too. */
+  mainDatabaseType?: string;
+  /** MAIN_DATABASE_HOST: optional override host for the main PostgreSQL connection. */
+  mainDatabaseHost?: string;
+  /** MAIN_DATABASE_PASSWORD: optional override password for the main PostgreSQL connection. */
+  mainDatabasePassword?: string;
   storageType?: string;
   s3AccessKey?: string;
   s3SecretKey?: string;
@@ -186,6 +213,8 @@ export interface SecretCheckEnv {
   allowDevApiKey?: string;
   /** REDIS_PASSWORD — optional; passwordless private-network Redis is supported, so only a known placeholder is rejected. */
   redisPassword?: string;
+  /** METRICS_TOKEN: optional (unset disables the scrape endpoint), so only a known placeholder is rejected. */
+  metricsToken?: string;
 }
 
 /**
@@ -224,11 +253,23 @@ export function assertNoDefaultSecretsInProduction(env: SecretCheckEnv): void {
   // flag AND an internal host: a host-pinned EXTERNAL datastore (even with the built-in flag set) is
   // reachable, so its weak credential is still enforced.
   const dbHost = env.databaseHost?.trim();
-  const dbExempt = env.postgresBuiltIn === 'true' && (!dbHost || dbHost === 'postgres');
+  const dbExempt = env.postgresBuiltIn === 'true' && (!dbHost || namesBundledContainer('postgres', dbHost));
   if (env.databaseType === 'postgres' && !dbExempt && isWeak(env.databasePassword)) {
     problems.push('DATABASE_PASSWORD');
   }
-  const s3Exempt = env.minioBuiltIn === 'true' && isInternalS3Endpoint(env.s3Endpoint);
+  if (env.mainDatabaseType === 'postgres') {
+    const mainHost = env.mainDatabaseHost?.trim() || dbHost;
+    const mainExempt = env.postgresBuiltIn === 'true' && (!mainHost || namesBundledContainer('postgres', mainHost));
+    const hasExplicitMainPw = Boolean(env.mainDatabasePassword?.trim());
+    const effectiveMainPw = hasExplicitMainPw ? env.mainDatabasePassword : env.databasePassword;
+    if (!mainExempt && isWeak(effectiveMainPw)) {
+      const keyName = hasExplicitMainPw ? 'MAIN_DATABASE_PASSWORD' : 'DATABASE_PASSWORD';
+      if (!problems.includes(keyName)) {
+        problems.push(keyName);
+      }
+    }
+  }
+  const s3Exempt = env.minioBuiltIn === 'true' && namesBundledContainer('minio', env.s3Endpoint);
   if (env.storageType === 's3' && !s3Exempt) {
     // Name the canonical variables even when the value came from the legacy S3_ACCESS_KEY /
     // S3_SECRET_KEY fallback: they are what the docs and .env.example tell an operator to set.
@@ -250,6 +291,13 @@ export function assertNoDefaultSecretsInProduction(env: SecretCheckEnv): void {
   // DATABASE_PASSWORD this rejects only a known placeholder VALUE — never an empty/unset password.
   if (env.redisPassword && FORBIDDEN_PROD_SECRETS.has(env.redisPassword.trim().toLowerCase())) {
     problems.push('REDIS_PASSWORD');
+  }
+  // METRICS_TOKEN is optional too (unset leaves the public scrape endpoint disabled) and has no length
+  // floor, so only a known placeholder is refused: the .env.example value or a shared weak value. Trimmed
+  // like MetricsService trims it before comparing.
+  const metricsToken = env.metricsToken?.trim().toLowerCase();
+  if (metricsToken && (metricsToken === METRICS_TOKEN_PLACEHOLDER || FORBIDDEN_PROD_SECRETS.has(metricsToken))) {
+    problems.push('METRICS_TOKEN');
   }
   // ALLOW_DEV_API_KEY=true seeds the publicly-documented `dev-admin-key` as an ADMIN credential
   // (when no API_MASTER_KEY is set) — never allow that opt-in to be carried into production.

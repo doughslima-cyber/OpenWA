@@ -36,8 +36,8 @@ const render = (...setArgs) =>
   });
 
 /** Render with `valuesYaml` as a values file (`-f -`), which parses numbers unlike `--set`. */
-const renderValues = valuesYaml =>
-  execFileSync('docker', ['run', '-i', '--rm', '-v', `${CHARTS}:/charts:ro`, HELM_IMAGE, 'template', 'ci', '/charts/openwa', '-f', '-'], {
+const renderValues = (valuesYaml, release = 'ci') =>
+  execFileSync('docker', ['run', '-i', '--rm', '-v', `${CHARTS}:/charts:ro`, HELM_IMAGE, 'template', release, '/charts/openwa', '-f', '-'], {
     encoding: 'utf8',
     input: valuesYaml,
     maxBuffer: 1 << 24,
@@ -234,6 +234,30 @@ const check = (id, ok, detail) => results.push({ id, ok, detail });
   );
 }
 
+// The ServiceMonitor's bearer token must name a key its Secret holds, or the Prometheus Operator cannot read the
+// token and no metrics arrive. The chart's own Secret stores each secretEnv entry under its variable name, which
+// the default key `token` is not, so the setup values.yaml documents is rendered and its key looked up there.
+{
+  const values = readFileSync(`${CHARTS}/openwa/values.yaml`, 'utf8');
+  const setup = /^# {3}serviceMonitor:\n(?:# {3}.*\n)+/m.exec(values)?.[0] ?? '';
+  const documented = setup.replace(/^# {3}/gm, '');
+  const out = renderValues(`${documented}secretEnv:\n  METRICS_TOKEN: a-long-random-token\n`, 'openwa');
+  const ref = mapAt(byKind(out, 'ServiceMonitor')[0] ?? '', ['bearerTokenSecret']) ?? {};
+  const secret = byKind(out, 'Secret').find(doc => nameOf(doc) === ref.name);
+  const keys = mapAt(secret ?? '', ['stringData']) ?? {};
+  check(
+    'servicemonitor-token-key-exists',
+    Boolean(setup) && Boolean(secret) && ref.key in keys,
+    !setup
+      ? 'values.yaml documents no serviceMonitor setup to scrape with'
+      : !secret
+        ? `the documented bearerTokenSecret names ${ref.name ?? 'no Secret'}, which the chart does not render`
+        : ref.key in keys
+          ? `the documented setup reads the token from ${ref.name}, key ${ref.key}`
+          : `the documented key ${ref.key} is not in Secret ${ref.name}, which holds ${Object.keys(keys).join(', ')}`,
+  );
+}
+
 // A values file is parsed as YAML, so an unquoted number reaches the templates as a float64, and
 // `quote` prints one of a million or more in exponent form. The app then reads "5.24288e+07" for a
 // byte limit (and refuses to boot) or "1.2345678e+07" for a password. `--set` parses integers as
@@ -306,6 +330,321 @@ const check = (id, ok, detail) => results.push({ id, ok, detail });
     'notes-warn-on-tls-less-ingress',
     wrong.length === 0,
     wrong.length ? `NOTES got the plain-http ingress warning wrong for: ${wrong.join(', ')}` : 'NOTES warns only when the ingress has no TLS and the CSP upgrade is on',
+  );
+}
+
+// `helm upgrade --reuse-values` renders the new templates with the PREVIOUS release's values, which hold
+// none of the keys a newer chart added. A template that reads one without a default fails the upgrade
+// with a nil pointer, and so does a chart that stops rendering when a block is removed.
+{
+  let detail;
+  let ok = false;
+  try {
+    const sts = byKind(render('--set', 'startupProbe=null', '--set', 'secretChecksumAnnotation=null'), 'StatefulSet')[0] ?? '';
+    const probe = mapAt(sts, ['startupProbe']);
+    const annotations = mapAt(sts, ['template', 'metadata', 'annotations']) ?? {};
+    ok =
+      probe?.periodSeconds === '5' &&
+      probe?.failureThreshold === '60' &&
+      Boolean(annotations['checksum/secret']);
+    detail = ok
+      ? 'values without startupProbe or secretChecksumAnnotation render with the 5 s / 60 probe defaults and keep checksum/secret'
+      : `values without new keys rendered periodSeconds ${probe?.periodSeconds}, failureThreshold ${probe?.failureThreshold}, checksum/secret=${annotations['checksum/secret'] ?? '(absent)'}`;
+  } catch (error) {
+    detail = `the chart does not render with values that predate new keys: ${String(error.stderr ?? error.message).split('\n')[0]}`;
+  }
+  check('renders-with-previous-release-values', ok, detail);
+}
+
+// Operators can opt out of publishing the sha256 of the rendered Secret in pod annotations
+// (secretChecksumAnnotation: false), and setting existingSecret omits the empty-template hash as well.
+{
+  const annotationsOf = (...args) =>
+    mapAt(byKind(render(...args), 'StatefulSet')[0] ?? '', ['template', 'metadata', 'annotations']) ?? {};
+  const def = annotationsOf();
+  const optOut = annotationsOf('--set', 'secretChecksumAnnotation=false');
+  const ext = annotationsOf('--set', 'existingSecret=ext');
+  const optOutStable =
+    podTemplate(render('--set', 'secretChecksumAnnotation=false', '--set', 'secretEnv.API_KEY=aaa')) ===
+    podTemplate(render('--set', 'secretChecksumAnnotation=false', '--set', 'secretEnv.API_KEY=bbb'));
+  const problems = [
+    !def['checksum/secret'] && 'default render omitted checksum/secret',
+    'checksum/secret' in optOut && 'secretChecksumAnnotation=false still rendered checksum/secret',
+    !optOut['checksum/config'] && 'secretChecksumAnnotation=false dropped checksum/config',
+    !optOutStable && 'secretChecksumAnnotation=false still perturbed pod template on secretEnv change',
+    'checksum/secret' in ext && 'existingSecret=ext still rendered checksum/secret',
+    !ext['checksum/config'] && 'existingSecret=ext dropped checksum/config',
+  ].filter(Boolean);
+  check(
+    'secret-checksum-annotation-toggle',
+    problems.length === 0,
+    problems.length
+      ? problems.join('; ')
+      : 'default renders checksum/secret; secretChecksumAnnotation=false and existingSecret omit it while keeping checksum/config',
+  );
+}
+
+// Multi-replica HA requires shared PostgreSQL (data + main), Redis, and SESSION_PROXY_SECRET.
+// Missing any prerequisite must fail template rendering cleanly; PORT remains forbidden.
+for (const [label, args] of [
+  ['replicaCount=2 default SQLite', ['--set', 'replicaCount=2']],
+  [
+    'replicaCount=2 missing MAIN_DATABASE_TYPE=postgres',
+    [
+      '--set',
+      'replicaCount=2',
+      '--set',
+      'env.DATABASE_TYPE=postgres',
+      '--set',
+      'env.REDIS_ENABLED=true',
+      '--set',
+      'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
+    ],
+  ],
+  [
+    'replicaCount=2 missing REDIS_ENABLED=true',
+    [
+      '--set',
+      'replicaCount=2',
+      '--set',
+      'env.DATABASE_TYPE=postgres',
+      '--set',
+      'env.MAIN_DATABASE_TYPE=postgres',
+      '--set',
+      'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
+    ],
+  ],
+  [
+    'replicaCount=2 missing SESSION_PROXY_SECRET',
+    [
+      '--set',
+      'replicaCount=2',
+      '--set',
+      'env.DATABASE_TYPE=postgres',
+      '--set',
+      'env.MAIN_DATABASE_TYPE=postgres',
+      '--set',
+      'env.REDIS_ENABLED=true',
+    ],
+  ],
+  ['env.PORT=3000', ['--set-string', 'env.PORT=3000']],
+  ['secretEnv.PORT=3000', ['--set-string', 'secretEnv.PORT=3000']],
+]) {
+  let failedCleanly = false;
+  let detail = '';
+  try {
+    render(...args);
+    detail = `${label} rendered without failing`;
+  } catch (error) {
+    failedCleanly = true;
+    detail = String(error.stderr ?? error.message).split('\n')[0];
+  }
+  check(`rejects-${label.replaceAll(/[= ]/g, '-').toLowerCase()}`, failedCleanly, detail);
+}
+
+// Multi-replica HA succeeds when PostgreSQL (data + main), Redis, and SESSION_PROXY_SECRET (or
+// existingSecret) are configured, and injects Downward-API POD_NAME/NODE_ID + headless NODE_URL.
+{
+  const haBaseArgs = [
+    '--set',
+    'replicaCount=2',
+    '--set',
+    'env.DATABASE_TYPE=postgres',
+    '--set',
+    'env.MAIN_DATABASE_TYPE=postgres',
+    '--set',
+    'env.REDIS_ENABLED=true',
+  ];
+  const haSecretOut = render(...haBaseArgs, '--set', 'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret');
+  const haExistingOut = render(...haBaseArgs, '--set', 'existingSecret=my-ha-secret');
+  const sts = byKind(haSecretOut, 'StatefulSet')[0] ?? '';
+  const stsExisting = byKind(haExistingOut, 'StatefulSet')[0] ?? '';
+  const headless = byKind(haSecretOut, 'Service').find(doc => (nameOf(doc) ?? '').endsWith('-headless'));
+  const hasReplicas = /^\s*replicas:\s*2\b/m.test(sts) && /^\s*replicas:\s*2\b/m.test(stsExisting);
+  const hasDownwardPodName =
+    /-\s+name:\s*POD_NAME[\s\S]*?fieldPath:\s*metadata\.name/.test(sts) &&
+    /-\s+name:\s*POD_NAME[\s\S]*?fieldPath:\s*metadata\.name/.test(stsExisting);
+  const hasDownwardNodeId =
+    /-\s+name:\s*NODE_ID[\s\S]*?fieldPath:\s*metadata\.name/.test(sts) &&
+    /-\s+name:\s*NODE_ID[\s\S]*?fieldPath:\s*metadata\.name/.test(stsExisting);
+  const hasHeadlessNodeUrl =
+    /-\s+name:\s*NODE_URL\s*\n\s*value:\s*"http:\/\/\$\(POD_NAME\)\.ci-openwa-headless\.default\.svc\.cluster\.local:2785"/.test(
+      sts,
+    );
+  const hasHeadlessSvc = Boolean(headless) && /clusterIP:\s*None/.test(headless ?? '');
+  const customNodeIdOut = render(
+    ...haBaseArgs,
+    '--set',
+    'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
+    '--set',
+    'env.NODE_ID=custom-id',
+  );
+  const customNodeIdSts = byKind(customNodeIdOut, 'StatefulSet')[0] ?? '';
+  const podNameIdx = customNodeIdSts.indexOf('name: POD_NAME');
+  const nodeUrlIdx = customNodeIdSts.indexOf('name: NODE_URL');
+  const customNodeIdKeepsPodNameAndUrl =
+    podNameIdx > 0 &&
+    nodeUrlIdx > podNameIdx &&
+    !/name:\s*NODE_ID\b/.test(customNodeIdSts) &&
+    /value:\s*"http:\/\/\$\(POD_NAME\)\.ci-openwa-headless\.default\.svc\.cluster\.local:2785"/.test(customNodeIdSts);
+  const overrideOut = render(
+    ...haBaseArgs,
+    '--set',
+    'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
+    '--set',
+    'env.NODE_ID=custom-id',
+    '--set',
+    'env.NODE_URL=http://custom-node:2785',
+  );
+  const overrideSts = byKind(overrideOut, 'StatefulSet')[0] ?? '';
+  const respectsOverrides =
+    !/fieldPath:\s*metadata\.name/.test(overrideSts) && !/value:\s*"http:\/\/\$\(POD_NAME\)\./.test(overrideSts);
+  const problems = [
+    !hasReplicas && 'replicas: 2 missing from rendered StatefulSet',
+    !hasDownwardPodName && 'Downward-API POD_NAME missing from rendered StatefulSet',
+    !hasDownwardNodeId && 'Downward-API NODE_ID missing from rendered StatefulSet',
+    !hasHeadlessNodeUrl && 'headless NODE_URL using $(POD_NAME) missing from rendered StatefulSet',
+    !hasHeadlessSvc && 'headless Service missing or not clusterIP: None',
+    !customNodeIdKeepsPodNameAndUrl &&
+      'custom env.NODE_ID without env.NODE_URL must inject POD_NAME before NODE_URL using $(POD_NAME)',
+    !respectsOverrides && 'explicit env.NODE_ID/NODE_URL overrides were still shadowed by auto-injected env',
+  ].filter(Boolean);
+  check(
+    'multi-replica-ha-renders-with-downward-api-and-headless-url',
+    problems.length === 0,
+    problems.length
+      ? problems.join('; ')
+      : 'replicaCount=2 renders with Downward-API POD_NAME/NODE_ID, headless $(POD_NAME) NODE_URL, custom NODE_ID fallback, and both secretEnv and existingSecret',
+  );
+}
+
+// Bounded /tmp emptyDir sizeLimit must be present on the StatefulSet volume.
+{
+  const sts = byKind(render(), 'StatefulSet')[0] ?? '';
+  const hasTmpLimit = /name:\s*tmp[\s\S]*?emptyDir:[\s\S]*?sizeLimit:\s*\S+/.test(sts);
+  check(
+    'tmp-emptydir-sizelimit',
+    hasTmpLimit,
+    hasTmpLimit ? '/tmp emptyDir has bounded sizeLimit' : 'StatefulSet /tmp emptyDir is missing sizeLimit',
+  );
+}
+
+// Long release names (48-53 chars) must keep the headless Service name within the 63-char DNS label limit
+// and agree across the headless Service, StatefulSet serviceName, and auto-injected NODE_URL.
+{
+  const haValues =
+    'replicaCount: 2\n' +
+    'env:\n' +
+    '  DATABASE_TYPE: postgres\n' +
+    '  MAIN_DATABASE_TYPE: postgres\n' +
+    '  REDIS_ENABLED: "true"\n' +
+    'secretEnv:\n' +
+    '  SESSION_PROXY_SECRET: test-proxy-secret\n';
+  const problems = [];
+  for (const [label, release] of [
+    ['48-char release', 'a'.repeat(48)],
+    ['53-char release (hyphen at 54)', 'a'.repeat(53)],
+  ]) {
+    const out = renderValues(haValues, release);
+    const sts = byKind(out, 'StatefulSet')[0] ?? '';
+    const headless = byKind(out, 'Service').find(doc => /clusterIP:\s*None/.test(doc));
+    const headlessName = nameOf(headless ?? '') ?? '';
+    const serviceName = /^\s*serviceName:\s*(\S+)/m.exec(sts)?.[1] ?? '';
+    const expectedUrl = `"http://$(POD_NAME).${headlessName}.default.svc.cluster.local:2785"`;
+    if (!headlessName || headlessName.length > 63) {
+      problems.push(`${label}: headless Service name "${headlessName}" exceeds 63 chars`);
+    }
+    if (!headlessName.endsWith('-headless') || headlessName.endsWith('--headless')) {
+      problems.push(`${label}: malformed headless Service name "${headlessName}"`);
+    }
+    if (serviceName !== headlessName) {
+      problems.push(`${label}: StatefulSet serviceName "${serviceName}" disagrees with headless Service "${headlessName}"`);
+    }
+    if (!sts.includes(`value: ${expectedUrl}`)) {
+      problems.push(`${label}: NODE_URL does not target headless Service "${headlessName}"`);
+    }
+  }
+  check(
+    'headless-service-name-bounded-to-63-chars',
+    problems.length === 0,
+    problems.length
+      ? problems.join('; ')
+      : 'long release names keep headless Service, StatefulSet serviceName, and NODE_URL consistent and <= 63 chars',
+  );
+}
+
+// When existingSecret is set, secretEnv is ignored and no chart Secret is created, so leftover
+// secretEnv.NODE_ID / secretEnv.NODE_URL entries must not suppress Downward-API injection.
+{
+  const out = render(
+    '--set',
+    'replicaCount=2',
+    '--set',
+    'env.DATABASE_TYPE=postgres',
+    '--set',
+    'env.MAIN_DATABASE_TYPE=postgres',
+    '--set',
+    'env.REDIS_ENABLED=true',
+    '--set',
+    'existingSecret=my-ha-secret',
+    '--set',
+    'secretEnv.NODE_ID=ignored-node-id',
+    '--set',
+    'secretEnv.NODE_URL=http://ignored-node:2785',
+  );
+  const sts = byKind(out, 'StatefulSet')[0] ?? '';
+  const hasPodName = /-\s+name:\s*POD_NAME[\s\S]*?fieldPath:\s*metadata\.name/.test(sts);
+  const hasNodeId = /-\s+name:\s*NODE_ID[\s\S]*?fieldPath:\s*metadata\.name/.test(sts);
+  const hasNodeUrl =
+    /-\s+name:\s*NODE_URL\s*\n\s*value:\s*"http:\/\/\$\(POD_NAME\)\.ci-openwa-headless\.default\.svc\.cluster\.local:2785"/.test(
+      sts,
+    );
+  const problems = [
+    !hasPodName && 'POD_NAME missing',
+    !hasNodeId && 'NODE_ID missing',
+    !hasNodeUrl && 'headless NODE_URL missing',
+  ].filter(Boolean);
+  check(
+    'existing-secret-ignores-secret-env-node-overrides',
+    problems.length === 0,
+    problems.length
+      ? `existingSecret let secretEnv.NODE_ID/NODE_URL suppress injection: ${problems.join(', ')}`
+      : 'existingSecret ignores secretEnv.NODE_ID/NODE_URL and injects Downward-API POD_NAME/NODE_ID + headless NODE_URL',
+  );
+}
+
+// Custom clusterDomain overrides cluster.local in auto-injected NODE_URL, and null/absent falls back to cluster.local.
+{
+  const haBaseArgs = [
+    '--set',
+    'replicaCount=2',
+    '--set',
+    'env.DATABASE_TYPE=postgres',
+    '--set',
+    'env.MAIN_DATABASE_TYPE=postgres',
+    '--set',
+    'env.REDIS_ENABLED=true',
+    '--set',
+    'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
+  ];
+  const customSts = byKind(render(...haBaseArgs, '--set', 'clusterDomain=corp.internal'), 'StatefulSet')[0] ?? '';
+  const fallbackSts = byKind(render(...haBaseArgs, '--set', 'clusterDomain=null'), 'StatefulSet')[0] ?? '';
+  const customOk = customSts.includes(
+    'value: "http://$(POD_NAME).ci-openwa-headless.default.svc.corp.internal:2785"',
+  );
+  const fallbackOk = fallbackSts.includes(
+    'value: "http://$(POD_NAME).ci-openwa-headless.default.svc.cluster.local:2785"',
+  );
+  const problems = [
+    !customOk && 'clusterDomain=corp.internal did not reach NODE_URL',
+    !fallbackOk && 'clusterDomain=null did not fall back to cluster.local',
+  ].filter(Boolean);
+  check(
+    'cluster-domain-customizable-with-default',
+    problems.length === 0,
+    problems.length
+      ? problems.join('; ')
+      : 'clusterDomain customizes NODE_URL and falls back to cluster.local when unset',
   );
 }
 

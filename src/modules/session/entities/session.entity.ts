@@ -15,6 +15,20 @@ export enum SessionStatus {
   FAILED = 'failed',
 }
 
+/**
+ * Statuses that assert an engine is running somewhere. The boot reset clears them for every row this
+ * node may claim; markLapsedDisconnected clears them for a row whose holder never came back, a
+ * QR_READY row only while it has no phone. FAILED and CREATED stay out of both: an operator has to
+ * see them.
+ */
+export const ACTIVE_STATUSES = [
+  SessionStatus.READY,
+  SessionStatus.INITIALIZING,
+  SessionStatus.QR_READY,
+  SessionStatus.AUTHENTICATING,
+  SessionStatus.ACTION_REQUIRED,
+];
+
 @Entity('sessions')
 export class Session {
   @PrimaryGeneratedColumn('uuid')
@@ -83,13 +97,31 @@ export class Session {
 
   /**
    * Operator intent, server-owned and not part of any session response (only the export-data
-   * backup carries it): 'stopped' once POST /stop or POST /force-kill took the session down,
-   * cleared again by an explicit POST /start. Boot auto-start and the takeover sweep skip a stopped
-   * row, so a deliberate stop survives a restart. NULL (every row that predates the column) means
-   * eligible, exactly as before.
+   * backup carries it): 'stopped' once POST /stop or POST /force-kill took the session down, and
+   * 'deleting' while a DELETE runs (kept if it fails part-way), or 'deleting-stopped' when an
+   * independent stop also stands during that delete. All are cleared by an explicit
+   * POST /start. Boot auto-start and takeover skip a row holding any of them, so a deliberate stop
+   * survives a restart. NULL (every row that predates the column) means eligible, as before.
    */
   @Column({ type: 'varchar', length: 20, nullable: true })
-  desiredState!: 'stopped' | null;
+  desiredState!: 'stopped' | 'deleting' | 'deleting-stopped' | null;
+
+  /**
+   * Node that holds this session's persisted WhatsApp auth credentials on its local volume.
+   * Written when the session reaches READY and cleared on logout or terminal unlink. Peers whose
+   * volume lacks the credentials use this to refuse accidental QR hijacks and to route explicit
+   * start/delete requests to the pairing node.
+   */
+  @Column({ type: 'varchar', length: 190, nullable: true })
+  pairedNodeId!: string | null;
+
+  /**
+   * HTTP base URL (from NODE_URL) of `pairedNodeId`, stored alongside it so peers can forward
+   * explicit POST /start and DELETE requests for a stopped or unowned session to the node whose
+   * volume holds its credentials.
+   */
+  @Column({ type: 'varchar', length: 2048, nullable: true })
+  pairedNodeUrl!: string | null;
 
   /**
    * The engine this session runs (OpenMsg, docs/32). NULL, which every row that predates the

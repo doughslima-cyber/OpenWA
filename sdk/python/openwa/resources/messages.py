@@ -15,6 +15,7 @@ from ..types import (
     StarMessageRequest,
     VotePollRequest,
     UnpinMessageRequest,
+    AlbumResponse,
     BatchCancelResponse,
     BatchStatusResponse,
     BulkMessageResponse,
@@ -25,6 +26,7 @@ from ..types import (
     ListMessagesQuery,
     MessageHistoryQuery,
     MessageListResponse,
+    MessageReceiptsResponse,
     MessageResponse,
     ReactionRecord,
     ReactMessageRequest,
@@ -33,6 +35,7 @@ from ..types import (
     SendBulkRequest,
     SendContactRequest,
     SendLocationRequest,
+    SendAlbumRequest,
     SendAudioRequest,
     SendMediaRequest,
     SendPollRequest,
@@ -57,6 +60,16 @@ class MessagesResource:
 
     def send_image(self, session_id: str, body: SendMediaRequest, *, idempotency_key: str | None = None) -> MessageResponse:
         return self._send_media(session_id, "send-image", body, idempotency_key=idempotency_key)
+
+    def send_album(self, session_id: str, body: SendAlbumRequest, *, idempotency_key: str | None = None) -> AlbumResponse:
+        """Send 2 to 30 photos as one album. Baileys only (whatsapp-web.js answers 501).
+
+        On a 409 with code ALBUM_PARTIALLY_SENT the error's body lists the photos that went out: check the chat rather
+        than sending the whole album again. An album takes as long as all its uploads, which can pass the client's
+        default 30 s ``timeout``: raise it for a long album, and pass an idempotency key so a retry cannot send it
+        twice.
+        """
+        return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/send-album", body=body, idempotency_key=idempotency_key)
 
     def send_video(self, session_id: str, body: SendMediaRequest, *, idempotency_key: str | None = None) -> MessageResponse:
         return self._send_media(session_id, "send-video", body, idempotency_key=idempotency_key)
@@ -89,10 +102,15 @@ class MessagesResource:
     def reply(self, session_id: str, body: ReplyMessageRequest, *, idempotency_key: str | None = None) -> MessageResponse:
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/reply", body=body, idempotency_key=idempotency_key)
 
-    def click_button(self, session_id: str, body: ClickButtonRequest) -> MessageResponse:
+    def click_button(
+        self, session_id: str, body: ClickButtonRequest, *, idempotency_key: str | None = None
+    ) -> MessageResponse:
         """Click a button on a WhatsApp Business prompt. Baileys only (whatsapp-web.js returns 501)."""
         return self._http.request(
-            "POST", f"/api/sessions/{quote_segment(session_id)}/messages/click-button", body=body
+            "POST",
+            f"/api/sessions/{quote_segment(session_id)}/messages/click-button",
+            body=body,
+            idempotency_key=idempotency_key,
         )
 
     def forward(self, session_id: str, body: ForwardMessageRequest, *, idempotency_key: str | None = None) -> MessageResponse:
@@ -111,13 +129,21 @@ class MessagesResource:
     def history(
         self, session_id: str, chat_id: str, query: MessageHistoryQuery | None = None
     ) -> List[ChatHistoryMessage]:
+        """Read a chat's message history live from WhatsApp. whatsapp-web.js only; Baileys answers 501."""
         return self._http.request(
             "GET", f"/api/sessions/{quote_segment(session_id)}/messages/{quote_segment(chat_id)}/history", query=query
         )
 
     def reactions(self, session_id: str, chat_id: str, message_id: str) -> List[ReactionRecord]:
+        """Get the reactions on a message. whatsapp-web.js only; Baileys answers 501."""
         return self._http.request(
             "GET", f"/api/sessions/{quote_segment(session_id)}/messages/{quote_segment(chat_id)}/{quote_segment(message_id)}/reactions"
+        )
+
+    def receipts(self, session_id: str, chat_id: str, message_id: str) -> MessageReceiptsResponse:
+        """Get who received, read and played a message the account sent. whatsapp-web.js only; Baileys answers 501."""
+        return self._http.request(
+            "GET", f"/api/sessions/{quote_segment(session_id)}/messages/{quote_segment(chat_id)}/{quote_segment(message_id)}/receipts"
         )
 
     def pin(self, session_id: str, body: PinMessageRequest) -> SuccessResult:

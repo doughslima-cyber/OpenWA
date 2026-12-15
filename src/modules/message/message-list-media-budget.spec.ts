@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { DataSource, FindManyOptions, Repository } from 'typeorm';
+import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import { BadRequestException } from '@nestjs/common';
 import { MessageService, spendInlineMediaBudget } from './message.service';
 import { Message, MessageDirection } from './entities/message.entity';
@@ -9,6 +9,11 @@ import type { HookManager } from '../../core/hooks';
 import type { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import type { SendPacingService } from './send-pacing.service';
 import type { MessageSendService } from './message-send.service';
+import {
+  mainThreadStatements,
+  openWalDataSource,
+  type ReaderRequest,
+} from '../../../test/helpers/main-thread-statements';
 
 /**
  * The inline media budget bounds the response; these cases pin that it bounds the READ too. A page
@@ -127,7 +132,7 @@ describe('message list reads inline media within the budget', () => {
     const budget = 4 * MiB;
     process.env.MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES = String(budget);
     await seed(Array.from({ length: 10 }, (_, i) => ({ id: `m${i}`, metadata: media(payload(3 * MiB)) })));
-    const find = jest.spyOn(repository, 'find');
+    const find = jest.spyOn(SelectQueryBuilder.prototype, 'getMany');
 
     const { messages } = await service.getMessages(SESSION, { limit: 100 });
 
@@ -143,7 +148,7 @@ describe('message list reads inline media within the budget', () => {
 
   it('reads a page of plain text in one query', async () => {
     await seed(Array.from({ length: 20 }, (_, i) => ({ id: `t${i}`, metadata: null })));
-    const find = jest.spyOn(repository, 'find');
+    const find = jest.spyOn(SelectQueryBuilder.prototype, 'getMany');
 
     const { messages, total } = await service.getMessages(SESSION, { limit: 5, offset: 5 });
 
@@ -180,14 +185,171 @@ describe('message list reads inline media within the budget', () => {
       { id: 'keep', metadata: null },
       { id: 'gone', metadata: null },
     ]);
-    const find = repository.find.bind(repository);
-    jest.spyOn(repository, 'find').mockImplementation(async (options?: FindManyOptions<Message>) => {
+    const getMany = Object.getOwnPropertyDescriptor(SelectQueryBuilder.prototype, 'getMany')!
+      .value as SelectQueryBuilder<Message>['getMany'];
+    jest.spyOn(SelectQueryBuilder.prototype, 'getMany').mockImplementationOnce(async function (
+      this: SelectQueryBuilder<Message>,
+    ) {
       await repository.delete({ id: 'gone' });
-      return find(options);
+      return getMany.call(this);
     });
 
     const { messages } = await service.getMessages(SESSION);
 
     expect(messages.map(m => m.id)).toEqual(['keep']);
+  });
+  it('still serves the picked page when the cursor row is deleted before its rows are read', async () => {
+    await seed(Array.from({ length: 5 }, (_, i) => ({ id: `c${i}`, metadata: null })));
+    const getMany = Object.getOwnPropertyDescriptor(SelectQueryBuilder.prototype, 'getMany')!
+      .value as SelectQueryBuilder<Message>['getMany'];
+    jest.spyOn(SelectQueryBuilder.prototype, 'getMany').mockImplementationOnce(async function (
+      this: SelectQueryBuilder<Message>,
+    ) {
+      await repository.delete({ id: 'c4' });
+      return getMany.call(this);
+    });
+
+    const { messages, total } = await service.getMessages(SESSION, { after: 'c4' });
+
+    expect(total).toBe(5);
+    expect(messages.map(m => m.id)).toEqual(['c3', 'c2', 'c1', 'c0']);
+  });
+
+  it.each([
+    ['chat', { chatId: 'other@g.us' }],
+    ['sender', { from: 'other@c.us' }],
+    ['direction', { direction: MessageDirection.OUTGOING }],
+    ['type', { type: 'document' }],
+    ['time', { timestamp: 2000 }],
+    ['session', { sessionId: 'other' }],
+  ] as const)('omits a row whose %s changed after page selection', async (_field, patch) => {
+    await seed(['old', 'middle', 'new'].map(id => ({ id, metadata: null, chatId: '100@g.us' })));
+    await repository.update({ sessionId: SESSION }, { type: 'image', timestamp: 1000 });
+    const getMany = Object.getOwnPropertyDescriptor(SelectQueryBuilder.prototype, 'getMany')!
+      .value as SelectQueryBuilder<Message>['getMany'];
+    jest.spyOn(SelectQueryBuilder.prototype, 'getMany').mockImplementationOnce(async function (
+      this: SelectQueryBuilder<Message>,
+    ) {
+      await repository.update({ id: 'middle' }, patch);
+      return getMany.call(this);
+    });
+    const { messages, total } = await service.getMessages(SESSION, {
+      chatId: '100@g.us',
+      from: 'peer@c.us',
+      direction: MessageDirection.INCOMING,
+      type: 'image',
+      since: 1000000,
+      until: 1001000,
+    });
+    expect(total).toBe(3);
+    expect(messages.map(message => message.id)).toEqual(['new', 'old']);
+  });
+
+  it('rechecks the sender author alternative when loading selected rows', async () => {
+    await seed([{ id: 'authored', metadata: null, chatId: '100@g.us' }]);
+    await repository.update({ id: 'authored' }, { from: '100@g.us', author: 'peer@c.us' });
+    const getMany = Object.getOwnPropertyDescriptor(SelectQueryBuilder.prototype, 'getMany')!
+      .value as SelectQueryBuilder<Message>['getMany'];
+    jest.spyOn(SelectQueryBuilder.prototype, 'getMany').mockImplementationOnce(async function (
+      this: SelectQueryBuilder<Message>,
+    ) {
+      await repository.update({ id: 'authored' }, { author: 'other@c.us' });
+      return getMany.call(this);
+    });
+    const page = await service.getMessages(SESSION, { from: 'peer@c.us' });
+    expect(page.total).toBe(1);
+    expect(page.messages).toEqual([]);
+  });
+
+  it('rechecks an exact message reference when loading selected rows', async () => {
+    await seed([{ id: 'referenced', metadata: null }]);
+    await repository.update({ id: 'referenced' }, { waMessageId: 'selected-reference' });
+    const getMany = Object.getOwnPropertyDescriptor(SelectQueryBuilder.prototype, 'getMany')!
+      .value as SelectQueryBuilder<Message>['getMany'];
+    jest.spyOn(SelectQueryBuilder.prototype, 'getMany').mockImplementationOnce(async function (
+      this: SelectQueryBuilder<Message>,
+    ) {
+      await repository.update({ id: 'referenced' }, { waMessageId: 'replacement-reference' });
+      return getMany.call(this);
+    });
+    const page = await service.getMessages(SESSION, { messageId: 'selected-reference' });
+    expect(page.total).toBe(1);
+    expect(page.messages).toEqual([]);
+  });
+});
+
+// A message that keeps its media inline stores it ahead of most of its columns, so on SQLite a page, its counts and
+// a media download read it from the disk. Those run on a reader thread, which also reads large rows ahead of the main
+// thread, so that the main thread finds them cached.
+describe('the thread the message list reads on', () => {
+  const SESSION = 's1';
+  let ds: DataSource;
+  let close: () => Promise<void>;
+  let service: MessageService;
+
+  beforeEach(async () => {
+    ({ dataSource: ds, close } = await openWalDataSource([Message]));
+    service = new MessageService(
+      ds.getRepository(Message),
+      {} as EngineRegistry,
+      {} as MessageProjector,
+      {} as HookManager,
+      {
+        findLidsForPhone: () => Promise.resolve([]),
+        findPhoneForLid: () => Promise.resolve(null),
+      } as unknown as LidMappingStoreService,
+      {} as SendPacingService,
+      {} as MessageSendService,
+    );
+    await ds.getRepository(Message).insert(
+      ['small', 'big'].map((id, i) => ({
+        id,
+        sessionId: SESSION,
+        waMessageId: id,
+        chatId: 'peer@c.us',
+        from: 'peer@c.us',
+        to: 'me@c.us',
+        direction: MessageDirection.INCOMING,
+        type: 'image',
+        timestamp: 1_762_000_000 + i,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)),
+        metadata: { media: { mimetype: 'image/jpeg', data: 'QUFB'.repeat(id === 'big' ? 200_000 : 1) } },
+      })),
+    );
+  });
+
+  afterEach(() => close());
+
+  const ofMessages = (statements: string[]): string[] => statements.filter(sql => /FROM "messages"/.test(sql));
+  const drained = (requests: ReaderRequest[]): string[] =>
+    requests.filter(request => request.op === 'drain').map(request => request.sql!);
+
+  it('reads on the main thread only the rows of a page, large ones once a reader has read them', async () => {
+    const { result, statements, requests } = await mainThreadStatements(ds, () =>
+      service.getMessages(SESSION, { from: 'peer@c.us', orderBy: 'timestamp', type: 'image', after: 'big' }),
+    );
+
+    expect(result).toMatchObject({ total: 2, unknownTimestampTotal: 0 });
+    expect(result.messages.map(message => message.id)).toEqual(['small']);
+    const reads = ofMessages(statements);
+    expect(reads).toEqual([expect.stringContaining('"message"."metadata" AS "message_metadata"')]);
+    expect(drained(requests)).toEqual([]);
+  });
+
+  it('has a reader read a large row of a page ahead of the main thread', async () => {
+    const { result, statements, requests } = await mainThreadStatements(ds, () => service.getMessages(SESSION));
+
+    expect(result.messages.map(message => message.id)).toEqual(['big', 'small']);
+    expect(drained(requests)).toEqual(ofMessages(statements));
+  });
+
+  it('has a reader read a media download ahead of the main thread', async () => {
+    const { result, statements, requests } = await mainThreadStatements(ds, () =>
+      service.getChatMedia(SESSION, 'peer@c.us', 'big'),
+    );
+
+    expect(result.size).toBe(600_000);
+    expect(ofMessages(statements)).toHaveLength(1);
+    expect(drained(requests)).toEqual([expect.stringMatching(/FROM "messages".*"chatId" IN/s)]);
   });
 });

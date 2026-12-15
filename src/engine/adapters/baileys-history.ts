@@ -1,18 +1,24 @@
+import { parseWaId } from '../identity/wa-id';
 import type * as BaileysLib from '@whiskeysockets/baileys';
-import type { Chat, Contact as BaileysContact, WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { Chat, Contact as BaileysContact, WAMessage, WAMessageKey, WASocket } from '@whiskeysockets/baileys';
 import { EngineEventCallbacks, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
 import {
   BAILEYS_NON_CONTENT_TYPES,
-  baileysChatJid,
   buildIncomingMessageFromBaileys,
+  contentTypeOf,
   extractBaileysBody,
   extractBaileysButtonReply,
   extractBaileysButtons,
   extractBaileysCommerce,
+  extractBaileysAlbum,
+  extractBaileysHdCopy,
+  extractBaileysContext,
   extractBaileysPoll,
   isBaileysCatalogShare,
+  keyParticipant,
 } from './baileys-message-mapper';
 import { BAILEYS_QUERY_BUDGET_MS, withQueryDeadline } from './baileys-query-deadline';
+import { isDroppedEphemeral } from './inbound-media-cap';
 import { type createLogger } from '../../common/services/logger.service';
 
 /**
@@ -26,12 +32,24 @@ export interface BaileysHistoryHost {
   getSocket(): WASocket;
   readonly logger: ReturnType<typeof createLogger>;
   toNeutralJid(jid: string): string;
+  findPersistedLidPhone?(jid: string): Promise<string | null>;
+  chatTwins?(jid: string): string[];
   normalizedSelfJid(): string;
   /** Lazily loaded @whiskeysockets/baileys module (ESM-only; loaded on first connect, not at boot). */
   loadLib(): Promise<typeof BaileysLib>;
-  /** Seed the chat's last-message preview + sort time from a history/live message. */
-  recordMessage(msg: WAMessage, type?: MessageType): void;
-  recordMessageEdit(chatId: string, messageId: string, text: string, type?: MessageType): void;
+  /**
+   * Seed the chat's last-message preview + sort time from a history/live message. `withhold` keeps its text out of the
+   * preview, for a message the session drops (see isDroppedEphemeral).
+   */
+  recordMessage(msg: WAMessage, type?: MessageType, order?: number, withhold?: boolean): void;
+  recordMessageEdit(
+    chatId: string,
+    messageId: string,
+    text: string,
+    type?: MessageType,
+    accept?: (key: WAMessageKey) => boolean,
+  ): void;
+  applyHistoryRevoke(target: WAMessageKey, envelope: WAMessageKey): Promise<WAMessageKey | undefined>;
   upsertContacts(records: Partial<BaileysContact>[]): void;
   upsertChats(records: Partial<Chat>[]): void;
   /**
@@ -44,41 +62,104 @@ export interface BaileysHistoryHost {
   extractEphemeralDuration(msg: WAMessage): number | undefined;
   /** The currently-registered onHistoryMessages callback, if any (assigned at initialize()). */
   getOnHistoryMessages(): EngineEventCallbacks['onHistoryMessages'];
+  getStoredWriteGeneration?(): number;
 }
 
+const TWO_PWR_32 = 0x100000000;
+
 /**
- * Baileys timestamps are `number | Long`; normalize to unix seconds.
- *
- * A third shape reaches here that the proto type does not admit: a decimal STRING. The library
- * decodes a message off the wire with `messageTimestamp` as a Long, and a Long serializes to its
- * decimal string, so a message read back out of `baileys_messages` (a JSON round trip) carries a
- * string where the type says number. Not EVERY stored message does: one persisted straight from a
- * send return was built in process with a plain number and round-trips as one. Delete-for-me and
- * edit both read this field off a stored message, so without the string arm they threw
- * `ts.toNumber is not a function` for any message that had come off the wire.
+ * Timestamp shapes produced by Baileys protobuf messages and JSON/BufferJSON round-trips:
+ * plain numbers, decimal strings, `Long` instances (`.toNumber()`), and plain `{ low, high, unsigned }`
+ * objects left when a `Long` is serialized without `.toNumber()` (e.g. placeholder-resent messages).
+ */
+export type BaileysTimestamp =
+  number | string | { toNumber(): number } | { low: number; high: number; unsigned?: boolean } | null | undefined;
+
+/**
+ * Normalize a Baileys timestamp (`number`, decimal `string`, `Long`, or plain `{ low, high, unsigned }`
+ * object from a JSON/BufferJSON round-trip) to unix seconds.
  *
  * Never answers NaN or Infinity, from any arm: a timestamp is not worth failing an operation over,
  * but a non-finite one poisons every arithmetic consumer downstream and would reach the wire. An
- * unusable value falls back to now, like an absent one.
+ * absent or unusable value falls back to `fallback` when provided, or current unix seconds otherwise.
  */
-export function toUnixSeconds(ts: number | string | { toNumber(): number } | null | undefined): number {
-  const now = (): number => Math.floor(Date.now() / 1000);
+export function toUnixSeconds(ts: BaileysTimestamp, fallback?: number): number {
+  const defaultValue = (): number => (fallback !== undefined ? fallback : Math.floor(Date.now() / 1000));
   if (ts == null) {
-    return now();
+    return defaultValue();
   }
   if (typeof ts === 'number') {
-    return Number.isFinite(ts) ? ts : now();
+    return Number.isFinite(ts) ? ts : defaultValue();
   }
   if (typeof ts === 'string') {
+    if (ts.trim() === '') return defaultValue();
     const parsed = Number(ts);
-    return Number.isFinite(parsed) ? parsed : now();
+    return Number.isFinite(parsed) ? parsed : defaultValue();
   }
-  const converted = ts.toNumber();
-  return Number.isFinite(converted) ? converted : now();
+  if (typeof ts === 'object') {
+    if ('toNumber' in ts && typeof ts.toNumber === 'function') {
+      const converted = ts.toNumber();
+      return Number.isFinite(converted) ? converted : defaultValue();
+    }
+    if ('low' in ts && 'high' in ts && typeof ts.low === 'number' && typeof ts.high === 'number') {
+      if (!Number.isFinite(ts.low) || !Number.isFinite(ts.high)) return defaultValue();
+      const high = ts.unsigned ? ts.high >>> 0 : ts.high | 0;
+      const converted = high * TWO_PWR_32 + (ts.low >>> 0);
+      return Number.isFinite(converted) ? converted : defaultValue();
+    }
+  }
+  return defaultValue();
+}
+
+/**
+ * The key a history revoke is judged against when neither its chunk nor the store holds the message it names.
+ * The revoker's client writes that key from its own side (Baileys flips it for a live revoke), so only the
+ * account's own revoke reads as is. A contact's `fromMe` in a 1:1 chat can only be their own message there. In a
+ * group, a member's `fromMe` is their own message, and a key that names the account as participant is the
+ * account's message deleted by an admin.
+ *
+ * Nothing in a key says which side wrote it, so this rests on that reading. Were a group key ever written from the
+ * account's side, an admin's delete of the account's message arriving before the message would be stored as a
+ * deleted message of the admin (with no text, the account's copy losing its id), and one arriving after it would
+ * leave the message as it was. A member can also forge a delete keyed `fromMe` that names someone else's message: it
+ * clears that member's stored message when it comes after the message, and when it comes first it is stored as a
+ * deleted message of the sender under that id, so the real message never lands. A delete keyed as an admin's, with
+ * the other member as participant, already did both, since history deletes are not checked against the roster, so
+ * the reach is not wider.
+ */
+function revokeFallbackKey(
+  target: WAMessageKey,
+  envelope: WAMessageKey,
+  isSelf: (jid: string | null | undefined) => boolean,
+): WAMessageKey {
+  const remoteJid = target.remoteJid ?? envelope.remoteJid;
+  const kind = parseWaId(envelope.remoteJid ?? '').kind;
+  if (envelope.fromMe !== true && kind === 'group') {
+    if (target.fromMe === true) {
+      const { participant, participantAlt } = envelope;
+      return { remoteJid, fromMe: false, participant, participantAlt, id: target.id };
+    }
+    if (isSelf(target.participant) || isSelf(target.participantAlt)) return { remoteJid, fromMe: true, id: target.id };
+  }
+  if (envelope.fromMe === true || target.fromMe !== true) return { ...target, remoteJid };
+  if (kind !== 'user' && kind !== 'lid') return { id: target.id };
+  return { remoteJid: envelope.remoteJid, remoteJidAlt: envelope.remoteJidAlt, fromMe: false, id: target.id };
 }
 
 export class BaileysHistory {
+  private static readonly TRACKED_LID_MESSAGES_LIMIT = 2_000;
+  private readonly lidByMessageId = new Map<string, { chatId: string; fromMe: boolean }>();
+
   constructor(private readonly host: BaileysHistoryHost) {}
+
+  private rememberLidMessage(id: string, chatId: string, fromMe: boolean): void {
+    this.lidByMessageId.delete(id);
+    this.lidByMessageId.set(id, { chatId, fromMe });
+    if (this.lidByMessageId.size > BaileysHistory.TRACKED_LID_MESSAGES_LIMIT) {
+      const [oldest] = this.lidByMessageId.keys();
+      if (oldest !== undefined) this.lidByMessageId.delete(oldest);
+    }
+  }
 
   /**
    * Whether the address-book snapshot has been pulled for this engine instance.
@@ -104,41 +185,141 @@ export class BaileysHistory {
     if (!messages.length) {
       return;
     }
+    const generation = this.host.getStoredWriteGeneration?.();
+    const current = (): boolean => generation === this.host.getStoredWriteGeneration?.();
     const b = await this.host.loadLib();
+    if (!current()) return;
     const nameUpdates: { id: string; notify: string }[] = [];
     const mapped: IncomingMessage[] = [];
-    const revokes: { chatId: string; messageId: string }[] = [];
+    const revokes: { message: WAMessage; target: WAMessageKey }[] = [];
+    // An id can name messages of different chats: each mapped message keeps its own source, and a revoke is
+    // matched with the message of its own chat.
+    const sources = new Map<IncomingMessage, WAMessage>();
+    const targets = new Map<string, WAMessage[]>();
     for (const msg of messages) {
+      if (msg.key?.id) targets.set(msg.key.id, [...(targets.get(msg.key.id) ?? []), msg]);
       if (msg.key?.fromMe !== true && msg.pushName) {
-        const sender = msg.key?.participant ?? msg.key?.remoteJid;
+        const sender = keyParticipant(msg.key ?? {}) ?? msg.key?.remoteJid;
         if (sender) {
           nameUpdates.push({ id: sender, notify: msg.pushName });
         }
       }
       const incoming = this.mapHistoryMessage(b, msg);
       if (incoming) {
-        // Only content messages replace the preview; reactions and protocol updates do not.
-        this.host.recordMessage(msg, incoming.type);
         mapped.push(incoming);
+        sources.set(incoming, msg);
       } else if (msg.key?.remoteJid) {
         const content = b.normalizeMessageContent(msg.message) ?? msg.message;
         const protocol = content?.protocolMessage;
         if (protocol && protocol.type === b.proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) {
-          revokes.push({
-            chatId: baileysChatJid(msg.key.remoteJid, msg.key.participant, msg.key.fromMe === true),
-            messageId: protocol.key.id,
-          });
+          revokes.push({ message: msg, target: protocol.key });
         }
       }
     }
-    // History batches can put a revoke before its target. Update only the target preview after all content.
-    for (const { chatId, messageId } of revokes) this.host.recordMessageEdit(chatId, messageId, '', 'revoked');
+    // Targets can precede or follow their revokes, including across separate history chunks.
+    const crossFormRevokes: { confirmedKey: string; extra: IncomingMessage }[] = [];
+    const self = this.host.toNeutralJid(this.host.normalizedSelfJid());
+    const isSelf = (jid: string | null | undefined): boolean => !!jid && !!self && this.host.toNeutralJid(jid) === self;
+    for (const { message, target } of revokes) {
+      const sameId = targets.get(target.id!) ?? [];
+      const chat = this.host.toNeutralJid(message.key.remoteJid!);
+      // None in the revoke's chat: the last one, as before, which the chat check then refuses.
+      const original =
+        sameId.find(msg => !!msg.key.remoteJid && this.host.toNeutralJid(msg.key.remoteJid) === chat) ?? sameId.at(-1);
+      const key = await this.host.applyHistoryRevoke(
+        original?.key ?? revokeFallbackKey(target, message.key, isSelf),
+        message.key,
+      );
+      if (!current()) return;
+      if (!key?.remoteJid) continue;
+      const timestamp = toUnixSeconds(original?.messageTimestamp ?? message.messageTimestamp);
+      const cleared = this.revokedMessage(key, timestamp);
+      mapped.push(cleared);
+      const confirmedKey = JSON.stringify([cleared.id, cleared.chatId, cleared.fromMe]);
+      for (const remoteJid of [key.remoteJid, message.key.remoteJid]) {
+        if (!remoteJid) continue;
+        const extra = this.revokedMessage({ ...key, remoteJid }, timestamp);
+        if (extra.chatId !== cleared.chatId) crossFormRevokes.push({ confirmedKey, extra });
+      }
+    }
     if (nameUpdates.length) {
       this.host.upsertContacts(nameUpdates);
     }
     if (mapped.length) {
-      this.host.getOnHistoryMessages()?.(mapped);
+      const storedRevokes = await this.host.getOnHistoryMessages()?.(mapped);
+      if (!current()) return;
+      const baseRevoked = (storedRevokes ?? mapped).filter(m => m.type === 'revoked');
+      const confirmedKeys = new Set(baseRevoked.map(m => JSON.stringify([m.id, m.chatId, m.fromMe])));
+      const revoked: IncomingMessage[] = [];
+      const revokedKeys = new Set<string>();
+      for (const m of [
+        ...baseRevoked,
+        ...crossFormRevokes.filter(r => confirmedKeys.has(r.confirmedKey)).map(r => r.extra),
+      ]) {
+        const revokeKey = JSON.stringify([m.id, m.chatId, m.fromMe]);
+        if (revokedKeys.has(revokeKey)) continue;
+        revokedKeys.add(revokeKey);
+        revoked.push(m);
+      }
+      for (const incoming of mapped) {
+        if (incoming.type === 'revoked') continue;
+        const original = sources.get(incoming)!;
+        const deleted = revokedKeys.has(JSON.stringify([incoming.id, incoming.chatId, incoming.fromMe]));
+        if (parseWaId(incoming.chatId).kind === 'lid') {
+          this.rememberLidMessage(incoming.id, incoming.chatId, incoming.fromMe);
+        }
+        // History has no observed order: equal-time messages keep the first one met, and give way to a live one.
+        this.host.recordMessage(original, deleted ? 'revoked' : incoming.type, 0, isDroppedEphemeral(incoming));
+      }
+      for (const m of revoked) {
+        const kind = parseWaId(m.chatId).kind;
+        if (kind === 'lid') {
+          this.host.recordMessageEdit(m.chatId, m.id, '', 'revoked');
+          const phone = await this.host.findPersistedLidPhone?.(m.chatId).catch(() => null);
+          if (!current()) return;
+          if (phone) this.host.recordMessageEdit(`${phone}@s.whatsapp.net`, m.id, '', 'revoked');
+        } else if (kind === 'user') {
+          const tracked = this.lidByMessageId.get(m.id);
+          const candidateLids = new Set([
+            ...(tracked && tracked.fromMe === m.fromMe ? [tracked.chatId] : []),
+            ...(this.host.chatTwins?.(m.chatId) ?? []).filter(jid => parseWaId(jid).kind === 'lid'),
+          ]);
+          this.host.recordMessageEdit(m.chatId, m.id, '', 'revoked', key => {
+            if (key.remoteJid && parseWaId(key.remoteJid).kind === 'lid') {
+              if ((key.fromMe === true) === m.fromMe) candidateLids.add(key.remoteJid);
+              return false;
+            }
+            return true;
+          });
+          for (const lidChatId of candidateLids) {
+            const phone = await this.host.findPersistedLidPhone?.(lidChatId).catch(() => null);
+            if (!current()) return;
+            if (phone && `${phone}@c.us` === this.host.toNeutralJid(m.chatId)) {
+              this.host.recordMessageEdit(lidChatId, m.id, '', 'revoked', key => (key.fromMe === true) === m.fromMe);
+            }
+          }
+        } else {
+          this.host.recordMessageEdit(m.chatId, m.id, '', 'revoked');
+        }
+      }
     }
+  }
+
+  private revokedMessage(key: WAMessageKey, timestamp: number): IncomingMessage {
+    const message = buildIncomingMessageFromBaileys(
+      {
+        id: key.id!,
+        remoteJid: key.remoteJid!,
+        fromMe: key.fromMe === true,
+        participant: keyParticipant(key),
+        body: '',
+        contentType: undefined,
+        timestamp,
+        selfJid: this.host.normalizedSelfJid(),
+      },
+      jid => this.host.toNeutralJid(jid),
+    );
+    return { ...message, type: 'revoked' };
   }
 
   /**
@@ -171,10 +352,8 @@ export class BaileysHistory {
    */
   async hydrateNames(): Promise<void> {
     try {
-      // Same ambiguity getGroups is bounded against: an unanswered query and an account with no groups
-      // both yield `{}`, and query() resolves rather than throwing, so neither the catch below nor an
-      // empty result can tell them apart. Without a clock of our own this step finishes silently — no
-      // warn, because nothing threw, and no debug, because there was nothing to hydrate.
+      // Bounded like getGroups: Baileys gives up on an unanswered query only at its own 60 s, past the
+      // budget every other bounded call keeps.
       const groups = await withQueryDeadline(
         this.sock().groupFetchAllParticipating(),
         BAILEYS_QUERY_BUDGET_MS,
@@ -244,8 +423,8 @@ export class BaileysHistory {
   /**
    * Media-free WAMessage -> IncomingMessage map for bulk history (downloading media for thousands of
    * messages would be ruinous; the type is kept, the payload dropped). Returns null for protocol /
-   * reaction / key / empty messages and for BAILEYS_NON_CONTENT_TYPES, which carry nothing for the
-   * chat view.
+   * reaction / empty messages, for a message of protocol noise alone (sender-key distributions) and for
+   * BAILEYS_NON_CONTENT_TYPES, which carry nothing for the chat view.
    */
   private mapHistoryMessage(b: typeof BaileysLib, msg: WAMessage): IncomingMessage | null {
     const raw = msg.message;
@@ -257,17 +436,17 @@ export class BaileysHistory {
     // already unwrapped. Derive ONE contentType from the normalized content for both the skip-filter and
     // the type mapping, and reuse extractBaileysBody (the same body extraction the live path uses).
     const content = b.normalizeMessageContent(raw) ?? raw;
-    const contentType = b.getContentType(content);
+    const contentType = contentTypeOf(content, b.getContentType);
     if (
       !contentType ||
       contentType === 'protocolMessage' ||
       contentType === 'reactionMessage' ||
-      contentType === 'senderKeyDistributionMessage' ||
       BAILEYS_NON_CONTENT_TYPES.has(contentType)
     ) {
       return null;
     }
     const body = extractBaileysBody(content);
+    const context = extractBaileysContext(content);
     const commerce = extractBaileysCommerce(content, contentType);
     const button = extractBaileysButtonReply(content, contentType);
     const buttons = extractBaileysButtons(content, contentType);
@@ -276,7 +455,7 @@ export class BaileysHistory {
         id: msg.key.id,
         remoteJid: msg.key.remoteJid,
         fromMe: msg.key.fromMe === true,
-        participant: msg.key.participant ?? undefined,
+        participant: keyParticipant(msg.key),
         body,
         contentType,
         isPtt: content.audioMessage?.ptt === true,
@@ -289,7 +468,13 @@ export class BaileysHistory {
         poll: extractBaileysPoll(content),
         button,
         buttons,
+        quotedMessage: context.quotedMessage,
+        mentionedJids: context.mentionedJids,
+        // A lead who tapped an ad while the session was offline arrives through history sync: keep the attribution.
+        adReferral: context.adReferral,
         isCatalogShare: isBaileysCatalogShare(content),
+        album: extractBaileysAlbum(raw),
+        hdCopyOf: extractBaileysHdCopy(raw),
         // Populate the disappearing-messages timer using the same extraction the live path and the
         // session-store cache share (`msg.ephemeralDuration` primary, `contextInfo.expiration` fallback),
         // so the history sink can apply the STORE_EPHEMERAL_MESSAGES opt-out symmetrically with onMessage.

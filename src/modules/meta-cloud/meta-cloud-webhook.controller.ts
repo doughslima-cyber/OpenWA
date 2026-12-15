@@ -16,7 +16,7 @@ import { SkipThrottle } from '@nestjs/throttler';
 import { ApiOkResponse, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { createLogger } from '../../common/services/logger.service';
-import { safeEqualStr } from '../integration/ingress-signature';
+import { constantTimeEqual } from '../../common/security/constantTimeEqual';
 import { isMetaCloudEnabled } from '../../engine/session-engine';
 import { Public } from '../auth/decorators/auth.decorators';
 import { isValidMetaSignature } from './meta-cloud-webhook-signature';
@@ -69,7 +69,7 @@ export class MetaCloudWebhookController {
     this.assertEnabled();
     const expected = process.env.META_WEBHOOK_VERIFY_TOKEN ?? '';
     const token = first(query['hub.verify_token']);
-    if (first(query['hub.mode']) !== 'subscribe' || !expected || !safeEqualStr(token, expected)) {
+    if (first(query['hub.mode']) !== 'subscribe' || !expected || !constantTimeEqual(token, expected)) {
       throw new ForbiddenException('Webhook verification failed');
     }
     // The challenge is Meta's string reflected back: text/plain, never the html Express would pick.

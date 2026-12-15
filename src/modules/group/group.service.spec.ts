@@ -1,12 +1,20 @@
-import { BadRequestException, HttpException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, NotFoundException, PayloadTooLargeException } from '@nestjs/common';
 import { GroupService } from './group.service';
+import { EngineNotSentError, provesNothingSent } from '../../common/errors/engine-not-sent.error';
+import { SSRF_BLOCKED_CLIENT_MESSAGE } from '../../common/security/ssrf-guard';
+import { resolveMediaBuffer } from '../../engine/adapters/baileys-messaging';
+import { toMessageMedia } from '../../engine/adapters/wwebjs-messaging';
 import { EngineRegistry } from '../../engine/engine-registry.service';
-import { IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
+import { IWhatsAppEngine, MediaInput } from '../../engine/interfaces/whatsapp-engine.interface';
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { SendPacingService } from '../message/send-pacing.service';
+
+/** Group ids the routes accept; the guard refuses anything that is not a group's. */
+const G1 = '120363000000000001@g.us';
+const G404 = '120363000000000404@g.us';
 
 /** Pacing is off by default; its own spec covers the governor, so here it must simply not refuse. */
 const inertPacing = (): SendPacingService =>
@@ -48,6 +56,8 @@ describe('GroupService', () => {
       ["the account's own 1:1 jid", '628123456789@c.us'],
       ['a lid', '99887766@lid'],
       ['a channel', '120363000000000000@newsletter'],
+      ['a 1:1 jid with a group domain appended', '628123456789@c.us@g.us'],
+      ['a device jid with a group domain appended', '628123456789:5@c.us@g.us'],
     ])('refuses %s', (_label, id) => {
       const e = engine();
       const svc = makeService(e);
@@ -75,6 +85,153 @@ describe('GroupService', () => {
 
       expect(e.deleteGroupPicture).toHaveBeenCalledWith('123456789-987654321@g.us');
       expect(e.getProfilePicture).toHaveBeenCalledWith('123456789-987654321@g.us');
+    });
+  });
+
+  // Baileys relays the label as a message to whatever jid it is handed, so a 1:1 id would put a group
+  // protocol message in a person's chat.
+  describe('setGroupMemberLabel', () => {
+    it.each([
+      ['a 1:1 jid', '628123456789@c.us'],
+      ['a lid', '99887766@lid'],
+      ['a channel', '120363000000000000@newsletter'],
+      // Baileys reads the domain after the first `@`, so a second one is refused wherever it sits.
+      ['a 1:1 jid with a group domain appended', '628123456789@c.us@g.us'],
+      ['a protocol-dialect jid with a group domain appended', '628123456789@s.whatsapp.net@g.us'],
+      ['a device jid with a group domain appended', '628123456789:5@c.us@g.us'],
+    ])('refuses %s before it reaches the engine', (_label, id) => {
+      const setGroupMemberLabel = jest.fn().mockResolvedValue(undefined);
+      const svc = makeService({ setGroupMemberLabel });
+
+      expect(() => svc.setGroupMemberLabel('s1', id, 'Site A')).toThrow(BadRequestException);
+      expect(setGroupMemberLabel).not.toHaveBeenCalled();
+    });
+
+    it('forwards a group id and the label, an empty one included', async () => {
+      const setGroupMemberLabel = jest.fn().mockResolvedValue(undefined);
+      const svc = makeService({ setGroupMemberLabel });
+
+      await svc.setGroupMemberLabel('s1', '120363000000000001@g.us', 'Site A Management');
+      await svc.setGroupMemberLabel('s1', '120363000000000001@g.us', '');
+
+      expect(setGroupMemberLabel).toHaveBeenNthCalledWith(1, '120363000000000001@g.us', 'Site A Management');
+      expect(setGroupMemberLabel).toHaveBeenNthCalledWith(2, '120363000000000001@g.us', '');
+    });
+
+    it.each(['120363000000000001@G.US', ' 120363000000000001@g.us ', '120363000000000001:5@g.us'])(
+      'hands the engine the group id %j in the form Baileys relays to a group',
+      async id => {
+        const setGroupMemberLabel = jest.fn().mockResolvedValue(undefined);
+        const svc = makeService({ setGroupMemberLabel });
+
+        await svc.setGroupMemberLabel('s1', id, 'Site A');
+
+        expect(setGroupMemberLabel).toHaveBeenCalledWith('120363000000000001@g.us', 'Site A');
+      },
+    );
+
+    it('lets the whatsapp-web.js 501 through', async () => {
+      const svc = makeService({
+        setGroupMemberLabel: jest.fn().mockRejectedValue(new EngineNotSupportedError('setGroupMemberLabel')),
+      });
+
+      await expect(svc.setGroupMemberLabel('s1', '120363000000000001@g.us', 'Site A')).rejects.toBeInstanceOf(
+        EngineNotSupportedError,
+      );
+    });
+  });
+
+  // The service is the only enforcer of these body rules: SetGroupPictureDto.mimetype is optional, and a
+  // plugin send or a hook rewrite reaches the service without the DTO's url check.
+  describe('setGroupPicture checks its media body', () => {
+    const GROUP = '123456789-987654321@g.us';
+    const origCap = process.env.MEDIA_DOWNLOAD_MAX_BYTES;
+    afterEach(() => {
+      if (origCap === undefined) delete process.env.MEDIA_DOWNLOAD_MAX_BYTES;
+      else process.env.MEDIA_DOWNLOAD_MAX_BYTES = origCap;
+    });
+
+    it.each([
+      ['neither url nor base64', {}, 'Either url or base64 must be provided'],
+      ['base64 without a mimetype', { base64: 'QUJD' }, 'mimetype is required when using base64 data'],
+      [
+        'a url that is not an absolute http(s) URL',
+        { url: 'ftp://example.com/g.jpg' },
+        'url must be an absolute http(s) URL',
+      ],
+    ])('refuses %s with 400 and never reaches the engine', (_label, dto, message) => {
+      const setGroupPicture = jest.fn();
+      const svc = makeService({ setGroupPicture });
+
+      expect(() => svc.setGroupPicture('s1', GROUP, dto)).toThrow(BadRequestException);
+      expect(() => svc.setGroupPicture('s1', GROUP, dto)).toThrow(message);
+      expect(setGroupPicture).not.toHaveBeenCalled();
+    });
+
+    it('refuses base64 over MEDIA_DOWNLOAD_MAX_BYTES with 413', () => {
+      process.env.MEDIA_DOWNLOAD_MAX_BYTES = '1024';
+      const setGroupPicture = jest.fn();
+      const dto = { base64: Buffer.alloc(1025).toString('base64'), mimetype: 'image/jpeg' };
+
+      expect(() => makeService({ setGroupPicture }).setGroupPicture('s1', GROUP, dto)).toThrow(
+        PayloadTooLargeException,
+      );
+      expect(setGroupPicture).not.toHaveBeenCalled();
+    });
+
+    it('types a url body image/jpeg and keeps the mimetype a base64 body names', async () => {
+      const setGroupPicture = jest.fn().mockResolvedValue(undefined);
+      const svc = makeService({ setGroupPicture });
+
+      await svc.setGroupPicture('s1', GROUP, { url: 'https://example.com/g.jpg' });
+      await svc.setGroupPicture('s1', GROUP, { base64: 'QUJD', mimetype: 'image/png' });
+
+      expect(setGroupPicture).toHaveBeenNthCalledWith(1, GROUP, {
+        mimetype: 'image/jpeg',
+        data: 'https://example.com/g.jpg',
+      });
+      expect(setGroupPicture).toHaveBeenNthCalledWith(2, GROUP, { mimetype: 'image/png', data: 'QUJD' });
+    });
+  });
+
+  // A media URL the SSRF guard refuses is the caller's input: a 400, as on a send, where the guard's own error was a 500.
+  // Each engine stand-in does only what its adapter does first, fetch the URL through the shared loader; an internal
+  // address is refused before any socket is opened.
+  describe('setGroupPicture with a media URL the SSRF guard refuses', () => {
+    const GROUP = '123456789-987654321@g.us';
+    const failureOf = (call: () => Promise<unknown>): Promise<unknown> =>
+      Promise.resolve()
+        .then(call)
+        .then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+
+    it.each([
+      ['Baileys', (_groupId: string, media: MediaInput) => resolveMediaBuffer(media, undefined).then(() => undefined)],
+      [
+        'whatsapp-web.js',
+        (_groupId: string, media: MediaInput) => toMessageMedia(media, undefined).then(() => undefined),
+      ],
+    ])('answers 400 with the generic text on %s and proves nothing was sent', async (_engine, setGroupPicture) => {
+      const error = await failureOf(() =>
+        makeService({ setGroupPicture }).setGroupPicture('s1', GROUP, { url: 'http://10.0.0.1/g.jpg' }),
+      );
+
+      expect(error).toBeInstanceOf(BadRequestException);
+      expect((error as BadRequestException).message).toBe(SSRF_BLOCKED_CLIENT_MESSAGE);
+      expect(provesNothingSent(error)).toBe(true);
+    });
+
+    it('leaves another engine failure as it is', async () => {
+      const failure = new Error('socket closed');
+      const setGroupPicture = jest.fn().mockRejectedValue(failure);
+
+      const error = await failureOf(() =>
+        makeService({ setGroupPicture }).setGroupPicture('s1', GROUP, { url: 'https://example.com/g.jpg' }),
+      );
+
+      expect(error).toBe(failure);
     });
   });
 
@@ -111,12 +268,46 @@ describe('GroupService', () => {
 
   it('maps a missing group to 404 (business rule lives in the service)', async () => {
     const svc = makeService({ getGroupInfo: jest.fn().mockResolvedValue(null) });
-    await expect(svc.getGroupInfo('s1', 'g404')).rejects.toBeInstanceOf(NotFoundException);
+    await expect(svc.getGroupInfo('s1', G404)).rejects.toBeInstanceOf(NotFoundException);
   });
 
   it('returns the group when found', async () => {
     const svc = makeService({ getGroupInfo: jest.fn().mockResolvedValue({ id: 'g1', name: 'G' }) });
-    await expect(svc.getGroupInfo('s1', 'g1')).resolves.toEqual({ id: 'g1', name: 'G' });
+    await expect(svc.getGroupInfo('s1', G1)).resolves.toEqual({ id: 'g1', name: 'G' });
+  });
+
+  // WhatsApp Web builds no id from such digits, and Baileys would put them on the wire.
+  it.each(['08123456789', '08123456789@c.us', `${'1'.repeat(21)}@c.us`])(
+    'refuses %s as a participant with a 400 before the engine or pacing is asked',
+    async participant => {
+      const addParticipants = jest.fn();
+      const { svc, pacing } = makeServiceWithPacing(
+        { addParticipants },
+        { assertReachoutAllowed: jest.fn(), refundGroupReachouts: jest.fn() },
+      );
+
+      await expect(svc.addParticipants('s1', G1, ['628111111@c.us', participant])).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(addParticipants).not.toHaveBeenCalled();
+      expect(pacing.assertReachoutAllowed).not.toHaveBeenCalled();
+    },
+  );
+
+  // WhatsApp Web reads `<n>.0@c.us` as the account `<n>`: the `.0` names its agent, as `:5` names a device.
+  it('takes a member written with the .0 agent suffix', async () => {
+    const addParticipants = jest.fn().mockResolvedValue(undefined);
+    const { svc } = makeServiceWithPacing(
+      { addParticipants },
+      {
+        assertReachoutAllowed: jest.fn().mockResolvedValue({ coldCount: 1, dayStartMs: 1 }),
+        refundGroupReachouts: jest.fn(),
+      },
+    );
+
+    await svc.addParticipants('s1', G1, ['6281234567890.0@c.us']);
+
+    expect(addParticipants).toHaveBeenCalledWith(G1, ['6281234567890.0@c.us']);
   });
 
   it('keeps the reserved cold-reachout budget when the engine call resolves', async () => {
@@ -128,7 +319,7 @@ describe('GroupService', () => {
         refundGroupReachouts: jest.fn(),
       },
     );
-    await svc.addParticipants('s1', 'g1', ['628111111@c.us']);
+    await svc.addParticipants('s1', G1, ['628111111@c.us']);
     expect(pacing.refundGroupReachouts).not.toHaveBeenCalled();
   });
 
@@ -142,11 +333,11 @@ describe('GroupService', () => {
         refundGroupReachouts: jest.fn(),
       },
     );
-    await expect(svc.addParticipants('s1', 'g1', ['628111111@c.us'])).rejects.toThrow('no admin rights');
+    await expect(svc.addParticipants('s1', G1, ['628111111@c.us'])).rejects.toThrow('no admin rights');
     expect(pacing.refundGroupReachouts).toHaveBeenCalledWith('s1', reservation);
   });
 
-  it('refunds the reservation when createGroup fails (whatsapp-web.js always 501s)', async () => {
+  it('refunds the reservation when the engine has no job to create a group with (501)', async () => {
     const createGroup = jest.fn().mockRejectedValue(new EngineNotSupportedError('createGroup'));
     const reservation = { coldCount: 2, dayStartMs: 1 };
     const { svc, pacing } = makeServiceWithPacing(
@@ -160,10 +351,25 @@ describe('GroupService', () => {
     expect(pacing.refundGroupReachouts).toHaveBeenCalledWith('s1', reservation);
   });
 
+  // A page that did not load the bundle the create needs asked nothing of WhatsApp, so nobody was contacted.
+  it('refunds the reservation when createGroup fails before anything was handed to WhatsApp', async () => {
+    const error = new EngineNotSentError('WhatsApp Web did not load the new group bundle');
+    const reservation = { coldCount: 1, dayStartMs: 1 };
+    const { svc, pacing } = makeServiceWithPacing(
+      { createGroup: jest.fn().mockRejectedValue(error) },
+      {
+        assertReachoutAllowed: jest.fn().mockResolvedValue(reservation),
+        refundGroupReachouts: jest.fn(),
+      },
+    );
+    await expect(svc.createGroup('s1', 'G', ['628111111@c.us'])).rejects.toBe(error);
+    expect(pacing.refundGroupReachouts).toHaveBeenCalledWith('s1', reservation);
+  });
+
   // WhatsApp turned a throttled request away before it ran, so the batch contacted nobody.
   it.each([
     ['createGroup', (svc: GroupService) => svc.createGroup('s1', 'G', ['628111111@c.us'])],
-    ['addParticipants', (svc: GroupService) => svc.addParticipants('s1', 'g1', ['628111111@c.us'])],
+    ['addParticipants', (svc: GroupService) => svc.addParticipants('s1', G1, ['628111111@c.us'])],
   ])('refunds the reservation when WhatsApp rate-limits %s', async (_label, call) => {
     const error = new EngineThrottledError('rate-limited (code 429)');
     const reservation = { coldCount: 1, dayStartMs: 1 };
@@ -191,7 +397,7 @@ describe('GroupService', () => {
         refundGroupReachouts: jest.fn(),
       },
     );
-    await expect(svc.addParticipants('s1', 'g1', ['628111111@c.us'])).rejects.toBe(error);
+    await expect(svc.addParticipants('s1', G1, ['628111111@c.us'])).rejects.toBe(error);
     await expect(svc.createGroup('s1', 'G', ['628111111@c.us'])).rejects.toBe(error);
     expect(pacing.refundGroupReachouts).not.toHaveBeenCalled();
   });
@@ -201,8 +407,8 @@ describe('GroupService', () => {
     const svc = makeService({ addParticipants });
     // Real-shaped ids: the participant guard requires a numeric user-part, so `a@c.us` would now
     // fail validation and this would stop testing the pass-through it is named for.
-    await svc.addParticipants('s1', 'g1', ['628111111@c.us', '628222222@c.us']);
-    expect(addParticipants).toHaveBeenCalledWith('g1', ['628111111@c.us', '628222222@c.us']);
+    await svc.addParticipants('s1', G1, ['628111111@c.us', '628222222@c.us']);
+    expect(addParticipants).toHaveBeenCalledWith(G1, ['628111111@c.us', '628222222@c.us']);
   });
 
   it('joinGroupViaInviteCode delegates and returns the group id', async () => {
@@ -227,7 +433,7 @@ describe('GroupService', () => {
       const svc = makeService({
         getGroupInfo: jest.fn().mockResolvedValue({ id: 'g1', announce: true, locked: false, ephemeralSeconds: 86400 }),
       });
-      await expect(svc.getGroupSettings('s1', 'g1')).resolves.toEqual({
+      await expect(svc.getGroupSettings('s1', G1)).resolves.toEqual({
         announce: true,
         locked: false,
         ephemeralSeconds: 86400,
@@ -238,21 +444,21 @@ describe('GroupService', () => {
       const svc = makeService({
         getGroupInfo: jest.fn().mockResolvedValue({ id: 'g1', announce: true, locked: true }),
       });
-      const settings = (await svc.getGroupSettings('s1', 'g1')) as Record<string, unknown>;
+      const settings = (await svc.getGroupSettings('s1', G1)) as Record<string, unknown>;
       expect(settings).toEqual({ announce: true, locked: true });
       expect('ephemeralSeconds' in settings).toBe(false);
     });
 
     it('maps an unknown group to 404 (same rule as getGroupInfo)', async () => {
       const svc = makeService({ getGroupInfo: jest.fn().mockResolvedValue(null) });
-      await expect(svc.getGroupSettings('s1', 'g404')).rejects.toBeInstanceOf(NotFoundException);
+      await expect(svc.getGroupSettings('s1', G404)).rejects.toBeInstanceOf(NotFoundException);
     });
   });
 
   describe('updateGroupSettings', () => {
     it('rejects an empty patch with 400 (at least one setting required)', async () => {
       const svc = makeService({});
-      await expect(svc.updateGroupSettings('s1', 'g1', {})).rejects.toBeInstanceOf(BadRequestException);
+      await expect(svc.updateGroupSettings('s1', G1, {})).rejects.toBeInstanceOf(BadRequestException);
     });
 
     it('invokes only the engine methods for the fields present', async () => {
@@ -262,8 +468,8 @@ describe('GroupService', () => {
         setGroupEphemeral: jest.fn().mockResolvedValue(undefined),
       };
       const svc = makeService(engine);
-      await svc.updateGroupSettings('s1', 'g1', { announce: true });
-      expect(engine.setGroupMessagesAdminsOnly).toHaveBeenCalledWith('g1', true);
+      await svc.updateGroupSettings('s1', G1, { announce: true });
+      expect(engine.setGroupMessagesAdminsOnly).toHaveBeenCalledWith(G1, true);
       expect(engine.setGroupInfoAdminsOnly).not.toHaveBeenCalled();
       expect(engine.setGroupEphemeral).not.toHaveBeenCalled();
     });
@@ -275,10 +481,10 @@ describe('GroupService', () => {
         setGroupEphemeral: jest.fn().mockResolvedValue(undefined),
       };
       const svc = makeService(engine);
-      await svc.updateGroupSettings('s1', 'g1', { announce: false, locked: true, ephemeralSeconds: 0 });
-      expect(engine.setGroupMessagesAdminsOnly).toHaveBeenCalledWith('g1', false);
-      expect(engine.setGroupInfoAdminsOnly).toHaveBeenCalledWith('g1', true);
-      expect(engine.setGroupEphemeral).toHaveBeenCalledWith('g1', 0);
+      await svc.updateGroupSettings('s1', G1, { announce: false, locked: true, ephemeralSeconds: 0 });
+      expect(engine.setGroupMessagesAdminsOnly).toHaveBeenCalledWith(G1, false);
+      expect(engine.setGroupInfoAdminsOnly).toHaveBeenCalledWith(G1, true);
+      expect(engine.setGroupEphemeral).toHaveBeenCalledWith(G1, 0);
     });
 
     it('lets EngineNotSupportedError propagate (→ 501)', async () => {
@@ -286,7 +492,7 @@ describe('GroupService', () => {
         setGroupEphemeral: jest.fn().mockRejectedValue(new EngineNotSupportedError('setGroupEphemeral')),
       };
       const svc = makeService(engine);
-      await expect(svc.updateGroupSettings('s1', 'g1', { ephemeralSeconds: 3600 })).rejects.toBeInstanceOf(
+      await expect(svc.updateGroupSettings('s1', G1, { ephemeralSeconds: 3600 })).rejects.toBeInstanceOf(
         EngineNotSupportedError,
       );
     });
@@ -301,7 +507,7 @@ describe('GroupService', () => {
       };
       const svc = makeService(engine);
       await expect(
-        svc.updateGroupSettings('s1', 'g1', { announce: true, locked: true, ephemeralSeconds: 86400 }),
+        svc.updateGroupSettings('s1', G1, { announce: true, locked: true, ephemeralSeconds: 86400 }),
       ).rejects.toBeInstanceOf(EngineNotSupportedError);
       expect(engine.setGroupMessagesAdminsOnly).not.toHaveBeenCalled();
       expect(engine.setGroupInfoAdminsOnly).not.toHaveBeenCalled();
@@ -319,7 +525,7 @@ describe('GroupService', () => {
       };
       const svc = makeService(engine);
       await expect(
-        svc.updateGroupSettings('s1', 'g1', { memberAddMode: 'admins', ephemeralSeconds: 86400 }),
+        svc.updateGroupSettings('s1', G1, { memberAddMode: 'admins', ephemeralSeconds: 86400 }),
       ).rejects.toBeInstanceOf(EngineNotSupportedError);
       expect(engine.setGroupMemberAddMode).not.toHaveBeenCalled();
     });
@@ -327,8 +533,8 @@ describe('GroupService', () => {
     it('applies memberAddMode when it is the only field in the patch', async () => {
       const engine = { setGroupMemberAddMode: jest.fn().mockResolvedValue(undefined) };
       const svc = makeService(engine);
-      await svc.updateGroupSettings('s1', 'g1', { memberAddMode: 'all' });
-      expect(engine.setGroupMemberAddMode).toHaveBeenCalledWith('g1', 'all');
+      await svc.updateGroupSettings('s1', G1, { memberAddMode: 'all' });
+      expect(engine.setGroupMemberAddMode).toHaveBeenCalledWith(G1, 'all');
     });
 
     it('names the failed field AND the applied ones when a patch partially applies', async () => {
@@ -341,7 +547,7 @@ describe('GroupService', () => {
       };
       const svc = makeService(engine);
       const error = await svc
-        .updateGroupSettings('s1', 'g1', { announce: true, locked: true, ephemeralSeconds: 86400 })
+        .updateGroupSettings('s1', G1, { announce: true, locked: true, ephemeralSeconds: 86400 })
         .catch((e: unknown) => e);
       expect(error).toBeInstanceOf(HttpException);
       expect((error as HttpException).getStatus()).toBe(403); // the underlying refusal's status survives
@@ -351,6 +557,23 @@ describe('GroupService', () => {
       expect(engine.setGroupInfoAdminsOnly).not.toHaveBeenCalled();
     });
 
+    // The SDKs tell a caller that a throttle 503 applied nothing except on this route, where it can
+    // follow a field that was applied and the message lists that field.
+    it('answers a throttle on a later field with 503 and the fields already applied', async () => {
+      const engine = {
+        setGroupEphemeral: jest.fn().mockResolvedValue(undefined),
+        setGroupMessagesAdminsOnly: jest
+          .fn()
+          .mockRejectedValue(new EngineThrottledError('Updating the group was rate-limited by WhatsApp (code 429)')),
+      };
+      const error = await makeService(engine)
+        .updateGroupSettings('s1', G1, { announce: true, ephemeralSeconds: 86400 })
+        .catch((e: unknown) => e);
+      expect((error as HttpException).getStatus()).toBe(503);
+      expect((error as HttpException).message).toContain('(code 429)');
+      expect((error as HttpException).message).toContain('already applied: ephemeralSeconds');
+    });
+
     it('propagates a first-field failure unchanged (nothing applied → no partial state to report)', async () => {
       const engine = {
         setGroupEphemeral: jest.fn().mockRejectedValue(new EngineRefusedError('not a group admin')),
@@ -358,7 +581,7 @@ describe('GroupService', () => {
       };
       const svc = makeService(engine);
       await expect(
-        svc.updateGroupSettings('s1', 'g1', { announce: true, ephemeralSeconds: 86400 }),
+        svc.updateGroupSettings('s1', G1, { announce: true, ephemeralSeconds: 86400 }),
       ).rejects.toBeInstanceOf(EngineRefusedError);
       expect(engine.setGroupMessagesAdminsOnly).not.toHaveBeenCalled();
     });
@@ -373,7 +596,7 @@ describe('GroupService', () => {
       };
       const svc = makeService(engine);
       const error = await svc
-        .updateGroupSettings('s1', 'g1', { announce: true, ephemeralSeconds: 86400 })
+        .updateGroupSettings('s1', G1, { announce: true, ephemeralSeconds: 86400 })
         .catch((e: unknown) => e);
       expect(error).toBeInstanceOf(HttpException);
       const { message } = error as HttpException;
@@ -431,8 +654,8 @@ describe('GroupService membership requests', () => {
 
     const { svc } = makeService({ getGroupMembershipRequests });
 
-    await expect(svc.getGroupMembershipRequests('s1', 'g1')).resolves.toEqual(requests);
-    expect(getGroupMembershipRequests).toHaveBeenCalledWith('g1');
+    await expect(svc.getGroupMembershipRequests('s1', G1)).resolves.toEqual(requests);
+    expect(getGroupMembershipRequests).toHaveBeenCalledWith(G1);
   });
 
   it.each([['approveGroupMembershipRequests' as const], ['rejectGroupMembershipRequests' as const]])(
@@ -443,8 +666,8 @@ describe('GroupService membership requests', () => {
 
       const { svc } = makeService({ [method]: engineFn });
 
-      await expect(svc[method]('s1', 'g1', ['628111@c.us'])).resolves.toEqual(results);
-      expect(engineFn).toHaveBeenCalledWith('g1', ['628111@c.us']);
+      await expect(svc[method]('s1', G1, ['628111@c.us'])).resolves.toEqual(results);
+      expect(engineFn).toHaveBeenCalledWith(G1, ['628111@c.us']);
     },
   );
 
@@ -453,8 +676,8 @@ describe('GroupService membership requests', () => {
 
     const { svc } = makeService({ approveGroupMembershipRequests });
 
-    await expect(svc.approveGroupMembershipRequests('s1', 'g1')).resolves.toEqual([]);
-    expect(approveGroupMembershipRequests).toHaveBeenCalledWith('g1', undefined);
+    await expect(svc.approveGroupMembershipRequests('s1', G1)).resolves.toEqual([]);
+    expect(approveGroupMembershipRequests).toHaveBeenCalledWith(G1, undefined);
   });
 
   it('does NOT draw on the cold-reachout budget — the requesters asked for the contact', async () => {
@@ -464,14 +687,14 @@ describe('GroupService membership requests', () => {
     const { svc } = makeService({ approveGroupMembershipRequests }, {
       assertReachoutAllowed,
     } as unknown as SendPacingService);
-    await svc.approveGroupMembershipRequests('s1', 'g1', ['628111@c.us']);
+    await svc.approveGroupMembershipRequests('s1', G1, ['628111@c.us']);
 
     expect(assertReachoutAllowed).not.toHaveBeenCalled();
   });
 
   it('throws 400 when the session is not started', () => {
     const svc = new GroupService(new EngineRegistry(), inertPacing());
-    expect(() => svc.getGroupMembershipRequests('s1', 'g1')).toThrow(BadRequestException);
+    expect(() => svc.getGroupMembershipRequests('s1', G1)).toThrow(BadRequestException);
   });
 });
 
@@ -601,4 +824,78 @@ describe('GroupService participant id validation (#1220)', () => {
       expect(engineOp).toHaveBeenCalledWith(GROUP, undefined);
     },
   );
+});
+
+describe('GroupService: one engine read per walk of the group list', () => {
+  const LIST = Array.from({ length: 1500 }, (_, i) => ({ id: `${1000 + i}@g.us`, name: `g${i}` }));
+  const MEMBER = '628111111111@c.us';
+
+  const setup = () => {
+    const done = () => jest.fn().mockResolvedValue(undefined);
+    const engine = {
+      getGroups: jest.fn().mockResolvedValue(LIST),
+      createGroup: done(),
+      addParticipants: jest.fn().mockResolvedValue([]),
+      removeParticipants: done(),
+      promoteParticipants: done(),
+      demoteParticipants: done(),
+      approveGroupMembershipRequests: jest.fn().mockResolvedValue([]),
+      setGroupSubject: done(),
+      leaveGroup: done(),
+      joinGroupViaInviteCode: done(),
+    };
+    const engines = new EngineRegistry();
+    engines.set('s1', engine as unknown as IWhatsAppEngine);
+    return { svc: new GroupService(engines, inertPacing()), engine, engines };
+  };
+
+  it('reads once for the pages of one walk, and afresh for the first page of the next', async () => {
+    const { svc, engine } = setup();
+
+    await svc.getGroups('s1', { offset: 0 });
+    await expect(svc.getGroups('s1', { offset: 1000 })).resolves.toHaveLength(500);
+    await svc.getGroups('s1', { offset: 0 });
+
+    expect(engine.getGroups).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares the read with the REST route, which pages through the same registry memo', async () => {
+    const { svc, engine, engines } = setup();
+
+    await engines.groupListings.read('s1', 0, () => Promise.resolve([]));
+    await expect(svc.getGroups('s1', { offset: 1000 })).resolves.toEqual([]);
+
+    expect(engine.getGroups).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (svc: GroupService) => Promise<unknown>]>([
+    ['createGroup', svc => svc.createGroup('s1', 'New group', [MEMBER])],
+    ['addParticipants', svc => svc.addParticipants('s1', G1, [MEMBER])],
+    ['removeParticipants', svc => svc.removeParticipants('s1', G1, [MEMBER])],
+    ['promoteParticipants', svc => svc.promoteParticipants('s1', G1, [MEMBER])],
+    ['demoteParticipants', svc => svc.demoteParticipants('s1', G1, [MEMBER])],
+    ['approveGroupMembershipRequests', svc => svc.approveGroupMembershipRequests('s1', G1, [MEMBER])],
+    ['setGroupSubject', svc => svc.setGroupSubject('s1', G1, 'Renamed')],
+    ['leaveGroup', svc => svc.leaveGroup('s1', G1)],
+    ['joinGroupViaInviteCode', svc => svc.joinGroupViaInviteCode('s1', 'AbCdEf123456')],
+  ])('reads afresh for a later page after %s, which may change the list', async (_name, write) => {
+    const { svc, engine } = setup();
+
+    await svc.getGroups('s1', { offset: 0 });
+    await write(svc);
+    await svc.getGroups('s1', { offset: 1000 });
+
+    expect(engine.getGroups).toHaveBeenCalledTimes(2);
+  });
+
+  it('reads afresh after a write that failed, whose outcome may be unknown', async () => {
+    const { svc, engine } = setup();
+    engine.leaveGroup.mockRejectedValue(new EngineTransportError('connection lost'));
+
+    await svc.getGroups('s1', { offset: 0 });
+    await expect(svc.leaveGroup('s1', G1)).rejects.toThrow('connection lost');
+    await svc.getGroups('s1', { offset: 1000 });
+
+    expect(engine.getGroups).toHaveBeenCalledTimes(2);
+  });
 });

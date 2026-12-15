@@ -31,6 +31,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { writeFileAtomic } = require('./atomic-write');
 
 const DEFAULT_WWJS = path.join(__dirname, '..', 'node_modules', 'whatsapp-web.js');
 const GROUP_CHAT_PATH = path.join('src', 'structures', 'GroupChat.js');
@@ -163,7 +164,7 @@ function applyParticipantArityPatches(wwjsDir = DEFAULT_WWJS) {
     }
     if (finds.every((count) => count === 1) && replaces.every((count) => count === 0)) {
       for (const edit of group.edits) {
-        source = source.replace(edit.find, edit.replace);
+        source = source.replace(edit.find, () => edit.replace);
       }
       applied.push(group.name);
       continue;
@@ -176,7 +177,7 @@ function applyParticipantArityPatches(wwjsDir = DEFAULT_WWJS) {
   }
 
   if (applied.length) {
-    fs.writeFileSync(groupChatFile, source);
+    writeFileAtomic(groupChatFile, source);
   }
   return { applied, skipped };
 }

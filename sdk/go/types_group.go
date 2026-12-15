@@ -110,8 +110,9 @@ type JoinGroupResponse struct {
 	GroupID string `json:"groupId"`
 }
 
-// GroupSettings is the announce / locked / ephemeral-timer state of a group —
-// the response of GetGroupSettings and the patch body of UpdateGroupSettings.
+// GroupSettings is the announce / locked / ephemeral-timer / member-add-mode
+// state of a group — the response of GetGroupSettings and the patch body of
+// UpdateGroupSettings.
 // Every field is a pointer: the engine may omit any of them on reads, and on
 // updates unset fields are omitted from the body so only the provided settings
 // are touched. At least one field must be set for an update — the server
@@ -150,4 +151,24 @@ type SetGroupPictureRequest struct {
 // GroupPictureResponse carries the group's picture URL, empty when it has none.
 type GroupPictureResponse struct {
 	URL string `json:"url"`
+}
+
+// ParticipantsRequest is the request body for adding, removing, promoting, or demoting group participants.
+type ParticipantsRequest struct {
+	Participants []string `json:"participants"`
+}
+
+// GroupSubjectRequest is the request body for updating a group's subject.
+type GroupSubjectRequest struct {
+	Subject string `json:"subject"`
+}
+
+// GroupDescriptionRequest is the request body for updating a group's description.
+type GroupDescriptionRequest struct {
+	Description string `json:"description"`
+}
+
+// GroupMemberLabelRequest is the request body for setting this account's label in a group.
+type GroupMemberLabelRequest struct {
+	Label string `json:"label"`
 }

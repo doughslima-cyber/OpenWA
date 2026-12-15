@@ -4,7 +4,7 @@ jest.mock('fs', () => ({ __esModule: true, ...jest.requireActual<typeof import('
 
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { Repository, type QueryDeepPartialEntity } from 'typeorm';
+import { DataSource, Repository, type QueryDeepPartialEntity } from 'typeorm';
 import {
   BadRequestException,
   UnauthorizedException,
@@ -19,6 +19,9 @@ import { ApiKeyUsageTracker } from './api-key-usage-tracker.service';
 import { getRequestActor, runWithRequestId } from '../../common/services/request-context';
 import { ActiveKeyIndex } from './active-key-index';
 import { ApiKey, ApiKeyRole } from './entities/api-key.entity';
+import { BrowserSession } from './entities/browser-session.entity';
+import { ApiKeyCapability } from './api-key-permissions';
+import { ALLOWED_CHATS_MAX, ALLOWED_IPS_MAX, ALLOWED_SESSIONS_MAX } from './dto';
 
 // Helpers
 const hashKey = (key: string) => createHash('sha256').update(key).digest('hex');
@@ -33,6 +36,7 @@ function createMockApiKey(overrides: Partial<ApiKey> = {}): ApiKey {
     allowedIps: null,
     allowedSessions: null,
     allowedChats: null,
+    deniedPermissions: null,
     isActive: true,
     expiresAt: null,
     lastUsedAt: null,
@@ -97,11 +101,18 @@ describe('bannerKeyLine (startup banner key masking)', () => {
   });
 
   it('masks the key on subsequent boots — the full secret is never re-logged', () => {
-    const line = bannerKeyLine(FULL, false);
+    const line = bannerKeyLine(FULL, false, FULL.slice(0, 12));
     expect(line).not.toContain('0123456789abcdef'); // the secret tail must not appear
     expect(line.startsWith('owa_k1_0')).toBe(true); // a short fingerprint is fine
-    expect(line).toMatch(/data\/\.api-key/); // points the operator to the real source
+    expect(line).toMatch(/data[\\/]\.api-key/); // points the operator to the real source
     expect(line).not.toContain('dashboard'); // the dashboard only ever shows a key's prefix
+  });
+
+  // The tag is only known to be a tag when the stored row says the key was generated.
+  it('prints no fingerprint unless the stored prefix says the key was generated', () => {
+    for (const stored of [undefined, null, '', '(master key)', 'Acme-Prod-Ga']) {
+      expect(bannerKeyLine(FULL, false, stored)).toMatch(/^\(full key in .*\.api-key\)$/);
+    }
   });
 
   it('names the bootstrap key file BOOTSTRAP_KEY_FILE points at', () => {
@@ -115,8 +126,24 @@ describe('bannerKeyLine (startup banner key masking)', () => {
     }
   });
 
-  it('passes a placeholder through unchanged', () => {
-    expect(bannerKeyLine('(check dashboard for keys)', false)).toBe('(check dashboard for keys)');
+  it('points at the dashboard when there is no key to name', () => {
+    expect(bannerKeyLine(null, false)).toBe('(check dashboard for keys)');
+  });
+
+  // A key is told from the placeholder by where it came from, not by how it starts: an API_MASTER_KEY may begin
+  // with any character, an opening parenthesis and the placeholder's own words included.
+  it('never takes a key for the placeholder by its first character', () => {
+    for (const key of ['(Acme-Prod-Gateway-Master-2026-Q4!', '(check dashboard for keys)']) {
+      expect(bannerKeyLine(key, false)).toMatch(/^\(full key in .*\.api-key\)$/);
+    }
+  });
+
+  // An API_MASTER_KEY is taken verbatim, so its first characters are part of the secret, not a fixed tag.
+  it('prints no part of an operator-chosen key on later boots', () => {
+    const master = 'Acme-Prod-Gateway-Master-2026-Q4!';
+    const line = bannerKeyLine(master, false);
+    expect(line).not.toContain(master.slice(0, 4));
+    expect(line).toMatch(/^\(full key in .*\.api-key\)$/);
   });
 });
 
@@ -246,14 +273,15 @@ describe('AuthService', () => {
   }
 
   /** JS mirror of the guard's "usable admin" row predicate (the SQL definition lives in the
-   * service): an active, unexpired ADMIN key with no session OR chat scope. */
+   * service): an active, unexpired ADMIN key with no session, chat OR capability scope. */
   function isUsableAdminRow(key: ApiKey): boolean {
     return (
       key.role === ApiKeyRole.ADMIN &&
       key.isActive &&
       (!key.expiresAt || key.expiresAt.getTime() > Date.now()) &&
       (!key.allowedSessions || key.allowedSessions.length === 0) &&
-      (!key.allowedChats || key.allowedChats.length === 0)
+      (!key.allowedChats || key.allowedChats.length === 0) &&
+      (!key.deniedPermissions || key.deniedPermissions.length === 0)
     );
   }
 
@@ -289,6 +317,22 @@ describe('AuthService', () => {
       await service.createApiKey({ name: 'Admin Key', role: ApiKeyRole.ADMIN });
 
       expect(repository.create).toHaveBeenCalledWith(expect.objectContaining({ role: ApiKeyRole.ADMIN }));
+    });
+
+    it('stores the blocked-capability list normalized, and NULL when nothing known was named', async () => {
+      (repository.create as jest.Mock).mockImplementation((dto: Partial<ApiKey>) => ({ ...dto, id: 'uuid-new' }));
+      (repository.save as jest.Mock).mockImplementation((key: ApiKey) => Promise.resolve(key));
+
+      await service.createApiKey({
+        name: 'no reads',
+        deniedPermissions: [ApiKeyCapability.MESSAGES_READ, ApiKeyCapability.MESSAGES_READ],
+      });
+      expect(repository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ deniedPermissions: [ApiKeyCapability.MESSAGES_READ] }),
+      );
+
+      await service.createApiKey({ name: 'unblocked' });
+      expect(repository.create).toHaveBeenLastCalledWith(expect.objectContaining({ deniedPermissions: null }));
     });
 
     it('should store the SHA-256 hash, not the raw key', async () => {
@@ -374,6 +418,21 @@ describe('AuthService', () => {
       setupKeys([createMockApiKey({ id: 'uuid-1', role: ApiKeyRole.OPERATOR })]);
 
       await service.update('uuid-1', { role: ApiKeyRole.ADMIN });
+
+      expect(evictApiKey).toHaveBeenCalledWith('uuid-1', 'authorization_changed');
+    });
+
+    // The stored name blocked every capability; the list set again blocks one.
+    it('evicts active WebSocket sockets when a blocked name this release does not know is set again', async () => {
+      const evictApiKey = jest.fn();
+      jest
+        .spyOn((service as unknown as { moduleRef: { get: (...a: unknown[]) => unknown } }).moduleRef, 'get')
+        .mockReturnValue({ evictApiKey });
+      setupKeys([
+        createMockApiKey({ id: 'uuid-1', deniedPermissions: [ApiKeyCapability.MESSAGES_READ, 'future:cap' as never] }),
+      ]);
+
+      await service.update('uuid-1', { deniedPermissions: [ApiKeyCapability.MESSAGES_READ] });
 
       expect(evictApiKey).toHaveBeenCalledWith('uuid-1', 'authorization_changed');
     });
@@ -679,6 +738,10 @@ describe('AuthService', () => {
     // @ChatScoped, so the guard refuses it), so it must not count as a usable admin either.
     const chatScopedAdmin = (id: string) =>
       createMockApiKey({ id, role: ApiKeyRole.ADMIN, allowedChats: ['123@g.us'] });
+    // A capability-scoped admin is fenced out of key management too (those routes carry no
+    // capability tag), so it must not count as a usable admin either.
+    const permissionScopedAdmin = (id: string) =>
+      createMockApiKey({ id, role: ApiKeyRole.ADMIN, deniedPermissions: [ApiKeyCapability.MESSAGES_SEND] });
 
     it('rejects deleting the last unscoped admin even while a session-scoped admin survives', async () => {
       setupKeys([unscopedAdmin('admin-a'), scopedAdmin('admin-scoped')]);
@@ -745,6 +808,35 @@ describe('AuthService', () => {
 
       await expect(service.update('admin-a', { allowedChats: ['123@g.us'] })).rejects.toThrow(/last active admin/i);
       expect(committedWrites).toHaveLength(0); // the refused write never landed
+    });
+
+    it('the guard SQL excludes a capability-scoped key', async () => {
+      setupKeys([unscopedAdmin('admin-a'), permissionScopedAdmin('admin-perm')]);
+
+      await expect(service.update('admin-a', { role: ApiKeyRole.OPERATOR })).rejects.toThrow(/last active admin/i);
+      expect(lastAdminFragments.join(' ')).toContain('deniedPermissions');
+    });
+
+    it('rejects scoping the last unscoped admin to capabilities — the same capability-stripping', async () => {
+      setupKeys([unscopedAdmin('admin-a'), permissionScopedAdmin('admin-perm')]);
+
+      await expect(service.update('admin-a', { deniedPermissions: [ApiKeyCapability.MESSAGES_READ] })).rejects.toThrow(
+        /last active admin/i,
+      );
+      expect(committedWrites).toHaveLength(0); // the refused write never landed
+    });
+
+    it('treats an empty blocked-capability write as nothing blocked — not capability-stripping', async () => {
+      setupKeys([unscopedAdmin('admin-a')]);
+
+      await expect(service.update('admin-a', { deniedPermissions: [] })).resolves.toBeDefined();
+    });
+
+    it('lets a capability-scoped admin be deleted — it never counted toward the invariant', async () => {
+      setupKeys([unscopedAdmin('admin-a'), permissionScopedAdmin('admin-perm')]);
+
+      await expect(service.delete('admin-perm')).resolves.toBeUndefined();
+      await expect(service.findOne('admin-a')).resolves.toBeDefined();
     });
 
     it('lets a chat-scoped admin be deleted — it never counted toward the invariant', async () => {
@@ -1172,6 +1264,75 @@ describe('AuthService', () => {
       expect(bannerText()).toContain('(check dashboard for keys)');
     });
 
+    // A list stored before its limit keeps working; nothing else would tell the operator which key holds one.
+    it('names at startup each active key holding a list longer than a create or update takes', async () => {
+      const warn = jest
+        .spyOn((service as unknown as { logger: { warn: (...args: unknown[]) => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+      const list = (length: number) => Array.from({ length }, (_, index) => `e${index}`);
+      (repository.find as jest.Mock).mockResolvedValue([
+        createMockApiKey({
+          id: 'over',
+          name: 'crm-bot',
+          allowedIps: list(ALLOWED_IPS_MAX + 1),
+          allowedSessions: list(ALLOWED_SESSIONS_MAX + 2),
+          allowedChats: list(ALLOWED_CHATS_MAX),
+        }),
+        createMockApiKey({ id: 'within', allowedChats: list(ALLOWED_CHATS_MAX), allowedSessions: null }),
+      ]);
+
+      await service.onApplicationBootstrap();
+
+      expect(repository.find).toHaveBeenCalledWith(expect.objectContaining({ where: { isActive: true } }));
+      expect(warn.mock.calls.map(([, context]) => context)).toEqual([
+        expect.objectContaining({ keyId: 'over', field: 'allowedIps', entries: ALLOWED_IPS_MAX + 1 }),
+        expect.objectContaining({ keyId: 'over', field: 'allowedSessions', entries: ALLOWED_SESSIONS_MAX + 2 }),
+      ]);
+      // The key list in the dashboard shows names, not ids.
+      expect(warn.mock.calls.map(([message]) => message)).toEqual([
+        expect.stringContaining('"crm-bot"'),
+        expect.stringContaining('"crm-bot"'),
+      ]);
+    });
+
+    it('starts though it cannot read the keys to check their lists, and says so', async () => {
+      const warn = jest
+        .spyOn((service as unknown as { logger: { warn: (...args: unknown[]) => void } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+      (repository.find as jest.Mock).mockRejectedValue(new Error('connection lost'));
+
+      await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ error: 'connection lost', action: 'api_key_list_check_failed' }),
+      );
+    });
+
+    // /api/docs answers 404 whenever Swagger is off, which is the default under NODE_ENV=production.
+    it.each([
+      ['off by default in production', { NODE_ENV: 'production' }, false],
+      ['on in production when enabled', { NODE_ENV: 'production', ENABLE_SWAGGER: 'true' }, true],
+      ['on by default outside production', { NODE_ENV: 'development' }, true],
+      ['off outside production when disabled', { NODE_ENV: 'development', ENABLE_SWAGGER: 'false' }, false],
+    ])('boot prints the API docs URL only when it is served: %s', async (_label, env, served) => {
+      const saved = { NODE_ENV: process.env.NODE_ENV, ENABLE_SWAGGER: process.env.ENABLE_SWAGGER };
+      delete process.env.ENABLE_SWAGGER;
+      Object.assign(process.env, env);
+      try {
+        (repository.count as jest.Mock).mockResolvedValue(1);
+
+        await service.onModuleInit();
+
+        expect(bannerText()).toContain('Dashboard:');
+        expect(bannerText().includes('/api/docs')).toBe(served);
+      } finally {
+        for (const [name, value] of Object.entries(saved)) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
+    });
+
     it('boot keeps a live bootstrap key: file untouched, banner shows the masked fingerprint', async () => {
       (repository.count as jest.Mock).mockResolvedValue(1);
       existsSpy.mockReturnValue(true);
@@ -1181,7 +1342,82 @@ describe('AuthService', () => {
       await service.onModuleInit();
 
       expect(unlinkSpy).not.toHaveBeenCalled();
-      expect(bannerText()).toMatch(/\(full key in \S*data\/\.api-key\)/);
+      expect(bannerText()).toMatch(/\(full key in \S*data[\\/]\.api-key\)/);
+    });
+
+    it('seeds a default admin key and the written key successfully authenticates against the persisted hash', async () => {
+      const savedEnv = {
+        API_MASTER_KEY: process.env.API_MASTER_KEY,
+        ALLOW_DEV_API_KEY: process.env.ALLOW_DEV_API_KEY,
+        BOOTSTRAP_KEY_FILE: process.env.BOOTSTRAP_KEY_FILE,
+      };
+      delete process.env.API_MASTER_KEY;
+      delete process.env.ALLOW_DEV_API_KEY;
+      process.env.BOOTSTRAP_KEY_FILE = '/isolated/virtual/path/.api-key';
+
+      const chmodSpy = jest.spyOn(fs, 'chmodSync').mockImplementation(() => undefined);
+      let capturedWrittenKey = '';
+      const writeSpy = jest.spyOn(fs, 'writeFileSync').mockImplementation((_file, data) => {
+        if (typeof data === 'string') {
+          capturedWrittenKey = data;
+        } else if (Buffer.isBuffer(data)) {
+          capturedWrittenKey = data.toString('utf-8');
+        }
+        return undefined;
+      });
+
+      let persistedEntity: ApiKey | undefined;
+      (repository.count as jest.Mock).mockResolvedValue(0);
+      (repository.create as jest.Mock).mockImplementation((dto: Partial<ApiKey>) => {
+        return createMockApiKey({
+          name: dto.name,
+          keyHash: dto.keyHash,
+          keyPrefix: dto.keyPrefix,
+          role: dto.role,
+          isActive: true,
+        });
+      });
+      (repository.save as jest.Mock).mockImplementation((entity: ApiKey) => {
+        persistedEntity = entity;
+        return Promise.resolve(entity);
+      });
+
+      try {
+        await service.onModuleInit();
+
+        expect(keyIndex.refreshSoon).toHaveBeenCalled();
+        expect(writeSpy).toHaveBeenCalledWith(
+          '/isolated/virtual/path/.api-key',
+          expect.stringMatching(/^owa_k1_[a-f0-9]{64}$/),
+          expect.objectContaining({ mode: 0o600 }),
+        );
+        expect(capturedWrittenKey).toMatch(/^owa_k1_[a-f0-9]{64}$/);
+        expect(bannerText()).toContain('API Key (newly created)');
+
+        (repository.findOne as jest.Mock).mockImplementation((options?: { where?: { keyHash?: string } }) => {
+          if (persistedEntity && options?.where?.keyHash === persistedEntity.keyHash) {
+            return Promise.resolve(persistedEntity);
+          }
+          return Promise.resolve(null);
+        });
+
+        const validated = await service.validateApiKey(capturedWrittenKey);
+        expect(validated).toBeDefined();
+        expect(validated.role).toBe(ApiKeyRole.ADMIN);
+        expect(validated.name).toBe('Default Admin Key');
+
+        // Negative check: a mismatched hash fails validation with Invalid API key (401)
+        expect(persistedEntity).toBeDefined();
+        persistedEntity!.keyHash = 'tampered-or-wrong-hash';
+        await expect(service.validateApiKey(capturedWrittenKey)).rejects.toThrow('Invalid API key');
+      } finally {
+        for (const [key, val] of Object.entries(savedEnv)) {
+          if (val === undefined) delete process.env[key];
+          else process.env[key] = val;
+        }
+        chmodSpy.mockRestore();
+        writeSpy.mockRestore();
+      }
     });
   });
 
@@ -1289,5 +1525,92 @@ describe('AuthService', () => {
       const queried = await queriedHash('owa_raw_key');
       expect(queried).toBe(createHash('sha256').update('owa_raw_key').digest('hex'));
     });
+  });
+});
+
+// SQLite serves every caller on one connection: a write another request makes while an implicit save
+// transaction is open becomes part of it, and the rollback of a failed insert would discard it too.
+describe('AuthService key inserts beside other writes on one SQLite connection', () => {
+  let ds: DataSource;
+  let service: AuthService;
+  /** Waits for the write the failing insert let through, and reports whether it is on disk. */
+  let besideWriteKept: () => Promise<boolean>;
+
+  beforeEach(async () => {
+    ds = await new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [ApiKey, BrowserSession],
+      synchronize: true,
+    }).initialize();
+    const sessions = ds.getRepository(BrowserSession);
+    const { identifiers } = await sessions.insert({ tokenHash: 't1', apiKeyId: 'k1', expiresAt: new Date() });
+    const id = (identifiers[0] as { id: string }).id;
+    let beside = Promise.resolve();
+    ds.subscribers.push({
+      listenTo: () => ApiKey,
+      beforeInsert: () => {
+        beside = (async () => {
+          await sessions.update(id, { revokedAt: new Date() });
+        })();
+        throw new Error('abort key insert');
+      },
+    });
+    besideWriteKept = async () => {
+      await beside;
+      return (await sessions.findOneByOrFail({ id })).revokedAt !== null;
+    };
+    service = new AuthService(ds.getRepository(ApiKey), {} as never, {} as never);
+  });
+
+  afterEach(async () => {
+    await ds.destroy();
+  });
+
+  it('does not roll back a concurrent write when creating a key fails', async () => {
+    await expect(service.createApiKey({ name: 'ops' })).rejects.toThrow('abort key insert');
+    expect(await besideWriteKept()).toBe(true);
+  });
+
+  it('does not roll back a concurrent write when seeding the first key fails', async () => {
+    await expect(service.onModuleInit()).rejects.toThrow('abort key insert');
+    expect(await besideWriteKept()).toBe(true);
+  });
+});
+
+describe('AuthService.update keyIndex immediate eviction', () => {
+  let ds: DataSource;
+
+  beforeEach(async () => {
+    ds = await new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [ApiKey, BrowserSession],
+      synchronize: true,
+    }).initialize();
+  });
+
+  afterEach(async () => {
+    await ds.destroy();
+  });
+
+  it('passes evictApiKeyId on authorization changes and omits it on rename-only updates', async () => {
+    const keyIndex = { invalidate: jest.fn(), refreshSoon: jest.fn() };
+    const auth = new AuthService(
+      ds.getRepository(ApiKey),
+      { forget: jest.fn() } as never,
+      { get: jest.fn() } as never,
+      keyIndex as never,
+    );
+    await auth.createApiKey({ name: 'Admin 1', role: ApiKeyRole.ADMIN });
+    const { apiKey } = await auth.createApiKey({ name: 'Op 1', role: ApiKeyRole.OPERATOR });
+    keyIndex.invalidate.mockClear();
+
+    await auth.update(apiKey.id, { name: 'Op Renamed' });
+    expect(keyIndex.invalidate).toHaveBeenCalledWith({ reason: 'api_key' });
+
+    keyIndex.invalidate.mockClear();
+    await auth.update(apiKey.id, { allowedIps: ['10.0.0.1'] });
+    expect(keyIndex.invalidate).toHaveBeenCalledWith({ reason: 'api_key', evictApiKeyId: apiKey.id });
   });
 });

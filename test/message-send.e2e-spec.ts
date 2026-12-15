@@ -1,6 +1,3 @@
-// archiver v8 is ESM-only (pulled in transitively via @Global StorageModule); stub for ts-jest CJS.
-jest.mock('archiver', () => ({ TarArchive: jest.fn() }));
-
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
 import { getRepositoryToken } from '@nestjs/typeorm';
@@ -12,8 +9,15 @@ import { applyGlobalValidation } from './../src/config/app-validation';
 import { AuthService } from './../src/modules/auth/auth.service';
 import { ApiKeyRole } from './../src/modules/auth/entities/api-key.entity';
 import { Session } from './../src/modules/session/entities/session.entity';
+import { SessionOwnershipService } from './../src/modules/session/session-ownership.service';
 import { EngineRegistry } from './../src/engine/engine-registry.service';
-import type { IWhatsAppEngine, MessageResult } from './../src/engine/interfaces/whatsapp-engine.interface';
+import type {
+  AlbumProgress,
+  IWhatsAppEngine,
+  MessageResult,
+} from './../src/engine/interfaces/whatsapp-engine.interface';
+import { markNothingSent } from './../src/common/errors/engine-not-sent.error';
+import { EngineNotSupportedError } from './../src/common/errors/engine-not-supported.error';
 
 /**
  * The send-* endpoints had no runtime exercise at all: the OpenAPI snapshot pins their route shape
@@ -51,6 +55,13 @@ describe('Message send endpoints (e2e)', () => {
     sendPollMessage: jest.fn().mockResolvedValue(result),
     replyToMessage: jest.fn().mockResolvedValue(result),
     forwardMessage: jest.fn().mockResolvedValue(result),
+    sendAlbumMessage: jest.fn(async (_chatId: string, media: unknown[], progress: AlbumProgress) => {
+      for (const index of media.keys()) {
+        await progress.beforeTile(index, 'wamid.e2e-album');
+        await progress.tileSent(index, { id: `wamid.e2e-photo-${index}`, timestamp: result.timestamp });
+      }
+      return { albumId: 'wamid.e2e-album' };
+    }),
   };
 
   const post = (verb: string, body: object, session: string = sessionId) =>
@@ -94,6 +105,7 @@ describe('Message send endpoints (e2e)', () => {
     sessionId = (await sessionRepo.save(sessionRepo.create({ name: `e2e-send-${Date.now()}` }))).id;
 
     app.get(EngineRegistry).set(sessionId, engine as unknown as IWhatsAppEngine);
+    expect(await app.get(SessionOwnershipService).claim(sessionId)).toBe(true);
     operatorKey = (await app.get(AuthService).createApiKey({ name: 'e2e-send', role: ApiKeyRole.OPERATOR })).rawKey;
 
     // A real template row via the real route, so send-template exercises resolution and rendering
@@ -114,11 +126,7 @@ describe('Message send endpoints (e2e)', () => {
 
   afterAll(async () => {
     process.env.SIMULATE_TYPING = prevSimulateTyping;
-    try {
-      await app?.close();
-    } catch {
-      /* ignore teardown-only multi-datasource quirk */
-    }
+    await app?.close();
   });
 
   beforeEach(() => jest.clearAllMocks());
@@ -129,6 +137,23 @@ describe('Message send endpoints (e2e)', () => {
     expect(res.body).toEqual({ messageId: result.id, timestamp: result.timestamp });
     expect(engine.sendTextMessage).toHaveBeenCalledTimes(1);
     expect(engine.sendTextMessage).toHaveBeenCalledWith('628123@c.us', 'hello from e2e');
+  });
+
+  // Implicit conversion used to rewrite these into their string forms, so the engine was called with
+  // '[object Object]' or 'true' and the customer received that as the message.
+  it.each([[{ order: 42 }], [true]])('send-text refuses a text of %j and never reaches the engine', async text => {
+    await post('send-text', { chatId: '628123@c.us', text }).expect(400);
+    await post('send-text', { chatId: text, text: 'hello' }).expect(400);
+
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
+  });
+
+  // A number keeps the conversion every release has had: no-code clients post a value held as a number,
+  // and the engine receives its decimal string.
+  it('send-text still reads a numeric text as its decimal string', async () => {
+    await post('send-text', { chatId: '628123@c.us', text: 5 }).expect(201);
+
+    expect(engine.sendTextMessage).toHaveBeenCalledWith('628123@c.us', '5');
   });
 
   it('send-image returns 201 and hands the base64 payload to the engine', async () => {
@@ -145,6 +170,48 @@ describe('Message send endpoints (e2e)', () => {
       '628123@c.us',
       expect.objectContaining({ data: base64, mimetype: 'image/gif', caption: 'a gif' }),
     );
+  });
+
+  it('send-album returns 201 with one message per photo', async () => {
+    const base64 = Buffer.from('GIF89a').toString('base64');
+    const res = await post('send-album', {
+      chatId: '628123@c.us',
+      items: [
+        { base64, mimetype: 'image/gif', caption: 'one' },
+        { base64, mimetype: 'image/gif' },
+      ],
+    }).expect(201);
+
+    expect(res.body).toEqual({
+      albumId: 'wamid.e2e-album',
+      messages: [0, 1].map(n => ({ messageId: `wamid.e2e-photo-${n}`, timestamp: result.timestamp })),
+    });
+    expect(engine.sendAlbumMessage).toHaveBeenCalledWith(
+      '628123@c.us',
+      [
+        expect.objectContaining({ data: base64, mimetype: 'image/gif', caption: 'one' }),
+        expect.objectContaining({ data: base64, mimetype: 'image/gif' }),
+      ],
+      expect.anything(),
+    );
+  });
+
+  it('send-album refuses a single photo with a 400', async () => {
+    const base64 = Buffer.from('GIF89a').toString('base64');
+    await post('send-album', { chatId: '628123@c.us', items: [{ base64, mimetype: 'image/gif' }] }).expect(400);
+  });
+
+  it('send-album on an engine without albums is a 501', async () => {
+    engine.sendAlbumMessage.mockRejectedValueOnce(markNothingSent(new EngineNotSupportedError('sendAlbumMessage')));
+    const base64 = Buffer.from('GIF89a').toString('base64');
+
+    await post('send-album', {
+      chatId: '628123@c.us',
+      items: [
+        { base64, mimetype: 'image/gif' },
+        { base64, mimetype: 'image/gif' },
+      ],
+    }).expect(501);
   });
 
   it('send-video returns 201 and invokes the engine', async () => {

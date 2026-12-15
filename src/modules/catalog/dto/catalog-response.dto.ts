@@ -71,7 +71,12 @@ export class ProductDto {
   @ApiProperty({ description: 'Product link, empty when the engine reports none.', example: 'https://wa.me/p/123/628' })
   url!: string;
 
-  @ApiProperty({ description: 'Whether the engine reports the product as in stock.', example: true })
+  @ApiProperty({
+    description:
+      'Whether the product is in stock. The Baileys engine reads no stock state from WhatsApp and reports true ' +
+      'for every product, a hidden one included.',
+    example: true,
+  })
   isAvailable!: boolean;
 
   @ApiPropertyOptional({ description: "The merchant's own SKU, when set.", example: 'SKU-001' })
@@ -103,8 +108,8 @@ export class PaginatedProductsDto {
 /**
  * What POST /messages/send-product answers.
  *
- * Deliberately NOT MessageResponseDto: this route returns the engine's MessageResult unmapped, so
- * the id field is `id`, whereas every route that goes through MessageService answers `messageId`.
+ * Deliberately NOT MessageResponseDto: this route answers the `id` and `timestamp` of the engine's
+ * MessageResult under their own names, whereas every route that goes through MessageService answers `messageId`.
  * Documenting it as `messageId` here would be a contract that the code does not honour.
  */
 export class ProductMessageResponseDto {

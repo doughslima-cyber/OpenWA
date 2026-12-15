@@ -2,14 +2,11 @@ import { Controller, Get, Post, Param, Body, Query } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { CatalogService } from './catalog.service';
 import { SendProductDto, ProductQueryDto } from './dto/send-product.dto';
-import { ChatScoped, RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, ChatScoped, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { CatalogDto, PaginatedProductsDto, ProductDto, ProductMessageResponseDto } from './dto/catalog-response.dto';
-import {
-  ENGINE_NOT_READY_409,
-  RECIPIENT_LOOKUP_503,
-  SESSION_NOT_STARTED_404,
-} from '../../common/openapi/engine-status-responses';
+import { ENGINE_NOT_READY_409, SEND_503, SESSION_NOT_STARTED_404 } from '../../common/openapi/engine-status-responses';
 
 /**
  * Every catalog read walks WhatsApp's business-catalog IQ, which the server simply leaves
@@ -28,6 +25,7 @@ const CATALOG_REFUSED_403 = 'WhatsApp refused the catalog query.';
 export class CatalogController {
   constructor(private readonly catalogService: CatalogService) {}
 
+  @Capability(ApiKeyCapability.CATALOG_READ)
   @Get('catalog')
   @ApiOperation({ summary: 'Get business catalog info (Baileys engine only)' })
   @ApiResponse({
@@ -47,6 +45,7 @@ export class CatalogController {
     return this.catalogService.getCatalog(sessionId);
   }
 
+  @Capability(ApiKeyCapability.CATALOG_READ)
   @Get('catalog/products')
   @ApiOperation({ summary: 'List catalog products (Baileys engine only)' })
   @ApiResponse({ status: 200, description: 'One page of catalog products', type: PaginatedProductsDto })
@@ -66,6 +65,7 @@ export class CatalogController {
     return this.catalogService.getProducts(sessionId, query.page, query.limit);
   }
 
+  @Capability(ApiKeyCapability.CATALOG_READ)
   @Get('catalog/products/:productId')
   @ApiOperation({ summary: 'Get a specific product (Baileys engine only)' })
   @ApiResponse({
@@ -86,6 +86,7 @@ export class CatalogController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.CATALOG_SEND, ApiKeyCapability.MESSAGES_SEND)
   @Post('messages/send-product')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Send a product message (Baileys engine only)' })
@@ -102,7 +103,7 @@ export class CatalogController {
   })
   @ApiResponse({ status: 403, description: CATALOG_REFUSED_403 })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
-  @ApiResponse({ status: 503, description: `${CATALOG_TIMEOUT_503} ${RECIPIENT_LOOKUP_503}` })
+  @ApiResponse({ status: 503, description: `${CATALOG_TIMEOUT_503} ${SEND_503}` })
   async sendProduct(@Param('sessionId') sessionId: string, @Body() dto: SendProductDto) {
     return this.catalogService.sendProduct(sessionId, dto.chatId, dto.productId, dto.body);
   }

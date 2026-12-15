@@ -2,11 +2,27 @@
 # Smart Orchestration with Profiles
 
 services:
-  # ===== CORE: Docker Socket Proxy (sole container with /var/run/docker.sock access) =====
+  # ===== OPTIONAL: Docker Socket Proxy (sole container with /var/run/docker.sock access) =====
+  # Opt-in via `--profile docker-proxy` (and set DOCKER_HOST=tcp://docker-proxy:2375 in .env).
+  # Omitted from default `docker compose up` so deployments that do not use Dashboard > Infrastructure
+  # built-in datastore orchestration never expose a Docker API proxy to the application container.
   docker-proxy:
-    image: tecnativa/docker-socket-proxy:v0.5.0
+    # Pinned by release tag and digest: this container holds the Docker socket, so a re-pushed tag
+    # must not change what runs here.
+    image: tecnativa/docker-socket-proxy:3.4@sha256:176254e4ac5b6d95baa498748b832b7473708154724c5208fbb788efa38a5c28
     container_name: openwa-docker-proxy
+    profiles: ['docker-proxy']
     restart: unless-stopped
+    security_opt:
+      - 'no-new-privileges:true'
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
+    mem_limit: 128m
+    pids_limit: 64
     # Only on the isolated internal network, reachable solely by openwa-api (including any
     # plugin loaded into it), NOT the dashboard or any other peer. `internal: true` also denies the proxy
     # outbound access; it only needs the locally-mounted docker socket.
@@ -16,25 +32,19 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       # Minimal set that keeps DockerService (src/modules/docker/docker.service.ts) working:
-      # PING (health), INFO (getSystemInfo), CONTAINERS (list/inspect/create/start/stop),
+      # PING (health), CONTAINERS (list/inspect/create/start/stop),
       # IMAGES (pull), VOLUMES (createVolume). POST is the proxy's single all-or-nothing
       # method gate for non-GET requests (haproxy.cfg: `deny unless METH_GET || env(POST)`).
       # Two consequences of the pinned proxy config, accepted and documented in SECURITY.md:
       #  - its `DELETE` env flag is dead config (never read), so it is not set here; DELETE is
-      #    admitted to enabled paths as a side effect of POST — OpenWA itself never issues
+      #    admitted to enabled paths as a side effect of POST; OpenWA itself never issues
       #    deletes (profile teardown is stop-only, see DockerService.stopManagedService).
       #  - the proxy cannot scope container-create payloads, so a compromised API container
-      #    could create containers with host bind-mounts. If you don't use the built-in
-      #    datastore orchestration (Dashboard > Infrastructure built-in toggles), disable
-      #    this service entirely, e.g. via a docker-compose.override.yml:
-      #      services:
-      #        docker-proxy:
-      #          profiles: ['disabled']
-      #    DockerService then reports Docker unavailable and orchestration degrades gracefully.
+      #    could create containers with host bind-mounts. Leave the docker-proxy profile off
+      #    unless you actively use Dashboard > Infrastructure built-in datastore orchestration.
       CONTAINERS: 1
       IMAGES: 1
       VOLUMES: 1
-      INFO: 1
       PING: 1
       POST: 1
       # Everything else is denied by default (AUTH, SECRETS, NETWORKS, PLUGINS, SWARM, TASKS, SERVICES, CONFIGS, NODES, DISTRIBUTIONS)
@@ -49,11 +59,17 @@ services:
       dockerfile: Dockerfile
     container_name: openwa-api
     restart: unless-stopped
-    # Give the graceful drain room to complete before Docker SIGKILLs the container: the shutdown
-    # grace (SHUTDOWN_DELAY_MS, default 3s) plus the worst-case per-engine teardown bound (~10s) can
-    # exceed Docker's 10s default, which would otherwise kill Chromium mid-teardown and orphan a
-    # session profile. Tune down if you raise neither SHUTDOWN_DELAY_MS nor run many sessions.
-    stop_grace_period: 45s
+    # Give the ordered teardown room to finish before Docker SIGKILLs the container, which would cut
+    # Chromium, the usage flush and the database close short. Bounded stages in order: drain 3s
+    # (SHUTDOWN_DELAY_MS) + ingress reconciler 5s + engines 10s + kept message changes 1s + auto-start
+    # wait 5s + bulk batch drain 5s + maintenance prune/index waits 4s + storage fallback sync drain 1s
+    # + webhook drain 5s (WEBHOOK_SHUTDOWN_DRAIN_MS) + usage flush 5s + SQLite reader threads close 1s = 45s.
+    # An enabled plugin adds 10s. QUEUE_ENABLED and REDIS_ENABLED add 22s (worker close 10s, producer queue
+    # close 2s for each of two queues, four Redis quits 2s each): 77s worst case. The process force-exits 82s
+    # after the drain and 5s before this deadline. Raising SHUTDOWN_DELAY_MS or WEBHOOK_SHUTDOWN_DRAIN_MS
+    # moves that exit later by the same amount, so raise this by the same amount too. The session count does
+    # not add: engines stop in parallel.
+    stop_grace_period: 90s
     # App network for datastores + the isolated network to reach
     # docker-proxy (DOCKER_HOST). createService() in docker.service.ts attaches
     # orchestrated containers to the literal `openwa-network`, so its name is fixed.
@@ -79,7 +95,7 @@ services:
       - SETUID # gosu: drop to the openwa user
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,size=512m
     # Per-container PID ceiling (writes the cgroup pids.max). A fork-bomb guard, NOT an allocation —
     # the kernel only rejects new forks once the count is reached, so a higher limit is free for
     # light containers. The old default (512, from the #243 hardening pass) was picked without
@@ -149,12 +165,14 @@ services:
       - PUPPETEER_HEADLESS=${PUPPETEER_HEADLESS:-}
       - PUPPETEER_ARGS=${PUPPETEER_ARGS:-}
       - PUPPETEER_PROTOCOL_TIMEOUT_MS=${PUPPETEER_PROTOCOL_TIMEOUT_MS:-}
-      # Optional WhatsApp Web version override. DEFAULT (empty, "latest", or "auto"): OpenWA auto-resolves a
-      # settled build from the third-party wppconnect-team/wa-version registry and pins its remote HTML
-      # (fetched into the web.whatsapp.com origin without an integrity check). Set "off" to disable pinning
-      # and use the first-party build served by WhatsApp, or an exact version to pin a specific build.
+      # Optional WhatsApp Web version pin. DEFAULT (empty or "off"): OpenWA uses the native first-party
+      # build served by WhatsApp with zero remote HTML fetches. Setting an exact build requires
+      # WWEBJS_WEB_VERSION_SHA256 (64-char hex, verified on fetch and cache hit) or explicit
+      # WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=true. "auto"/"latest" also require ALLOW_UNVERIFIED=true.
       - WWEBJS_WEB_VERSION=${WWEBJS_WEB_VERSION:-}
       - WWEBJS_WEB_VERSION_REMOTE_PATH=${WWEBJS_WEB_VERSION_REMOTE_PATH:-}
+      - WWEBJS_WEB_VERSION_SHA256=${WWEBJS_WEB_VERSION_SHA256:-}
+      - WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED=${WWEBJS_WEB_VERSION_ALLOW_UNVERIFIED:-}
       # Raise whatsapp-web.js's first-boot init wait (default 30000ms) on slow boots — e.g. WSL2 or
       # low-resource hosts where the QR can time out before WA Web loads. Empty = default; see
       # docs/12-troubleshooting-faq.md. (Without this line the var in .env never reaches the container.)
@@ -177,6 +195,7 @@ services:
       - SESSION_LEASE_HEARTBEAT_MS=${SESSION_LEASE_HEARTBEAT_MS:-}
       - SESSION_TAKEOVER_SWEEP_MS=${SESSION_TAKEOVER_SWEEP_MS:-}
       - SESSION_PROXY_TIMEOUT_MS=${SESSION_PROXY_TIMEOUT_MS:-}
+      - SESSION_PROXY_SECRET=${SESSION_PROXY_SECRET:-}
       # Autoreply rules per session (0 = unlimited). Blank forwards to the app default (32); an
       # unforwarded key could not be set from .env at all, which is the whole point of this list.
       - AUTOMATION_MAX_PER_SESSION=${AUTOMATION_MAX_PER_SESSION:-}
@@ -266,6 +285,7 @@ services:
       - SIMULATE_TYPING=${SIMULATE_TYPING:-}
       - MCP_ENABLED=${MCP_ENABLED:-}
       - SEARCH_ENABLED=${SEARCH_ENABLED:-}
+      - SEARCH_CONTAINS_ENABLED=${SEARCH_CONTAINS_ENABLED:-}
       - SERVE_DASHBOARD=${SERVE_DASHBOARD:-}
       - CACHE_ENABLED=${CACHE_ENABLED:-}
       - DATABASE_LOGGING=${DATABASE_LOGGING:-}
@@ -283,7 +303,7 @@ services:
       # Plugins
       - PLUGINS_DIR=${PLUGINS_DIR:-/app/data/plugins}
       - PLUGIN_STATE_DIR=${PLUGIN_STATE_DIR:-}
-      # Plugin install-from-URL redirect policy (ssrf-guard): off unless the exact string 'true'.
+      # https-to-http redirect policy (ssrf-guard) for plugin installs, media URLs and link previews: off unless the exact string 'true'.
       - PLUGIN_DOWNLOAD_ALLOW_INSECURE_REDIRECTS=${PLUGIN_DOWNLOAD_ALLOW_INSECURE_REDIRECTS:-false}
       # Security
       - API_MASTER_KEY=${API_MASTER_KEY:-}
@@ -293,6 +313,9 @@ services:
       - TRUSTED_PROXIES=${TRUSTED_PROXIES:-}
       # Forward the plain-HTTP dashboard CSP override; unset preserves the application default.
       - CSP_UPGRADE_INSECURE_REQUESTS=${CSP_UPGRADE_INSECURE_REQUESTS:-}
+      - DASHBOARD_SESSION_TTL_MS=${DASHBOARD_SESSION_TTL_MS:-}
+      - DASHBOARD_SESSION_COOKIE_SECURE=${DASHBOARD_SESSION_COOKIE_SECURE:-}
+      - HOOK_PRE_EGRESS_FAIL_CLOSED=${HOOK_PRE_EGRESS_FAIL_CLOSED:-}
       # Security / boot knobs the app reads. This list is the only path into the container, so a
       # knob without a line here is inert no matter what the operator's .env says; compose-parity
       # .spec.ts derives the required set from .env.example so a new knob cannot ship unreachable.
@@ -302,6 +325,7 @@ services:
       - VALIDATION_ERROR_DETAIL=${VALIDATION_ERROR_DETAIL:-}
       - MCP_READONLY=${MCP_READONLY:-}
       - MCP_RATE_LIMIT_MAX=${MCP_RATE_LIMIT_MAX:-}
+      - MCP_MAX_RESULT_BYTES=${MCP_MAX_RESULT_BYTES:-}
       - MCP_RATE_LIMIT_WINDOW_MS=${MCP_RATE_LIMIT_WINDOW_MS:-}
       - MCP_IP_RATE_LIMIT_MAX=${MCP_IP_RATE_LIMIT_MAX:-}
       - MCP_IP_RATE_LIMIT_WINDOW_MS=${MCP_IP_RATE_LIMIT_WINDOW_MS:-}
@@ -317,6 +341,7 @@ services:
       - INFLIGHT_BODY_BUDGET_BYTES=${INFLIGHT_BODY_BUDGET_BYTES:-}
       # Webhook delivery tuning and retention.
       - WEBHOOK_SHUTDOWN_DRAIN_MS=${WEBHOOK_SHUTDOWN_DRAIN_MS:-}
+      - RECOVERY_JOURNAL_PATH=${RECOVERY_JOURNAL_PATH:-}
       - WEBHOOK_MEDIA_INLINE_MAX_BYTES=${WEBHOOK_MEDIA_INLINE_MAX_BYTES:-}
       - WEBHOOK_MAX_PAYLOAD_BYTES=${WEBHOOK_MAX_PAYLOAD_BYTES:-}
       - WEBHOOK_MAX_PER_SESSION=${WEBHOOK_MAX_PER_SESSION:-}
@@ -354,12 +379,20 @@ services:
       - DATABASE_STATEMENT_TIMEOUT_MS=${DATABASE_STATEMENT_TIMEOUT_MS:-}
       - DATABASE_IDLE_TIMEOUT_MS=${DATABASE_IDLE_TIMEOUT_MS:-}
       - DATABASE_CONNECTION_TIMEOUT_MS=${DATABASE_CONNECTION_TIMEOUT_MS:-}
+      - MAIN_DATABASE_TYPE=${MAIN_DATABASE_TYPE:-}
+      - MAIN_DATABASE_HOST=${MAIN_DATABASE_HOST:-}
+      - MAIN_DATABASE_PORT=${MAIN_DATABASE_PORT:-}
+      - MAIN_DATABASE_USERNAME=${MAIN_DATABASE_USERNAME:-}
+      - MAIN_DATABASE_PASSWORD=${MAIN_DATABASE_PASSWORD:-}
       - MAIN_DATABASE_NAME=${MAIN_DATABASE_NAME:-}
+      - MAIN_DATABASE_SCHEMA=${MAIN_DATABASE_SCHEMA:-}
+      - SQLITE_JOURNAL_MODE=${SQLITE_JOURNAL_MODE:-}
       - REDIS_USERNAME=${REDIS_USERNAME:-}
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - REDIS_CONNECT_TIMEOUT_MS=${REDIS_CONNECT_TIMEOUT_MS:-}
       - REDIS_TLS=${REDIS_TLS:-}
       - REDIS_CACHE_DB=${REDIS_CACHE_DB:-}
+      - QUEUE_PREFIX=${QUEUE_PREFIX:-}
       # Engine / session tuning.
       - MAX_CONCURRENT_SESSIONS=${MAX_CONCURRENT_SESSIONS:-}
       - BAILEYS_AUTH_DIR=${BAILEYS_AUTH_DIR:-}
@@ -368,6 +401,7 @@ services:
       - BAILEYS_MESSAGE_STORE_LIMIT=${BAILEYS_MESSAGE_STORE_LIMIT:-}
       - BAILEYS_SESSION_STORE_MAX_ENTRIES=${BAILEYS_SESSION_STORE_MAX_ENTRIES:-}
       - BAILEYS_CHAT_STATE_CACHE_MAX=${BAILEYS_CHAT_STATE_CACHE_MAX:-}
+      - BAILEYS_GROUP_METADATA_CACHE_TTL_MS=${BAILEYS_GROUP_METADATA_CACHE_TTL_MS:-}
       - WWEBJS_ONBOARDING_CONTINUE_LABELS=${WWEBJS_ONBOARDING_CONTINUE_LABELS:-}
       # Default matches the image's ENV (Dockerfile); a blank forward would shadow it and make
       # puppeteer fall back to a bundled Chromium the image does not ship. compose-parity.spec.ts
@@ -382,9 +416,9 @@ services:
       - STATUS_MEDIA_MAX_BYTES=${STATUS_MEDIA_MAX_BYTES:-}
       - STATUS_ORPHAN_SWEEP_INTERVAL_MS=${STATUS_ORPHAN_SWEEP_INTERVAL_MS:-}
       - STATUS_ORPHAN_GRACE_MS=${STATUS_ORPHAN_GRACE_MS:-}
-      - STORAGE_LIST_MAX_FILES=${STORAGE_LIST_MAX_FILES:-}
       - STORAGE_IMPORT_MAX_BYTES=${STORAGE_IMPORT_MAX_BYTES:-}
       - STORAGE_IMPORT_MAX_ENTRIES=${STORAGE_IMPORT_MAX_ENTRIES:-}
+      - STORAGE_IMPORT_MAX_TOTAL_BYTES=${STORAGE_IMPORT_MAX_TOTAL_BYTES:-}
       - STORAGE_EXPORT_TTL_MS=${STORAGE_EXPORT_TTL_MS:-}
       - STORAGE_EXPORT_SWEEP_MAX_AGE_MS=${STORAGE_EXPORT_SWEEP_MAX_AGE_MS:-}
       - S3_REPROBE_INTERVAL_MS=${S3_REPROBE_INTERVAL_MS:-}
@@ -410,8 +444,11 @@ services:
       - LOG_FORMAT=${LOG_FORMAT:-}
       - BASE_URL=${BASE_URL:-}
       - DASHBOARD_URL=${DASHBOARD_URL:-}
-      # Docker socket proxy (openwa-api never touches /var/run/docker.sock directly)
-      - DOCKER_HOST=tcp://docker-proxy:2375
+      # Docker orchestration (opt-in). Blank by default so DockerService stays disabled without DNS
+      # retry spam when the docker-proxy profile is off. To enable built-in datastore orchestration,
+      # run with `--profile docker-proxy` and set DOCKER_HOST=tcp://docker-proxy:2375 in .env.
+      - DOCKER_HOST=${DOCKER_HOST:-}
+      - DOCKER_ALLOW_LOCAL_SOCKET=${DOCKER_ALLOW_LOCAL_SOCKET:-}
     volumes:
       - openwa-data:/app/data
     depends_on:
@@ -442,7 +479,7 @@ services:
 
   # ===== OPTIONAL: Built-in PostgreSQL =====
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: openwa-postgres
     profiles: ['postgres', 'full']
     restart: unless-stopped
@@ -450,17 +487,36 @@ services:
       - openwa-network
     security_opt:
       - 'no-new-privileges:true'
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    mem_limit: 1g
+    pids_limit: 256
     environment:
-      POSTGRES_USER: ${DATABASE_USERNAME:-openwa}
+      # Falls back to MAIN_DATABASE_USERNAME for split-DB setups where only the main DB uses Postgres.
+      POSTGRES_USER: ${DATABASE_USERNAME:-${MAIN_DATABASE_USERNAME:-openwa}}
       # No committed default secret. Empty unless the operator sets it; the postgres
       # image refuses to initialize with an empty password (clear fail-fast), and the app's
       # production boot guard rejects empty/placeholder secrets before startup.
-      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-}
+      # Falls back to MAIN_DATABASE_PASSWORD for split-DB setups where only the main DB uses Postgres.
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-${MAIN_DATABASE_PASSWORD:-}}
       POSTGRES_DB: ${DATABASE_NAME:-openwa}
       # PostgreSQL schema for OpenWA's tables + migration ledger. Default 'public'. The init
       # script below creates the schema (if non-public) and sets the database default search_path,
       # so the built-in container works zero-config with a custom schema. Ignored when 'public'.
       POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-public}
+      # Passed to scripts/postgres-init-schema.sh so split-DB setups (MAIN_DATABASE_TYPE=postgres
+      # with a separate MAIN_DATABASE_NAME or MAIN_DATABASE_SCHEMA, or DATABASE_TYPE=sqlite with
+      # MAIN_DATABASE_TYPE=postgres) initialize the main database and schema automatically.
+      DATABASE_TYPE: ${DATABASE_TYPE:-}
+      MAIN_DATABASE_TYPE: ${MAIN_DATABASE_TYPE:-}
+      MAIN_DATABASE_NAME: ${MAIN_DATABASE_NAME:-}
+      MAIN_DATABASE_SCHEMA: ${MAIN_DATABASE_SCHEMA:-}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       # Runs only on first init (postgres image docker-entrypoint-initdb.d semantics): creates the
@@ -468,7 +524,7 @@ services:
       # on an already-initialized volume (see the note in scripts/postgres-init-schema.sh).
       - ./scripts/postgres-init-schema.sh:/docker-entrypoint-initdb.d/01-create-schema.sh:ro
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ${DATABASE_USERNAME:-openwa}']
+      test: ['CMD-SHELL', 'pg_isready -U ${DATABASE_USERNAME:-${MAIN_DATABASE_USERNAME:-openwa}}']
       interval: 5s
       timeout: 3s
       retries: 5
@@ -478,7 +534,7 @@ services:
 
   # ===== OPTIONAL: Built-in Redis =====
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: openwa-redis
     profiles: ['redis', 'full']
     restart: unless-stopped
@@ -486,13 +542,33 @@ services:
       - openwa-network
     security_opt:
       - 'no-new-privileges:true'
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    mem_limit: 512m
+    pids_limit: 256
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
     # noeviction is required by BullMQ: under any other policy Redis may evict queue keys once
-    # maxmemory is reached, silently dropping queued jobs.
-    command: redis-server --appendonly yes --maxmemory-policy noeviction
+    # maxmemory is reached, silently dropping queued jobs. maxmemory stays at half of mem_limit, so a
+    # full Redis refuses writes (the gateway then delivers directly) instead of being OOM-killed: the
+    # rest covers fragmentation and the pages an append-only rewrite copies. When REDIS_PASSWORD is
+    # set, enforce it via --requirepass; otherwise keep passwordless internal-network mode.
+    command:
+      - sh
+      - -c
+      - 'if [ -n "$$REDIS_PASSWORD" ]; then exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass "$$REDIS_PASSWORD"; else exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction; fi'
     volumes:
       - redis-data:/data
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test:
+        - CMD-SHELL
+        - 'if [ -n "$$REDIS_PASSWORD" ]; then REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping; else redis-cli ping; fi'
       interval: 5s
       timeout: 3s
       retries: 5
@@ -505,7 +581,7 @@ services:
   # health route as MinIO, so an existing openwa_minio-data volume is used as-is. The service,
   # container and host name stay `minio`.
   minio:
-    image: pgsty/silo:RELEASE.2026-09-16T00-00-00Z@sha256:635197cb9f36d01bee221d34d1c7d7960f6a95c48b0b6c01d99cd13bdae51a46
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329
     container_name: openwa-minio
     profiles: ['minio', 'full']
     restart: unless-stopped
@@ -513,6 +589,10 @@ services:
       - openwa-network
     security_opt:
       - 'no-new-privileges:true'
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    pids_limit: 256
     command: server /data --console-address ":9001"
     environment:
       # No committed default credentials. With both left empty the server would start on its own

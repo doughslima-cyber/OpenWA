@@ -1,7 +1,12 @@
+import { BadRequestException } from '@nestjs/common';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import type { Server } from 'http';
 import { ContactController } from './contact.controller';
 import { ContactService } from './contact.service';
 import { ChatScopeService } from '../auth/chat-scope.service';
 import type { ApiKey } from '../auth/entities/api-key.entity';
+import { applyGlobalValidation } from '../../config/app-validation';
 
 describe('ContactController', () => {
   const service = {
@@ -11,6 +16,7 @@ describe('ContactController', () => {
     getNumberId: jest.fn(),
     getProfilePicture: jest.fn(),
     resolveContactPhone: jest.fn(),
+    getContactLid: jest.fn(),
     upsertContact: jest.fn(),
     deleteContact: jest.fn(),
     blockContact: jest.fn(),
@@ -26,7 +32,7 @@ describe('ContactController', () => {
   it('findAll applies limit/offset query strings', async () => {
     service.listContacts.mockResolvedValue(contacts(50));
     const page = (await controller.findAll('s1', '5', '10')) as { id: string }[];
-    expect(service.listContacts).toHaveBeenCalledWith('s1');
+    expect(service.listContacts).toHaveBeenCalledWith('s1', 10);
     expect(page.map(c => c.id)).toEqual(['10@c.us', '11@c.us', '12@c.us', '13@c.us', '14@c.us']);
   });
 
@@ -101,10 +107,60 @@ describe('ContactController', () => {
     });
   });
 
+  it('getContactLid wraps the number and its lid', async () => {
+    service.getContactLid.mockResolvedValue('234767895240796@lid');
+    await expect(controller.getContactLid('s1', '60123456789')).resolves.toEqual({
+      number: '60123456789',
+      lid: '234767895240796@lid',
+    });
+    expect(service.getContactLid).toHaveBeenCalledWith('s1', '60123456789');
+  });
+
+  it('getContactLid answers lid:null for a number WhatsApp holds no lid for', async () => {
+    service.getContactLid.mockResolvedValue(null);
+    await expect(controller.getContactLid('s1', '60123456789')).resolves.toEqual({
+      number: '60123456789',
+      lid: null,
+    });
+  });
+
   it('getBlockedContacts returns the service list as a bare array', async () => {
     service.getBlockedContacts.mockResolvedValue(['628111@c.us', '628222@c.us']);
     await expect(controller.getBlockedContacts('s1')).resolves.toEqual(['628111@c.us', '628222@c.us']);
     expect(service.getBlockedContacts).toHaveBeenCalledWith('s1');
+  });
+
+  it('getProfilePictures rejects repeated, non-string, or NUL ids query values with 400', async () => {
+    for (const bad of [['1@c.us', '2@c.us'], { nested: '1@c.us' }, '1@c.us\0']) {
+      await expect(controller.getProfilePictures('s1', bad as unknown as string)).rejects.toThrow(BadRequestException);
+    }
+    expect(service.getProfilePictures).not.toHaveBeenCalled();
+  });
+
+  it('getProfilePictures rejects repeated and NUL ids over HTTP with global validation enabled', async () => {
+    const getProfilePictures = jest.fn().mockResolvedValue({});
+    const moduleRef = await Test.createTestingModule({
+      controllers: [ContactController],
+      providers: [{ provide: ContactService, useValue: { getProfilePictures } }, ChatScopeService],
+    }).compile();
+    const app = moduleRef.createNestApplication();
+    applyGlobalValidation(app);
+    await app.init();
+    try {
+      for (const query of ['ids=1@c.us&ids=2@c.us', 'ids=1@c.us%00']) {
+        await request(app.getHttpServer() as Server)
+          .get(`/api/sessions/s1/contacts/profile-pictures?${query}`)
+          .expect(400);
+      }
+      expect(getProfilePictures).not.toHaveBeenCalled();
+
+      await request(app.getHttpServer() as Server)
+        .get('/api/sessions/s1/contacts/profile-pictures?ids=1@c.us,2@c.us')
+        .expect(200);
+      expect(getProfilePictures).toHaveBeenCalledWith('s1', ['1@c.us', '2@c.us']);
+    } finally {
+      await app.close();
+    }
   });
 
   it('upsertContact passes first/last name from the DTO', async () => {
@@ -136,7 +192,7 @@ describe('ContactController OpenAPI error responses', () => {
   );
 
   it('covers every route', () => {
-    expect(routes).toHaveLength(11);
+    expect(routes).toHaveLength(12);
   });
 
   it.each(routes)('%s declares 400', method => {
