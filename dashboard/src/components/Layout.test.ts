@@ -43,7 +43,10 @@ function renderLayout(scoped = false, initialEntry = '/'): ReturnType<typeof imp
             Route,
             { element: createElement(Layout, { onLogout: () => undefined, userRole: 'admin' }) },
             // A page body that links into the Messages group, so a test can move there from outside the sidebar.
-            createElement(Route, { path: '*', element: createElement(Link, { to: '/templates' }, 'Open templates') }),
+            createElement(Route, {
+              path: '*',
+              element: createElement(Link, { to: '/automations' }, 'Open autoreplies'),
+            }),
           ),
         ),
       ),
@@ -128,7 +131,7 @@ test('the sidebar groups navigation and keeps administration collapsed until it 
   assert.equal(screen.getByRole('button', { name: 'Operation' }).getAttribute('aria-expanded'), 'true');
   assert.equal(screen.getByRole('button', { name: 'Messages' }).getAttribute('aria-expanded'), 'true');
   assert.ok(screen.getByRole('link', { name: 'Sessions' }));
-  assert.ok(screen.getByRole('link', { name: 'Templates' }));
+  assert.ok(screen.getByRole('link', { name: 'Autoreplies' }));
   // Each toggle sits in a heading, so heading navigation still reaches the groups.
   assert.deepEqual(
     screen.getAllByRole('heading', { level: 2 }).map(heading => heading.textContent),
@@ -147,7 +150,7 @@ test('the sidebar groups navigation and keeps administration collapsed until it 
 
 for (const { section, other, link } of [
   { section: 'Operation', other: 'Messages', link: 'Sessions' },
-  { section: 'Messages', other: 'Operation', link: 'Templates' },
+  { section: 'Messages', other: 'Operation', link: 'Autoreplies' },
 ]) {
   test(`the ${section} group folds and unfolds on its own`, () => {
     const { container } = renderLayout(false, '/account');
@@ -180,9 +183,9 @@ test('a folded group unfolds when the route moves inside it', () => {
   rtl.fireEvent.click(messages);
   assert.equal(messages.getAttribute('aria-expanded'), 'false');
 
-  rtl.fireEvent.click(screen.getByRole('link', { name: 'Open templates' }));
+  rtl.fireEvent.click(screen.getByRole('link', { name: 'Open autoreplies' }));
   assert.equal(messages.getAttribute('aria-expanded'), 'true');
-  assert.ok(screen.getByRole('link', { name: 'Templates' }));
+  assert.ok(screen.getByRole('link', { name: 'Autoreplies' }));
   // Only the group holding the route opens.
   assert.equal(operation.getAttribute('aria-expanded'), 'false');
 });
