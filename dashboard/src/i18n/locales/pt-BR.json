@@ -1517,7 +1517,14 @@
         "fallback": "Escreva o texto de reserva.",
         "replyText": "Escreva o texto da resposta.",
         "cooldown": "O intervalo deve ser um número inteiro de 0 a {{max}}."
-      }
+      },
+      "createHint": "Responda mensagens recebidas automaticamente",
+      "sectionReply": "Resposta",
+      "sectionWhen": "Quando responder",
+      "modeAiDesc": "A IA escreve cada resposta a partir das suas instruções e da conversa.",
+      "modeFixedDesc": "Envia sempre a mesma mensagem.",
+      "groupsHint": "Desligado: a regra responde só conversas individuais.",
+      "enabledHint": "Uma regra desligada fica guardada, mas não responde nada."
     },
     "toast": {
       "created": "Regra criada",
@@ -1540,13 +1547,9 @@
       "unreachable": "O gateway de IA não está respondendo",
       "unreachableHint": "As regras com IA enviam o texto de reserva até ele voltar.",
       "notConnected": "Nenhuma conta ChatGPT conectada",
-      "notConnectedHint": "As regras com IA enviam o texto de reserva até um admin conectar uma conta.",
-      "connected": "Conectada como {{email}}",
-      "plan": "Plano {{plan}}",
-      "modelLine": "Modelo {{model}} ({{effort}})",
+      "notConnectedHint": "As regras com IA enviam o texto de reserva até uma conta ser conectada.",
       "lastError": "Última falha: {{error}}",
       "retryAt": "o limite de uso renova às {{time}}",
-      "adminOnly": "Só um admin pode conectar ou trocar a conta.",
       "connect": "Conectar conta ChatGPT",
       "reconnect": "Tentar de novo",
       "disconnect": "Desconectar",
@@ -1558,7 +1561,7 @@
       "connectFailed": "O login não foi concluído. Comece de novo.",
       "model": "Modelo",
       "effort": "Esforço de raciocínio",
-      "saveSettings": "Salvar",
+      "saveSettings": "Salvar modelo",
       "settingsSaved": "Configuração da IA salva",
       "connecting": {
         "title": "Entrar no ChatGPT",
@@ -1575,7 +1578,21 @@
         "LLM_INVALID_SETTINGS": "O gateway recusou este modelo ou esforço.",
         "LLM_CONNECT_NOT_FOUND": "Esta tentativa de login não existe mais. Comece de novo.",
         "generic": "Erro na conta de IA: {{message}}"
-      }
+      },
+      "description": "A conta ChatGPT que escreve as respostas das regras com IA em Respostas automáticas.",
+      "statusConnected": "Conectada",
+      "statusNotConnected": "Não conectada",
+      "statusUnreachable": "Fora do ar",
+      "statusOff": "Desligada",
+      "accountLabel": "Conta",
+      "planLabel": "Plano"
+    },
+    "notice": {
+      "off": "As respostas com IA estão desligadas neste servidor. Regras com IA enviam o texto de reserva.",
+      "unreachable": "O gateway de IA não está respondendo. Regras com IA enviam o texto de reserva até ele voltar.",
+      "notConnected": "Nenhuma conta ChatGPT conectada. Regras com IA enviam o texto de reserva até um admin conectar uma em Infraestrutura.",
+      "notConnectedAdmin": "Nenhuma conta ChatGPT conectada. Regras com IA enviam o texto de reserva até você conectar uma.",
+      "open": "Conectar em Infraestrutura"
     }
   }
 }

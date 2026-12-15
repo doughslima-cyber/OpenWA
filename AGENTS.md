@@ -27,7 +27,7 @@ rule answered by a ChatGPT account through `codex-gateway/`). Everything else is
   and on the dashboard `pages/Campaigns.*`,
   `services/campaigns.ts`, `hooks/useCampaigns.ts`, `utils/{campaignRecipients,recipientTable,xlsx}.*`; AI autoreplies in
   `src/modules/llm/`, the migration `src/database/migrations/1791500000000-AddAutomationRuleAiPrompt.ts`, the gateway
-  service `codex-gateway/` (its own `npm test`), and on the dashboard `pages/Automations.*`, `services/automations.ts`,
+  service `codex-gateway/` (its own `npm test`), and on the dashboard `pages/Automations.*`, `components/AiAccountCard.*` (rendered by `pages/Infrastructure.tsx`), `services/automations.ts`,
   `hooks/useAutomations.ts`, `utils/automationConditions.ts`. The `aiPrompt` column and the `AiReplyService` call in
   `src/modules/automation/` are the hook points. Edit upstream files only where a hook point is unavoidable, and keep
   that edit small.

@@ -25,6 +25,8 @@ import { useDataBackup } from '../hooks/useDataBackup';
 import { PageHeader } from '../components/PageHeader';
 import { Modal } from '../components/Modal';
 import { useToast } from '../hooks/useToast';
+// OpenMsg: the ChatGPT account behind AI autoreplies
+import { AiAccountCard } from '../components/AiAccountCard';
 import './Infrastructure.css';
 
 import sqliteIcon from '../assets/icons/sqlite.svg';
@@ -822,6 +824,9 @@ export function Infrastructure() {
             )}
           </div>
         </section>
+
+        {/* OpenMsg: AI account */}
+        <AiAccountCard />
       </div>
 
       {restartFlow.showRestartModal && (
