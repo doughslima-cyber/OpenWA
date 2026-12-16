@@ -5,13 +5,16 @@
 > (Docker socket-proxy threat model, gosu non-root drop, loopback-bound datastores, container
 > hardening), and `.env.example` (canonical env var names). Where this doc and those disagree,
 > the files win. In particular: the API master key env is `API_MASTER_KEY`, datastores have no
-> default credentials, and production migrations use `npm run migration:run:prod`.
+> default credentials, and production migrations use `node --run migration:run:prod`.
 
 ## 10.1 Infrastructure Overview
 
-OpenWA is a **single-process** application, so a deployment is exactly one app instance per
-session-data volume (`replicas: 1` — see §10.2). The repo has no staging/production environments and
-no auto-deploy: CI builds and publishes images, and pulling one onto a server is the operator's step.
+OpenWA defaults to a **single-replica** deployment (`replicas: 1` on SQLite) and supports opt-in
+multi-replica HA via a Kubernetes StatefulSet (one replica per PVC, backed by shared PostgreSQL for
+both `data` and `main`, Redis, and `SESSION_PROXY_SECRET`; see §10.2 and
+[13 - Horizontal Scaling Guide](./13-horizontal-scaling.md)). The repo has no staging/production
+environments and no auto-deploy: CI builds and publishes images, and pulling one onto a server is
+the operator's step.
 
 ```mermaid
 flowchart TB
@@ -45,18 +48,20 @@ rather than a second full copy. It is a two-stage build on a digest-pinned `node
 ```dockerfile
 # Builder stage. --include=dev is required: a platform that leaks NODE_ENV=production into the
 # build (Coolify does) would otherwise skip @nestjs/cli and fail with `nest: not found`.
-RUN PUPPETEER_SKIP_DOWNLOAD=true npm ci --include=dev
-RUN npm run build && npm run dashboard:ci -- --include=dev && npm run dashboard:build && rm -f dist/*.tsbuildinfo
+RUN PUPPETEER_SKIP_DOWNLOAD=true npm ci --include=dev --fetch-retries=3 --fetch-retry-mintimeout=2000
+RUN npm run build && npm run dashboard:ci -- --include=dev --fetch-retries=3 --fetch-retry-mintimeout=2000 && npm run dashboard:build && rm -f dist/*.tsbuildinfo
 
 # Production stage: runtime dependencies only, without install scripts; the dependency patchers
-# run in the same RUN, and any one failing fails the build.
-RUN npm ci --omit=dev --ignore-scripts \
-    && node scripts/patch-wwebjs-201832.js \
+# run in the same RUN, and any one failing fails the build. Global npm, npx, and corepack are
+# removed at the end of the layer so the runtime image carries no bundled npm dependency tree.
+RUN npm ci --omit=dev --ignore-scripts --fetch-retries=3 --fetch-retry-mintimeout=2000 \
+    && node scripts/patch-wwebjs-newsletter-preview.js \
     # ... one `&& node scripts/patch-*.js \` line per patcher ...
-    && npm cache clean --force
+    && npm cache clean --force \
+    && rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx /usr/local/lib/node_modules/corepack /usr/local/bin/corepack /root/.npm
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:2785/api/health/ready || exit 1
+    CMD curl -f "http://localhost:${PORT:-2785}/api/health/ready" || exit 1
 
 # dumb-init is PID 1; the entrypoint runs as root, fixes /app/data ownership, then drops to the
 # openwa user with gosu before it execs the command.
@@ -68,6 +73,12 @@ The image deliberately has no `USER openwa` directive and no `chown -R` over `/a
 walks every production dependency (#1045), so the entrypoint re-owns only the writable data volume
 and then drops privileges. Chromium comes from Chrome for Testing on amd64 and from Debian's
 `chromium` package on arm64; see the `Dockerfile` for the multi-arch build.
+
+The healthcheck probes the `PORT` of the container environment, falling back to 2785. To run the
+image on another port, pass `PORT` as an environment variable (`docker run -e PORT=8080 ...`): the
+probe never reads a mounted `.env` or `data/.env.generated`, so a `PORT` set only in one of those
+files moves the app but not the probe, and the container stays `unhealthy`. Boot refuses a `PORT`
+with surrounding whitespace, which the probe URL would carry verbatim.
 
 ### Docker Compose (Development)
 
@@ -161,6 +172,9 @@ version: '3.8'
 services:
   app:
     image: ghcr.io/rmyndharis/openwa:latest
+    # Teardown takes up to 77 s with every datastore on; raise this by the amount SHUTDOWN_DELAY_MS or
+    # WEBHOOK_SHUTDOWN_DRAIN_MS exceeds its default, or Docker's 10 s default kills the container mid-teardown.
+    stop_grace_period: 90s
     deploy:
       replicas: 1
       resources:
@@ -214,20 +228,19 @@ volumes:
 ```
 
 > [!IMPORTANT]
-> **Keep `replicas: 1`.** Session ownership gained claim/lease fencing (`nodeId` owner +
-> `leaseExpiresAt`), which, while the holder can reach the database, bounds any two-engine overlap on
-> one session to roughly one heartbeat interval instead of eliminating it — and docs/13 still says
-> DO NOT run its multi-replica examples yet: a holder cut off from the database keeps its engines for
-> the length of the outage, API keys and the audit log live in each node's own `main.sqlite` (a key
-> created, revoked or narrowed on one node is unchanged on the others), and WebSocket rate-limit
-> buckets, the unfenced liveness watchdog, bulk-batch state and MCP locality all remain per-process.
-> Follow [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) for the full list and the design
-> sketch. What multi-node eventually buys is engine capacity, not shared engine state: live engine
-> handles live in exactly one process's `EngineRegistry` (`src/engine/engine-registry.service.ts`),
-> and the hard requirements include a stable `NODE_ID` across restarts, NTP-synced clocks (lease skew
-> beyond the TTL minus one heartbeat, about 40s at defaults, wrongfully transfers a session; the zone each node runs in no longer matters, since
-> the Postgres data connection is pinned to UTC), sticky sessions, `TRUSTED_PROXIES` for forwarded
-> calls, Redis and Postgres.
+> **Keep `replicas: 1` for this single-volume Compose stack.** The example above mounts one local
+> `openwa-data` volume and leaves `MAIN_DATABASE_TYPE=sqlite` (the default), so scaling this stack
+> would share one local session directory across tasks and keep `main.sqlite` node-local. For
+> supported multi-replica HA, deploy the Kubernetes StatefulSet Helm chart below (`replicaCount > 1`)
+> with per-pod PVCs, shared PostgreSQL for both `data` and `main` (`DATABASE_TYPE=postgres`,
+> `MAIN_DATABASE_TYPE=postgres`), Redis (`REDIS_ENABLED=true`), shared `SESSION_PROXY_SECRET` and
+> `API_KEY_PEPPER`, stable `NODE_ID`/`NODE_URL`, and `TRUSTED_PROXIES` for forwarded calls. Live
+> engine handles remain in one process's `EngineRegistry` (`src/engine/engine-registry.service.ts`),
+> and PostgreSQL leases use the database clock (`clock_timestamp() AT TIME ZONE 'UTC'`), while
+> ordinary NTP sync keeps `SESSION_PROXY_SECRET` 30-second hop signatures aligned. See
+> [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) for full details and remaining
+> pod-local limits (third-party `.zip` plugin bundles, per-process WebSocket rate-limit buckets,
+> engine watchdogs, bulk-batch drivers, and MCP locality).
 
 ### Helm Chart (Kubernetes)
 
@@ -238,14 +251,18 @@ helm install openwa ./charts/openwa \
   --set secretEnv.API_MASTER_KEY=$(openssl rand -base64 32)
 ```
 
-It renders a single-replica StatefulSet (`replicaCount: 1` — the same constraint as
-the compose warning above) with a PVC for `/app/data`, the compose hardening mirrored
-(read-only rootfs, dropped capabilities, writable `emptyDir` at `/tmp`), and optional
-Ingress / PodDisruptionBudget / ServiceMonitor. Configuration goes through free-form
-`env` and `secretEnv` maps — any variable from `.env.example` works; see
-`charts/openwa/README.md` and the inline comments in `charts/openwa/values.yaml`.
-The k8s manifests in [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) are
-an illustrative design sketch; the chart is the authoritative artifact.
+It renders a StatefulSet defaulting to a single replica (`replicaCount: 1` on SQLite) with opt-in
+multi-replica HA (`replicaCount > 1` once shared PostgreSQL for both `data` and `main` via
+`env.DATABASE_TYPE=postgres` and `env.MAIN_DATABASE_TYPE=postgres`, Redis via
+`env.REDIS_ENABLED=true`, and `SESSION_PROXY_SECRET` are configured; the chart then injects
+Downward-API `POD_NAME`/`NODE_ID` and headless-Service `NODE_URL` automatically). Each pod gets a
+PVC for `/app/data`, the compose hardening mirrored (read-only rootfs, dropped capabilities,
+bounded writable `emptyDir` at `/tmp`), and optional Ingress / PodDisruptionBudget /
+ServiceMonitor. Configuration goes through free-form `env` and `secretEnv` maps (any variable from
+`.env.example` works; see `charts/openwa/README.md` and the inline comments in
+`charts/openwa/values.yaml`). The raw k8s manifests in
+[13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) are a reference for operators who do
+not use Helm; the chart is the authoritative artifact.
 
 ## 10.3 CI/CD Pipeline
 
@@ -261,12 +278,17 @@ keeps in sync with the workflow (`src/common/docs-ci-jobs.spec.ts`). Restating t
 this section rot: it described a `dashboard` job with no formatting step and a `chart` job with no
 kubeconform long after both had one. What this page adds instead is the shape of the graph.
 
-Seven jobs run in parallel with no dependencies: `lint`, `audit`, `test`, `test-postgres`,
-`dashboard`, `scripts-smoke` and `chart`. `build` waits on all of them except `test-postgres`
-(`needs: lint, audit, test, dashboard, scripts-smoke, chart`), and `docker` waits on `build` and
-`test-postgres`, so the image is only built from a tree that passed every gate including the real
-PostgreSQL run. `docker` pushes to `ghcr.io/<owner>/<repo>` on push events; fork pull requests build
-both architectures without publishing.
+`changes` classifies the paths a pull request touches. `lint`, `audit`, `test` and `test-postgres`
+start with it and wait for nothing; `dashboard`, `scripts-smoke`, `chart` and `docker` wait only for
+it, and skip when it reports a documentation-only change. `build` waits on `lint`, `audit`, `test`,
+`dashboard`, `scripts-smoke` and `chart` (`test-postgres` is not among them).
+
+`docker` does not wait for those gates, so its build time overlaps them instead of following the
+slowest. It builds each architecture on a runner of its own architecture, and on push events pushes
+the image by digest under no tag. `publish` runs on push events only, after `build`, `test-postgres`
+and both `docker` builds, and is the only job that gives an image a name: `ghcr.io/<owner>/<repo>:<sha>`
+exists only for a tree that passed every gate including the real PostgreSQL run. Fork pull requests
+build both architectures without publishing.
 
 Rollout is left to the operator — the repo has no SSH deploy step, no staging/production
 environments and no auto-deploy on merge.
@@ -280,7 +302,24 @@ something red within days instead of waiting for the next push or release. A thi
 `base-image-drift`, fails when the two `node:22-slim` FROM lines in the `Dockerfile` pin different
 digests, or when the pin differs from what the tag serves today and either the tag has served that
 image for 7 or more days, or for 3 or more days with the pin last changed 28 or more days ago; merge
-the pending Dependabot digest refresh, or refresh both FROM lines by hand.
+the pending Dependabot digest refresh, or refresh both FROM lines by hand. A fourth job,
+`chrome-drift`, compares the amd64 Chrome for Testing pin in the `Dockerfile` against the Chrome for
+Testing Stable channel and fails once a newer Stable build has been live (from its `Last-Modified`
+header) for 7 or more days, or for 3 or more days with the pin last changed 28 or more days ago
+(falling back to a 7-day pin-age grace if the header cannot be read). `chrome-drift` also checks the
+arm64 `EXPECTED_ARM64_CHROMIUM_MAJOR` pin in the `Dockerfile` against Debian
+`bookworm-security/main/binary-arm64/Packages.xz`, failing when upstream moves to a new Chromium major
+and warning if the Debian mirror or index cannot be read.
+
+`.github/workflows/release.yml` supports `workflow_dispatch` with `dry_run: true` (the default;
+`dry_run: false` is rejected on manual dispatch) to rehearse the full gate suite, multi-arch image build,
+boot smoke, vulnerability scan, and tag resolution on a staging tag without promoting mutable tags or
+publishing a GitHub Release. On real tag pushes, `promote` re-checks each live registry channel
+immediately before moving `latest` or an `X.Y` minor tag so re-running a failed job after a newer release
+cannot regress a channel backwards using cached `release-tags` output.
+
+`.github/workflows/codeql.yml` runs CodeQL static analysis on pushes and pull requests to `main` (and
+weekly on Thursdays at 04:00 UTC) across `javascript-typescript`, `go`, `python`, and `java-kotlin`.
 
 ## 10.4 Deployment Architecture
 
@@ -301,10 +340,13 @@ flowchart TB
 
 ### Multi-Server Deployment
 
-> **Design sketch, not a supported topology.** OpenWA is single-process with in-memory engine state,
-> so the multi-`OpenWA` fan-out below would corrupt WhatsApp auth across replicas. It is retained only
-> as the target architecture once the remaining gaps listed in
-> [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) are closed. Deploy with `replicas: 1`.
+> **Opt-in multi-replica HA (single-replica default).** OpenWA defaults to `replicaCount: 1` on
+> SQLite. Running multiple `OpenWA` replicas is supported when every replica uses its own
+> persistent volume (such as a Kubernetes StatefulSet PVC), shares PostgreSQL for both `data` and
+> `main` (`DATABASE_TYPE=postgres`, `MAIN_DATABASE_TYPE=postgres`), enables Redis
+> (`REDIS_ENABLED=true`), and sets a shared `SESSION_PROXY_SECRET`, `API_KEY_PEPPER`, and per-node
+> `NODE_ID`/`NODE_URL`. See [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) for full
+> prerequisites, session leasing, inter-node forwarding, and remaining pod-local limits.
 
 ```mermaid
 flowchart TB
@@ -372,7 +414,7 @@ LOG_FORMAT=json
 # DATABASE_NAME=openwa
 # DATABASE_USERNAME=user
 # DATABASE_PASSWORD=pass
-# DATABASE_POOL_SIZE=20
+# DATABASE_POOL_SIZE=10
 # DATABASE_SSL=false
 
 # ===========================================
@@ -422,12 +464,13 @@ LOG_FORMAT=json
 # CACHE & QUEUE
 # ===========================================
 # Both are opt-in and both need a reachable Redis, configured with the discrete host/port pair
-# (there is no REDIS_URL). Defaults: no cache at all (CacheService is a no-op and every read falls
+# (there is no REDIS_URL). Defaults: no cache at all (CacheService stores nothing and every read falls
 # through to the database — there is no in-memory tier) and inline (non-queued) dispatch.
 # REDIS_ENABLED=false
 # REDIS_HOST=localhost
 # REDIS_PORT=6379
-# REDIS_TLS=false      # true for a Redis that requires TLS (not the built-in container); every client
+# REDIS_TLS=false      # true for a Redis that requires TLS (not the built-in container: the boot refuses REDIS_TLS=true
+#                      # and a named REDIS_USERNAME beside it, as it serves plain TCP and only the default user); every client
 #                      # (cache, rate limits, queue, WebSocket fan-out) uses it. Private CA: NODE_EXTRA_CA_CERTS in the launch
 #                      # environment (shell, systemd, compose environment:), not in .env
 # REDIS_CACHE_DB=1     # logical database for the cache
@@ -435,6 +478,22 @@ LOG_FORMAT=json
 # for the queue alone therefore also enables the cache.
 # CACHE_ENABLED=true
 # QUEUE_ENABLED=true   # process webhooks/ingress through the BullMQ queue
+# The built-in container (and the compose redis service) caps Redis at 256 MB of its 512 MB memory limit,
+# leaving the rest for fragmentation and the append-only rewrite. Once full it refuses new jobs and the
+# gateway dispatches webhooks and ingress deliveries directly instead of queueing them.
+# Finished jobs past their retention age (an hour, failed ones a day) are also removed every five minutes,
+# so a full Redis takes new jobs again once they have aged out, even when no job can finish.
+# A load whose jobs younger than that need more than 256 MB is delivered directly while Redis is full: raise
+# the redis service's mem_limit and --maxmemory together in a compose override (maxmemory about half).
+# Deployments that use the queue on one shared Redis need a distinct QUEUE_PREFIX each (default bull; up
+# to 64 letters, digits, dots, underscores or hyphens, starting with a letter or digit). A queue is named
+# only by its prefix and name, so two deployments on the same prefix take each other's webhook jobs and
+# complete them without delivering.
+# Replicas of one deployment share a value; changing it on a live deployment leaves the jobs queued under
+# the old prefix unprocessed. The prefix covers the queues only: with REDIS_ENABLED=true the rate-limit
+# counters and the WebSocket fan-out channel are shared as well, and events reach the clients of every
+# deployment on that Redis, so give each such deployment a Redis of its own.
+# QUEUE_PREFIX=bull
 
 # ===========================================
 # WHATSAPP ENGINE
@@ -443,6 +502,11 @@ LOG_FORMAT=json
 
 # Session
 # SESSION_DATA_PATH=./data/sessions
+# Auto-start previously authenticated sessions on boot. Defaults to false in runtime, docker-compose.yml,
+# and the Helm chart (docker-compose.dev.yml defaults unset to true for local development convenience).
+# Set true on a single-instance production install so crash-restarts reconnect linked sessions; in HA
+# multi-replica clusters, auto-start only starts sessions whose credentials live on the local pod.
+# AUTO_START_SESSIONS=false
 
 # Puppeteer (for whatsapp-web.js)
 # Path to a system Chromium/Chrome binary. Leave unset to use the bundled browser; the Docker image sets its own.
@@ -486,7 +550,18 @@ WEBHOOK_DISPATCH_MAX_QUEUED=1000
 # The failing state and the cap are held per process, not per cluster.
 # The first 2xx from the webhook lifts it. With the queue disabled, a session parks at most a
 # quarter of WEBHOOK_DISPATCH_MAX_QUEUED behind that limit and sheds the rest, so other sessions
-# keep room.
+# keep room. Opt-in events such as message.receipt are bounded per receiving webhook instead: a
+# quarter of WEBHOOK_DISPATCH_CONCURRENCY deliveries run at once, divided among the session's
+# webhooks that name the event, and three quarters of
+# WEBHOOK_DISPATCH_MAX_QUEUED events wait; further ones are dropped, not replayed, and counted in
+# openwa_webhook_delivery_failures_total. A webhook whose receiver never answers holds only its own
+# places, but the pool is shared: a session holds at most a quarter of it at once (four at the
+# defaults) however many of its webhooks name the event, and another session's events wait for a slot
+# once such sessions together hold all of them, which is four sessions at the defaults. There is
+# no process-wide cap on the events waiting.
+# Each running, parked or backoff-waiting inline delivery holds its event's inline media
+# (up to 4/3 x WEBHOOK_MEDIA_INLINE_MAX_BYTES as base64), about 1.3 GiB per process at the defaults
+# when every slot is taken; lower these caps or enable the queue to reduce it.
 # WEBHOOK_DEGRADED_SESSION_CONCURRENCY=
 # Delivery attempts (total, including the first) are set per webhook with the retryCount API field (default 3, range 0-5).
 
@@ -504,10 +579,21 @@ RATE_LIMIT_MEDIUM_LIMIT=100
 // config/configuration.ts (shape abbreviated — see src/config/configuration.ts for the real file)
 export default () => ({
   port: parseInt(process.env.PORT || '2785', 10),
-  // Main boot DB: always SQLite (auth/audit)
+  // Main DB (auth/audit/plugins): SQLite by default; opt-in PostgreSQL via MAIN_DATABASE_TYPE=postgres for multi-replica HA
   database: {
-    type: 'sqlite',
+    type: process.env.MAIN_DATABASE_TYPE || 'sqlite',
+    // SQLite file path when MAIN_DATABASE_TYPE=sqlite
     database: process.env.MAIN_DATABASE_NAME || './data/main.sqlite',
+    // PostgreSQL settings when MAIN_DATABASE_TYPE=postgres (inherit DATABASE_* by default)
+    name:
+      process.env.MAIN_DATABASE_NAME ||
+      (process.env.DATABASE_TYPE === 'postgres' ? process.env.DATABASE_NAME : undefined) ||
+      'openwa',
+    schema: process.env.MAIN_DATABASE_SCHEMA || process.env.POSTGRES_SCHEMA || 'public',
+    host: process.env.MAIN_DATABASE_HOST || process.env.DATABASE_HOST || 'localhost',
+    port: parseInt(process.env.MAIN_DATABASE_PORT || process.env.DATABASE_PORT || '5432', 10),
+    username: process.env.MAIN_DATABASE_USERNAME || process.env.DATABASE_USERNAME,
+    password: process.env.MAIN_DATABASE_PASSWORD || process.env.DATABASE_PASSWORD,
   },
   // Data DB: pluggable backend
   dataDatabase: {
@@ -879,10 +965,8 @@ export class HealthController {
     if (this.shutdownService.isShuttingDown()) {
       throw new ServiceUnavailableException({ status: 'error', details: { shutdown: { status: 'draining' } } });
     }
-    const [main, data] = await Promise.all([
-      this.probeDatabase(this.mainDataSource),
-      this.probeDatabase(this.dataDataSource),
-    ]);
+    // Both SELECT 1 probes run in parallel; requests that arrive together share them and the verdict answers the next second.
+    const { main, data } = await this.probeDatabases();
     const details = { mainDatabase: { status: main }, dataDatabase: { status: data } };
     if (main === 'down' || data === 'down') {
       throw new ServiceUnavailableException({ status: 'error', details });
@@ -892,6 +976,8 @@ export class HealthController {
 }
 ```
 
+The readiness route is public and exempt from the throttler, so a flood of callers must not become a flood of queries: requests that arrive while the two probes run share them, and their verdict answers the next second. The draining check is made on every request and is never served from a verdict.
+
 ### Prometheus Metrics Implementation
 
 The metrics surface is small, so OpenWA emits Prometheus text exposition format (v0.0.4) **by hand** —
@@ -900,12 +986,26 @@ aggregate overview from `StatsService` plus `process.memoryUsage()`, memoizes th
 short TTL (~5s, so back-to-back scrapes don't repeat the DB scan), and exposes it at
 `GET /api/metrics`.
 
+A scrape waits at most 2 seconds for that overview. When the read fails, the database-derived series are
+left out and `openwa_stats_available` reads 0, and the result the last good read kept is discarded. When it is
+still pending after that, the scrape serves the last result it kept, up to 5 minutes after that read started, and
+`openwa_stats_available` stays 1; the late result fills the memo and is kept for the next scrape. With no result
+that recent, such as the first scrape after start, or a read that has hung for more than 5 minutes after the last
+good one, the series are left out and the gauge reads 0. A read still pending after 5 minutes is given up on and the
+next scrape starts a new one. The process, HTTP, webhook and queue series are served as usual. While a read is
+still within its 5 minutes it is shared by the scrapes that arrive meanwhile, so they answer without waiting again
+and add no query of their own. With `STATS_CACHE_TTL_MS=0` each give-up starts a new overview query while the
+abandoned one stays pending in the database; at the default the replacement joins the overview flight already
+running. The 2 seconds bound the wait, not the query: nothing cancels it in the database.
+
 Access is **disabled by default**: the endpoint returns **404** unless `METRICS_TOKEN` is set. When
 set, scrapers must send `Authorization: Bearer <token>` (compared with `timingSafeEqual`); a missing or
 wrong token returns 401. After 10 failed attempts from one client IP within a minute, that client is
 answered 429 (even with the correct token) until the window slides; a successful scrape does not count
 against the limit. The token is **separate** from the API key — the route is `@Public()` (skips
-the API-key guard) and `@SkipThrottle()`.
+the API-key guard) and `@SkipThrottle()`. A production boot refuses a `METRICS_TOKEN` that is the
+`.env.example` placeholder or a known weak value such as `test` or `change-me`, because the route is
+public; there is no length floor, so choose a long random value or leave it unset.
 
 ```typescript
 // metrics/metrics.service.ts (dependency-free; emits text v0.0.4 by hand)
@@ -918,7 +1018,7 @@ export class MetricsService {
 
   async render(): Promise<string> {
     // Guarded: an unreachable data database must cost the DB-derived series, not the whole scrape.
-    // `overview` is null on failure, which is what openwa_stats_available reports.
+    // `overview` is null on failure or after the 2-second wait, which is what openwa_stats_available reports.
     const overview = await this.readOverviewOrNull();
     const mem = process.memoryUsage();
     const lines: string[] = [];
@@ -945,47 +1045,79 @@ export class MetricsService {
 
 **Exported metric names** (the complete set — nothing else is emitted):
 
-| Metric                                       | Type      | Labels                              | Meaning                                                                                                                     |
-| -------------------------------------------- | --------- | ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `openwa_up`                                  | gauge     | —                                   | Always `1` when scraped                                                                                                     |
-| `openwa_process_uptime_seconds`              | gauge     | —                                   | Process uptime                                                                                                              |
-| `openwa_process_resident_memory_bytes`       | gauge     | —                                   | RSS                                                                                                                         |
-| `openwa_process_heap_used_bytes`             | gauge     | —                                   | V8 heap used                                                                                                                |
-| `openwa_event_loop_delay_p99_seconds`        | gauge     | none                                | p99 event-loop delay since the previous uncached scrape                                                                     |
-| `openwa_event_loop_delay_max_seconds`        | gauge     | none                                | Maximum event-loop delay since the previous uncached scrape                                                                 |
-| `openwa_unhandled_rejections_total`          | counter   | `kind`                              | Unhandled promise rejections since process start (`other` or `page_context_lost`)                                           |
-| `openwa_queue_jobs`                          | gauge     | `queue`, `state`                    | BullMQ jobs per queue in `wait`/`active`/`delayed`/`failed` (cluster-wide, from Redis)                                      |
-| `openwa_stats_available`                     | gauge     | —                                   | 1 when the last overview read of the database-derived series below succeeded, 0 if it failed                                |
-| `openwa_sessions_total`                      | gauge     | —                                   | Configured sessions                                                                                                         |
-| `openwa_sessions_active`                     | gauge     | —                                   | READY (active) sessions                                                                                                     |
-| `openwa_sessions`                            | gauge     | `status`                            | Session count per status                                                                                                    |
-| `openwa_messages_total`                      | gauge     | `direction` (`incoming`/`outgoing`) | Current stored messages by direction                                                                                        |
-| `openwa_messages_failed_total`               | gauge     | —                                   | Current messages in FAILED state                                                                                            |
-| `openwa_webhook_delivery_failures_total`     | counter   | —                                   | Webhook delivery failures since process start: retries exhausted, never sent, or stopped by shutdown between direct retries |
-| `openwa_session_reconnect_attempts_total`    | counter   | —                                   | Reconnect attempts scheduled across all sessions since process start                                                        |
-| `openwa_session_reconnect_loop_alerts_total` | counter   | —                                   | Reconnect-loop alerts emitted since process start                                                                           |
-| `openwa_sessions_restricted`                 | gauge     | —                                   | Sessions whose account WhatsApp is currently restricting                                                                    |
-| `openwa_send_pacing_refusals_total`          | counter   | `reason`                            | Sends refused by the pacing governor since process start                                                                    |
-| `http_requests_total`                        | counter   | `method`, `route`, `status`         | HTTP requests served, by method, route and status                                                                           |
-| `http_request_duration_seconds`              | histogram | `method`, `route`                   | HTTP request duration (`_bucket` / `_sum` / `_count`)                                                                       |
+| Metric                                       | Type      | Labels                              | Meaning                                                                                                                                                                                            |
+| -------------------------------------------- | --------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `openwa_up`                                  | gauge     | —                                   | Always `1` when scraped                                                                                                                                                                            |
+| `openwa_process_uptime_seconds`              | gauge     | —                                   | Process uptime                                                                                                                                                                                     |
+| `openwa_process_resident_memory_bytes`       | gauge     | —                                   | RSS                                                                                                                                                                                                |
+| `openwa_process_heap_used_bytes`             | gauge     | —                                   | V8 heap used                                                                                                                                                                                       |
+| `openwa_event_loop_delay_p99_seconds`        | gauge     | none                                | p99 event-loop delay since the previous uncached scrape                                                                                                                                            |
+| `openwa_event_loop_delay_max_seconds`        | gauge     | none                                | Maximum event-loop delay since the previous uncached scrape                                                                                                                                        |
+| `openwa_unhandled_rejections_total`          | counter   | `kind`                              | Unhandled promise rejections since process start (`other` or `page_context_lost`)                                                                                                                  |
+| `openwa_queue_jobs`                          | gauge     | `queue`, `state`                    | BullMQ jobs per queue in `wait`/`active`/`delayed`/`failed` (cluster-wide, from Redis)                                                                                                             |
+| `openwa_stats_available`                     | gauge     | —                                   | 1 when the last overview read of the database-derived series below succeeded or a kept result under 5 minutes old stands in, else 0                                                                |
+| `openwa_sessions_total`                      | gauge     | —                                   | Configured sessions                                                                                                                                                                                |
+| `openwa_sessions_active`                     | gauge     | —                                   | READY (active) sessions                                                                                                                                                                            |
+| `openwa_sessions`                            | gauge     | `status`                            | Session count per status                                                                                                                                                                           |
+| `openwa_messages_total`                      | gauge     | `direction` (`incoming`/`outgoing`) | Current stored messages by direction                                                                                                                                                               |
+| `openwa_messages_failed_total`               | gauge     | —                                   | Current messages in FAILED state                                                                                                                                                                   |
+| `openwa_webhook_delivery_failures_total`     | counter   | —                                   | Webhook delivery failures since process start: retries exhausted, never sent, or stopped by shutdown between direct retries                                                                        |
+| `openwa_ingress_dedup_body_mismatches_total` | counter   | none                                | Ingress requests with different body bytes under an existing delivery id since process start                                                                                                       |
+| `openwa_session_reconnect_attempts_total`    | counter   | —                                   | Reconnect attempts scheduled across all sessions since process start                                                                                                                               |
+| `openwa_session_reconnect_loop_alerts_total` | counter   | —                                   | Reconnect-loop alerts emitted since process start                                                                                                                                                  |
+| `openwa_sessions_restricted`                 | gauge     | —                                   | Sessions whose account WhatsApp is currently restricting; a passkey request counts until `ready`, a delete or a restart                                                                            |
+| `openwa_inbound_media_downloads_total`       | counter   | `outcome`                           | Inbound media download outcomes since process start (`ok`, `omitted_cap`, `omitted_error`, `omitted_timeout`)                                                                                      |
+| `openwa_send_pacing_refusals_total`          | counter   | `reason`                            | Sends refused by the pacing governor since process start                                                                                                                                           |
+| `http_requests_total`                        | counter   | `method`, `route`, `status`         | API (`/api`) requests by method, route and status, refusals and preflights included (`(unmatched)`); `499` if the client left during handling, `408`/`503` for a dropped body; Bull Board excluded |
+| `http_request_duration_seconds`              | histogram | `method`, `route`                   | HTTP request duration (`_bucket` / `_sum` / `_count`)                                                                                                                                              |
 
 The last two are deliberately **unprefixed** so a generic RED dashboard or alert rule matches them
 without knowing anything about OpenWA. They come from `src/common/metrics/request-metrics.ts`, which
 `render()` splices into the same output.
 
+A ready-made Grafana dashboard for these series is in [`examples/grafana/`](./examples/grafana/README.md).
+
+The `status` label is the status the gateway sent. A request that ends without one is counted under the status
+below, so a dropped upload is not mistaken for a success: `499` when the client closed the connection while the
+gateway was still working on the request and had sent nothing (this replaces the status that was set on the response
+before the handler ran, usually `200` or `201`), `408` when the gateway dropped a body that stalled or fell behind the
+pace `REQUEST_TIMEOUT_MS` allows, and `503` when it dropped a chunked body that outgrew its share of the in-flight body
+budget, the budget itself or the unkeyed pool. A drop is counted under its own status, not under the error the cut
+upload then raised (a multipart upload answers `500` on the dead connection). A drop cuts the connection, so the client
+sees it close, not these codes; the gateway also logs one warning naming the reason, the client address, the sizes and
+the path (at most ten a minute). A client that abandons a JSON or form body while it is still arriving is counted `400`,
+the answer the body parser writes for an aborted request; the same client leaving a multipart upload that a route is
+reading is counted `499`. A request that Node cuts at `REQUEST_TIMEOUT_MS` while its body is arriving is counted like a
+client that left, `400` or `499` by the same rule (the `408` Node writes goes straight to the socket, past these
+series). A request cut off before routing is counted under `(unmatched)`. A response that had already started when the
+request was cut keeps the status it sent.
+
 Not every row appears on every scrape, and the difference matters when you write alerts. The
 database-derived series (`openwa_sessions*`, `openwa_messages*`) are **omitted entirely** when the
-overview cannot be read — `openwa_stats_available` is what tells the two cases apart, so alert on it
+overview read failed, or is late with no result from the last 5 minutes — `openwa_stats_available` is what tells the two cases apart, so alert on it
 rather than reading a missing series as zero. `openwa_send_pacing_refusals_total` appears only once
 the governor has refused something. `openwa_queue_jobs` appears only with `QUEUE_ENABLED=true`, and a
 queue whose counts cannot be read within 2 s is left out of that scrape. For these, `absent()` is the
 correct alerting primitive.
 
-Two rows need care when aggregating. `openwa_queue_jobs` is read from the shared Redis, so every node
-reports the same cluster-wide value: aggregate it with `max`, not `sum`. The event-loop delay window
+Several rows need care when aggregating across replicas. `openwa_queue_jobs` is read from shared Redis,
+and the database-derived stats gauges (`openwa_sessions_total`, `openwa_sessions_active`,
+`openwa_sessions`, `openwa_messages_total`, `openwa_messages_failed_total`) are read from the shared data
+database, so every replica reports the same cluster-wide values: aggregate them with `max`, not `sum`. The event-loop delay window
 runs from the previous uncached render (renders are cached for 5 s), so with several scrapers it is
-shared between them. `openwa_unhandled_rejections_total{kind="page_context_lost"}` counts the expected
-whatsapp-web.js navigation rejections; alert on `kind="other"`.
+shared between them, and scrapes that arrive while a render is running share that render. `openwa_unhandled_rejections_total{kind="page_context_lost"}` counts the expected
+Puppeteer rejections a page navigation or an engine teardown leaves without an owner; alert on
+`kind="other"`. A whatsapp-web.js session reports a failed re-inject into its reloaded page itself, as a
+`page_reinject_failed` warning naming the session, so that one is not counted here. A re-inject that
+loads its helpers but then fails to attach the event listeners raises neither signal and emits no
+`ready`. The patched client resets its `eventsAttached` marker whenever a page without the helpers
+starts attaching, so the liveness probe does not take the helpers alone as a recovered reload: the
+session stays `READY` with sends working until the 3-minute recovery bound after the reload has
+passed, and the watchdog then restarts it after two failed probes in a row (a minute apart). An
+install whose ready-sync patch is missing or still the earlier version (the startup log names it)
+cannot tell a page that lost its listeners from a healthy one and keeps the older behavior: inbound
+messages can stop arriving until the session is restarted or WhatsApp Web reloads its page again (the
+new page runs the whole inject again, listeners included).
 
 `src/common/docs-metrics-list.spec.ts` compares this table against the metric names declared in
 `metrics.service.ts` and `request-metrics.ts`, and checks that every helper `render()` splices in is
@@ -995,72 +1127,21 @@ seen, so keep new renderers on that composition.
 
 > **The database-derived series can be absent.** `openwa_sessions_*`, `openwa_messages_*` and the per-status
 > breakdown come from `StatsService.getOverview()`, which is memoized for `STATS_CACHE_TTL_MS` (default 30 s,
-> shared with `GET /api/stats/overview`) behind the 5 s render cache. If that read fails — an outage, a statement
-> timeout, pool exhaustion, a `SQLITE_BUSY` under load — they are OMITTED rather than reported as zero, and
-> `openwa_stats_available` goes to 0. The process, HTTP and webhook series keep being served, so `up` stays 1
+> shared with `GET /api/stats/overview`) behind the 5 s render cache. If that read fails, or takes over 2 s with no result from the last 5 minutes to serve — an
+> outage, a statement timeout, pool exhaustion, a `SQLITE_BUSY` under load — they are OMITTED rather than reported
+> as zero, and `openwa_stats_available` goes to 0. The process, HTTP and webhook series keep being served, so `up` stays 1
 > and still means "the process is alive". Alert on `openwa_stats_available == 0` for the degradation itself;
 > an alert written as `openwa_sessions_active == 0` would never fire for it, and one written with `absent()`
 > would. Because of the two caches, `openwa_stats_available` can keep reporting 1, and the series their last
-> values, for up to `STATS_CACHE_TTL_MS` + 5 s after the data database fails, so expect an alert on it to fire
-> up to that much later; a `for:` adds to that delay rather than offsetting it. `STATS_CACHE_TTL_MS=0` makes
+> values, for up to `STATS_CACHE_TTL_MS` + 5 s after the data database fails. When the database stops answering
+> instead of failing, the last kept result stands in for the late read, so it can keep reporting 1 for up to 5
+> minutes after the last good read started. Expect an alert on it to fire up to that much later; a `for:` adds to
+> that delay rather than offsetting it. `STATS_CACHE_TTL_MS=0` makes
 > the signal live at the cost of a full overview query per render.
 
 ### Grafana Dashboard Definition
 
-```json
-// monitoring/grafana/dashboards/openwa.json — panels use the openwa_* metrics OpenWA exports
-{
-  "title": "OpenWA Dashboard",
-  "uid": "openwa-main",
-  "panels": [
-    {
-      "title": "Active Sessions",
-      "type": "stat",
-      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
-      "targets": [{ "expr": "openwa_sessions_active" }]
-    },
-    {
-      "title": "Stored Outgoing Messages",
-      "type": "stat",
-      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
-      "targets": [{ "expr": "openwa_messages_total{direction=\"outgoing\"}" }]
-    },
-    {
-      "title": "Failed Messages",
-      "type": "stat",
-      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
-      "targets": [{ "expr": "openwa_messages_failed_total" }]
-    },
-    {
-      "title": "Sessions by Status",
-      "type": "timeseries",
-      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
-      "targets": [{ "expr": "openwa_sessions", "legendFormat": "{{status}}" }]
-    },
-    {
-      "title": "Stored Messages by Direction",
-      "type": "timeseries",
-      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
-      "targets": [{ "expr": "openwa_messages_total", "legendFormat": "{{direction}}" }]
-    },
-    {
-      "title": "Process Memory",
-      "type": "timeseries",
-      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
-      "targets": [
-        { "expr": "openwa_process_resident_memory_bytes / 1024 / 1024", "legendFormat": "RSS (MB)" },
-        { "expr": "openwa_process_heap_used_bytes / 1024 / 1024", "legendFormat": "Heap used (MB)" }
-      ]
-    },
-    {
-      "title": "Uptime",
-      "type": "stat",
-      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
-      "targets": [{ "expr": "openwa_process_uptime_seconds" }]
-    }
-  ]
-}
-```
+The dashboard is [`examples/grafana/openwa-overview.json`](./examples/grafana/openwa-overview.json). Its [README](./examples/grafana/README.md) covers the import and the dashboards provider the Compose stack above does not define.
 
 ### Structured Logging
 
@@ -1071,7 +1152,22 @@ configured for stdout alone drops exactly the lines you most want. `LOG_LEVEL`
 (`error|warn|info|debug|verbose`) sets verbosity and `LOG_FORMAT` (`json|pretty`) the rendering,
 defaulting to `json` under `NODE_ENV=production` and `pretty` elsewhere. Metadata whose **key name**
 looks like a secret (password, token, api-key, authorization, …) keeps the key and has its **value**
-replaced with `[REDACTED]` before the line is written.
+replaced with `[REDACTED]` before the line is written, at any depth. A log call never throws on its
+metadata: an object that contains itself is written with `[Circular]` in its place, and below the fifth
+level at most 1000 more objects and arrays are copied, the rest written as `[Truncated]`. So is an array,
+Map, Set or object with more entries than that allowance has left (a list of 1000 numbers at the sixth
+level), and, at any level, an array, Map or Set of more than a million entries. A Map is counted as the arrays
+it is written as: its list of pairs, and each pair an array of two, which below the fifth level is one more of
+those 1000. At every level one call copies at most two million entries in all (the keys of its objects plus the
+lengths of its arrays, so three to a Map's pair: one of more than 666,666 pairs loses its last pairs) and writes at
+most 2^26 (about 67 million) characters of string values, key names and BigInt text (sixteen to the digit, as
+a long BigInt's text costs that much more to build, so one of more than 2^22 digits is `[Truncated]` even alone); a
+value referenced again is counted again at each use, and what no longer fits is written as `[Truncated]`.
+A value that keeps its data outside its own properties is written readably, at any depth: an Error as its
+`name`, `message` and `stack` before its own properties, a Date as its ISO text (`Invalid Date` when it holds
+none), a boxed string, number or boolean as its value, a Buffer or typed array as its `type` and `length`, never
+its bytes, a Map as an array of `[key, value]` pairs (the value of a secret-named string key redacted) and a Set
+as an array of its values.
 
 The same logger is installed as Nest's framework logger, so framework lines (route mapping, unhandled
 exception stacks from the exception handler) follow `LOG_LEVEL` and `LOG_FORMAT` and carry the
@@ -1136,7 +1232,7 @@ and retention are the operator's to set up around the archive (see the
 ```mermaid
 flowchart TB
     subgraph Script["scripts/backup.sh (one run)"]
-        MAIN[(main.sqlite)] --> SNAP[sqlite3 .backup]
+        MAIN[(main.sqlite)] -. MAIN_DATABASE_TYPE=sqlite .-> SNAP[sqlite3 .backup]
         DATA[(data store)] --> SNAP
         DATA -. DATABASE_TYPE=postgres .-> DUMP[pg_dump]
         STATE["sessions/, baileys/, media/,<br/>plugin-packages/, plugin-state/,<br/>.env.generated, .api-key"] --> COPY[copy]
@@ -1166,10 +1262,14 @@ find ./backups -name 'openwa-backup-*.tar.gz' -mtime +30 -delete
 ### Backup Script
 
 Use the shipped [`scripts/backup.sh`](../scripts/backup.sh); do not maintain a second inline copy.
-It captures the always-SQLite `main.sqlite`, the configured data database, whatsapp-web.js session
-state (`SESSION_DATA_PATH`), Baileys auth state (`BAILEYS_AUTH_DIR`, default `./data/baileys`), local
-media, installed plugin packages, plugin registry/state, and generated secret/config files. See the
-authoritative [backup runbook](./11-operational-runbooks.md#runbook-database-backup).
+It captures `main.sqlite` via `sqlite3 .backup` when `MAIN_DATABASE_TYPE=sqlite` (omitted when
+`MAIN_DATABASE_TYPE=postgres`, where it is included in `pg_dump` when sharing PostgreSQL with
+`DATABASE_TYPE=postgres` or must be dumped separately when using a separate PostgreSQL
+host/database/schema or `DATABASE_TYPE=sqlite`), the configured data database, whatsapp-web.js
+session state (`SESSION_DATA_PATH`), Baileys auth state (`BAILEYS_AUTH_DIR`, default
+`./data/baileys`), local media, installed plugin packages, plugin registry/state, and generated
+secret/config files. See the authoritative
+[backup runbook](./11-operational-runbooks.md#runbook-database-backup).
 
 ### Recovery Procedure
 
@@ -1195,11 +1295,17 @@ Size up from your own monitoring.
 
 ### Horizontal Scaling
 
-**Not currently supported.** OpenWA is a single-process application with in-memory engine state, so
-multiple replicas against a shared session volume corrupt WhatsApp auth. Run exactly **one** API
-instance per session-data volume (`replicas: 1`). Session claims and leases ship; the rest of the design
-that would be required to scale out is documented — as a future design sketch, not a shipped feature —
-in [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md).
+**Opt-in multi-replica HA (single-replica default).** OpenWA defaults to `replicaCount: 1` on
+SQLite. Multi-replica horizontal scaling is supported on a Kubernetes StatefulSet where each pod
+mounts its own PVC for `/app/data` (never mount a shared LocalAuth/Baileys volume across replicas)
+and every replica shares PostgreSQL for both `data` and `main` (`DATABASE_TYPE=postgres`,
+`MAIN_DATABASE_TYPE=postgres`), Redis (`REDIS_ENABLED=true`), `SESSION_PROXY_SECRET`, and
+`API_KEY_PEPPER`, with per-replica `NODE_ID` and `NODE_URL` (injected automatically by the Helm
+chart when `replicaCount > 1`). Live WhatsApp engines stay pinned to the owning replica via
+PostgreSQL session leases, while non-owner replicas forward session-scoped requests to the owner
+and fan out WebSocket events over Redis. See
+[13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) for deployment manifests, prerequisites,
+and remaining pod-local limits.
 
 ---
 

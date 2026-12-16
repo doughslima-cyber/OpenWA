@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
+import { ToStrictString } from '../../../common/utils/strict-boolean';
 
 /** `PUT /api/sessions/:sessionId/meta/account`: only the token can change; a new number is a new session. */
 export class UpdateMetaCloudAccountDto {
@@ -9,6 +10,7 @@ export class UpdateMetaCloudAccountDto {
     maxLength: 2048,
     example: 'EAAG...',
   })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(2048)

@@ -5,7 +5,7 @@ package openwa
 // HealthResponse is the /health payload.
 type HealthResponse struct {
 	Status    string `json:"status"`
-	Timestamp string `json:"timestamp,omitempty"`
+	Timestamp string `json:"timestamp"`
 	Version   string `json:"version,omitempty"`
 }
 
@@ -28,10 +28,11 @@ type HealthReadyResponse struct {
 // engine the gateway runs, and whether the key is restricted to selected
 // sessions.
 type AuthValidateResponse struct {
-	Valid      bool   `json:"valid"`
-	Role       string `json:"role,omitempty"`
-	EngineType string `json:"engineType,omitempty"`
-	Scoped     bool   `json:"scoped,omitempty"`
+	Valid             bool     `json:"valid"`
+	Role              string   `json:"role,omitempty"`
+	EngineType        string   `json:"engineType,omitempty"`
+	Scoped            bool     `json:"scoped,omitempty"`
+	DeniedPermissions []string `json:"deniedPermissions,omitempty"`
 }
 
 // ── Template ───────────────────────────────────────────
@@ -74,7 +75,7 @@ type UpdateTemplateRequest struct {
 type LabelRecord struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
-	HexColor string `json:"hexColor,omitempty"`
+	HexColor string `json:"hexColor"`
 }
 
 // AddLabelRequest applies a label to a chat.

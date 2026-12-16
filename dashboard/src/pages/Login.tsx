@@ -5,16 +5,27 @@ import { GithubIcon } from '../components/GithubIcon';
 import { CustomSelect } from '../components/CustomSelect';
 import { BrandLogo } from '../components/BrandLogo';
 import { languageOptions, resolveSupportedLanguage, type SupportedLanguage } from '../i18n';
+import { authApi } from '../services/api';
 import { signIn, SignInError, storeSignedInUser } from '../services/users';
+import { normalizeDeniedPermissions } from '../utils/authLifecycle';
 import './Login.css';
 
 const PASSWORD_MIN = 10;
 
-interface LoginProps {
-  onLogin: (apiKey: string, role?: string, engineType?: string, scoped?: boolean) => void;
+export interface LoginSessionResult {
+  role?: string;
+  engineType?: string;
+  scoped?: boolean;
+  apiKeyId?: string;
+  deniedPermissions?: string[];
 }
 
-export function Login({ onLogin }: LoginProps) {
+interface LoginProps {
+  onLogin: (session: LoginSessionResult) => void;
+  notice?: string;
+}
+
+export function Login({ onLogin, notice }: LoginProps) {
   const { t, i18n } = useTranslation();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -57,8 +68,37 @@ export function Login({ onLogin }: LoginProps) {
         setMustChoose(true);
         return;
       }
+      // The key the sign-in minted is exchanged for the HttpOnly browser session cookie (POST /auth/session), so
+      // the tab keeps no key; the exchange returns the non-secret session metadata the app hydrates from.
+      const response = await authApi.createSession(result.apiKey);
+      const data: {
+        valid?: unknown;
+        role?: string;
+        engineType?: string;
+        scoped?: unknown;
+        apiKeyId?: unknown;
+        deniedPermissions?: unknown;
+      } = await response.json().catch(() => ({}));
+      // A 200 is the gateway's answer only if it says the session is valid: a reverse proxy serving the app's HTML
+      // for a misrouted /api would otherwise sign the user in as a viewer.
+      if (!response.ok || data.valid !== true) {
+        setError(t('login.connectionError'));
+        return;
+      }
+      // The exchange answers 200 even when the browser drops its cookie (the API on another site, blocked
+      // cookies), and every request after it would answer 401 and land back here with no message.
+      if ((await authApi.getSession()).status === 401) {
+        setError(t('login.sessionNotKept'));
+        return;
+      }
       storeSignedInUser(result.user);
-      onLogin(result.apiKey, result.role, result.engineType, result.scoped);
+      onLogin({
+        role: data.role,
+        engineType: typeof data.engineType === 'string' ? data.engineType : undefined,
+        scoped: data.scoped === true,
+        apiKeyId: typeof data.apiKeyId === 'string' && data.apiKeyId.length > 0 ? data.apiKeyId : undefined,
+        deniedPermissions: normalizeDeniedPermissions(data.deniedPermissions),
+      });
     } catch (err) {
       const code = err instanceof SignInError ? err.code : 'NETWORK';
       setError(
@@ -102,6 +142,12 @@ export function Login({ onLogin }: LoginProps) {
           />
         </div>
 
+        {notice && (
+          <div className="login-notice" role="alert">
+            {notice}
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="login-form">
           {mustChoose && (
             <p className="login-notice" role="status">
@@ -134,6 +180,8 @@ export function Login({ onLogin }: LoginProps) {
                 onChange={e => setPassword(e.target.value)}
                 placeholder={t('login.passwordPlaceholder')}
                 className={error ? 'error' : ''}
+                aria-invalid={error ? true : undefined}
+                aria-describedby={error ? 'apiKey-error' : undefined}
               />
               <button
                 type="button"
@@ -144,7 +192,11 @@ export function Login({ onLogin }: LoginProps) {
                 {showPassword ? <EyeOff size={20} /> : <Eye size={20} />}
               </button>
             </div>
-            {error && !mustChoose && <span className="error-message">{error}</span>}
+            {error && !mustChoose && (
+              <span id="apiKey-error" className="error-message" role="alert">
+                {error}
+              </span>
+            )}
           </div>
 
           {mustChoose && (

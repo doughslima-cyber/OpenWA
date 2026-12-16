@@ -1,6 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { snake, methodsInSummaryCell, summaryRow, sectionMethods, slice, harvestShipped } from './check-sdk-docs.mjs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  snake,
+  methodsInSummaryCell,
+  summaryRow,
+  sectionMethods,
+  slice,
+  harvestShipped,
+  webhookSignatureDocProblems,
+} from './check-sdk-docs.mjs';
 
 test('snake-cases a JS method into the Python spelling', () => {
   assert.equal(snake('getQrCode'), 'get_qr_code');
@@ -85,5 +97,70 @@ test('harvests the real client surface, and every resource has at least one meth
   for (const [resource, methods] of shipped) {
     assert.ok(methods.length > 0, `${resource} harvested no methods`);
     assert.ok(!methods.includes('constructor'), `${resource} harvested its constructor`);
+  }
+});
+
+test('harvests async methods and arrow-function properties, not plain properties or private methods', () => {
+  // Either form ships a public method; missing it let one go out undocumented with the gate green.
+  const dir = mkdtempSync(join(tmpdir(), 'sdk-docs-'));
+  try {
+    writeFileSync(
+      join(dir, 'fake.ts'),
+      [
+        'export class FakeResource {',
+        '  constructor(private readonly client: unknown) {}',
+        '  list(): void {}',
+        '  async create(): Promise<void> {}',
+        '  remove = (id: string): void => {};',
+        '  update = async (id: string): Promise<void> => {};',
+        "  label = 'not a method';",
+        '  private helper(): void {}',
+        '}',
+      ].join('\n'),
+    );
+    const root = fileURLToPath(new URL('..', import.meta.url));
+    assert.deepEqual(harvestShipped(relative(root, dir)).get('fake'), ['list', 'create', 'remove', 'update']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('webhookSignatureDocProblems passes on the repository READMEs and flags missing guidance in any of the six', () => {
+  assert.deepEqual(webhookSignatureDocProblems(), []);
+
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'sdk-docs-webhook-'));
+  try {
+    const readmes = [
+      'sdk/README.md',
+      'sdk/javascript/README.md',
+      'sdk/python/README.md',
+      'sdk/go/README.md',
+      'sdk/java/README.md',
+      'sdk/php/README.md',
+    ];
+    for (const rel of readmes) {
+      const target = join(dir, rel);
+      mkdirSync(join(target, '..'), { recursive: true });
+      writeFileSync(target, readFileSync(join(root, rel), 'utf8'));
+    }
+    assert.deepEqual(webhookSignatureDocProblems(dir), []);
+
+    // Drop "no timestamp" from Go README and verify it is flagged.
+    const goPath = join(dir, 'sdk/go/README.md');
+    const origGo = readFileSync(goPath, 'utf8');
+    writeFileSync(goPath, origGo.replace('no timestamp', 'a signed timestamp'));
+    const goProblems = webhookSignatureDocProblems(dir);
+    assert.ok(goProblems.some(p => p.includes('sdk/go/README.md') && p.includes('no timestamp')));
+    writeFileSync(goPath, origGo);
+
+    // Drop "unsigned" from sdk/README.md and verify it is flagged.
+    const topPath = join(dir, 'sdk/README.md');
+    const origTop = readFileSync(topPath, 'utf8');
+    writeFileSync(topPath, origTop.replace(/unsigned/gi, 'checked'));
+    const topProblems = webhookSignatureDocProblems(dir);
+    assert.ok(topProblems.some(p => p.includes('sdk/README.md') && p.includes('unsigned')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

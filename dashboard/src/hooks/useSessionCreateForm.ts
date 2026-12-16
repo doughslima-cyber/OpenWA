@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { sessionApi, type Session } from '../services/api';
 import { metaCloudApi, metaErrorText, type SessionCreateMetaCloud } from '../services/metaCloud';
@@ -52,6 +52,15 @@ export function useSessionCreateForm({ onCreated, onFailed }: UseSessionCreateFo
   const metaCloudIncomplete =
     engine === 'meta-cloud' &&
     !(metaCloud.phoneNumberId.trim() && metaCloud.wabaId.trim() && metaCloud.accessToken.trim());
+  // Counts what turns the form into a newer draft: an edit, or the modal opening again. A create that answers after
+  // either leaves that draft alone. Closing the modal is not one, so a cancelled create still clears the form.
+  const draftEdits = useRef(0);
+  const edited =
+    <T>(set: (value: T) => void) =>
+    (value: T) => {
+      draftEdits.current += 1;
+      set(value);
+    };
 
   const resetProxyFields = () => {
     setUseProxy(false);
@@ -74,6 +83,7 @@ export function useSessionCreateForm({ onCreated, onFailed }: UseSessionCreateFo
     // directly, so a button-only check creates a session with no proxy while the toggle says on.
     if (engine === 'qr' && useProxy && !isValidProxyUrl(proxyUrl.trim())) return;
     if (metaCloudIncomplete) return;
+    const submittedAt = draftEdits.current;
     try {
       setCreating(true);
       const newSession =
@@ -87,9 +97,11 @@ export function useSessionCreateForm({ onCreated, onFailed }: UseSessionCreateFo
               newSessionName,
               useProxy && proxyUrl.trim() ? { proxyUrl: proxyUrl.trim() } : undefined,
             );
-      setNewSessionName('');
-      resetProxyFields();
-      setShowCreateModal(false);
+      if (draftEdits.current === submittedAt) {
+        setNewSessionName('');
+        resetProxyFields();
+        setShowCreateModal(false);
+      }
       toast.success(t('sessions.create.successTitle'), t('sessions.create.successDesc', { name: newSession.name }));
       onCreated(newSession);
     } catch (err) {
@@ -103,19 +115,22 @@ export function useSessionCreateForm({ onCreated, onFailed }: UseSessionCreateFo
 
   return {
     showCreateModal,
-    setShowCreateModal,
+    setShowCreateModal: (open: boolean) => {
+      if (open) draftEdits.current += 1;
+      setShowCreateModal(open);
+    },
     newSessionName,
-    setNewSessionName,
+    setNewSessionName: edited(setNewSessionName),
     useProxy,
-    setUseProxy,
+    setUseProxy: edited(setUseProxy),
     proxyUrl,
-    setProxyUrl,
+    setProxyUrl: edited(setProxyUrl),
     creating,
     handleCreate,
     engine,
-    setEngine,
+    setEngine: edited(setEngine),
     metaCloud,
-    setMetaCloud,
+    setMetaCloud: edited(setMetaCloud),
     metaCloudIncomplete,
   };
 }

@@ -1,8 +1,16 @@
+import { captureSessionWrites, SessionWriteScope } from '../../common/utils/session-write-scope';
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, HttpException, PayloadTooLargeException } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  PayloadTooLargeException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { LoggerService } from '../../common/services/logger.service';
+import { ShutdownService } from '../../common/services/shutdown.service';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { In } from 'typeorm';
+import { DataSource, In, IsNull, Repository } from 'typeorm';
+import { failUnfinishedSessionBatches } from './batch-media.util';
 import {
   BulkMessageService,
   resolveFinalBatchStatus,
@@ -10,6 +18,7 @@ import {
   resolveMaxConcurrentBatches,
 } from './bulk-message.service';
 import { MessageBatch, BatchStatus, BatchMessageStatus, BatchMessageResult } from './entities/message-batch.entity';
+import { MessageBatchResult } from './entities/message-batch-result.entity';
 import { MessageStatus } from './entities/message.entity';
 import { SendBulkMessageDto } from './dto/bulk-message.dto';
 import { EngineRegistry } from '../../engine/engine-registry.service';
@@ -17,12 +26,16 @@ import type { IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.in
 import { MessageService } from './message.service';
 import { SendPacingService, SEND_PACING_LIMITED } from './send-pacing.service';
 import { SessionOwnershipService } from '../session/session-ownership.service';
+import { SessionService } from '../session/session.service';
 import { HookManager } from '../../core/hooks';
-import { SsrfBlockedError } from '../../common/security/ssrf-guard';
+import { SsrfBlockedError, SSRF_BLOCKED_CLIENT_MESSAGE } from '../../common/security/ssrf-guard';
 import { EnginePageError } from '../../common/errors/engine-page.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
+import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
+import { markNothingSent, markOutcomeUnknown } from '../../common/errors/engine-not-sent.error';
+import * as offThreadReads from '../../database/off-thread-reads';
 
 /** Regression lock for the terminal-status decision (cancel-clobber + stopOnError overwrite bugs). */
 describe('resolveFinalBatchStatus', () => {
@@ -64,7 +77,7 @@ describe('resolveMaxConcurrentBatches', () => {
 /** Regression lock: orphaned (restart-interrupted) PROCESSING batches are transitioned. */
 describe('BulkMessageService.onApplicationBootstrap', () => {
   let service: BulkMessageService;
-  let repo: { find: jest.Mock; save: jest.Mock; update: jest.Mock };
+  let repo: { find: jest.Mock; findOne: jest.Mock; save: jest.Mock; update: jest.Mock };
   const failedWrite = (id: string): [object, unknown] => [
     { id, status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]) },
     expect.objectContaining({ status: BatchStatus.FAILED }) as unknown,
@@ -73,6 +86,11 @@ describe('BulkMessageService.onApplicationBootstrap', () => {
   beforeEach(async () => {
     repo = {
       find: jest.fn().mockResolvedValue([]),
+      // A reaper scans ids, then reads each row whole: that read answers from the rows the scan was given.
+      findOne: jest.fn(async ({ where }: { where: { id: string } }) => {
+        const scanned = (await repo.find.mock.results.at(-1)?.value) as MessageBatch[] | undefined;
+        return scanned?.find(batch => batch.id === where.id) ?? null;
+      }),
       save: jest.fn().mockImplementation(b => Promise.resolve(b)),
       update: jest.fn().mockResolvedValue({ affected: 1 }),
     };
@@ -112,6 +130,7 @@ describe('BulkMessageService.onApplicationBootstrap', () => {
     await service.onApplicationBootstrap();
 
     expect(repo.find).toHaveBeenCalledWith({
+      select: { id: true, sessionId: true },
       where: { status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]) },
     });
     expect(repo.update).toHaveBeenCalledWith(...failedWrite('b1'));
@@ -178,6 +197,7 @@ describe('BulkMessageService.onApplicationBootstrap', () => {
     const reaped = await service.reapProcessingBatches('sess-a', 'session adopted from a lapsed node');
 
     expect(repo.find).toHaveBeenCalledWith({
+      select: { id: true },
       where: { status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]), sessionId: 'sess-a' },
     });
     expect(reaped).toBe(1);
@@ -236,6 +256,7 @@ describe('BulkMessageService.onApplicationBootstrap', () => {
     await onAdoption.mock.calls[0][0]('sess-a');
 
     expect(repo.find).toHaveBeenCalledWith({
+      select: { id: true },
       where: { status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]), sessionId: 'sess-a' },
     });
     expect(repo.update).toHaveBeenCalledWith(...failedWrite('b-dead'));
@@ -313,6 +334,109 @@ describe('BulkMessageService.onApplicationBootstrap', () => {
   });
 });
 
+/**
+ * An unfinished batch still holds its media payloads (they are dropped on its terminal write), so a reaper
+ * that reads every unfinished row at once holds all of them together, a live peer's included: after a crash
+ * mid-run that can be more than the restart has room for.
+ */
+describe('reaping unfinished batches', () => {
+  const payload = 'QUJD'.repeat(256);
+  let db: DataSource;
+  let repository: Repository<MessageBatch>;
+  /** Per read, the batches it brought in with their stored messages. */
+  let reads: string[][];
+
+  beforeEach(async () => {
+    db = await new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [MessageBatch],
+      synchronize: true,
+    }).initialize();
+    repository = db.getRepository(MessageBatch);
+    reads = [];
+    const record = <T extends MessageBatch | MessageBatch[] | null>(rows: T): T => {
+      reads.push(([rows ?? []].flat() as MessageBatch[]).filter(row => row.messages).map(row => row.batchId));
+      return rows;
+    };
+    const find = repository.find.bind(repository);
+    const findOne = repository.findOne.bind(repository);
+    jest.spyOn(repository, 'find').mockImplementation(async options => record(await find(options)));
+    jest.spyOn(repository, 'findOne').mockImplementation(async options => record(await findOne(options)));
+  });
+
+  afterEach(() => db.destroy());
+
+  const store = (batchId: string, sessionId: string): Promise<MessageBatch> =>
+    repository.save({
+      batchId,
+      sessionId,
+      status: BatchStatus.PROCESSING,
+      messages: [{ chatId: '628111111111@c.us', type: 'image', content: { image: { base64: payload } } }],
+      options: { delayBetweenMessages: 1000, randomizeDelay: false, stopOnError: false },
+      progress: { total: 1, pending: 1, sent: 0, failed: 0, cancelled: 0 },
+      results: [],
+      currentIndex: 0,
+    } as Partial<MessageBatch>);
+
+  /** A process that may claim only `owned` sessions; every other one is held by a live peer. */
+  const reaper = (owned: string[]): BulkMessageService =>
+    new BulkMessageService(
+      repository,
+      new EngineRegistry(),
+      {} as never,
+      {} as never,
+      {} as never,
+      {
+        claimable: (ids: string[]) => Promise.resolve(ids.filter(id => owned.includes(id))),
+      } as never,
+    );
+
+  const stateOf = async (batchId: string): Promise<[BatchStatus, boolean]> => {
+    const row = await db.manager.findOneByOrFail(MessageBatch, { batchId });
+    return [row.status, JSON.stringify(row.messages).includes(payload)];
+  };
+
+  it('reads the batches it fails one at a time at boot, and never one a live peer holds', async () => {
+    await store('mine-1', 'my-session');
+    await store('mine-2', 'my-session');
+    await store('peers', 'peer-session');
+
+    await reaper(['my-session']).onApplicationBootstrap();
+
+    expect(reads.flat().sort()).toEqual(['mine-1', 'mine-2']);
+    expect(Math.max(...reads.map(read => read.length))).toBe(1);
+    expect(await stateOf('mine-1')).toEqual([BatchStatus.FAILED, false]);
+    expect(await stateOf('peers')).toEqual([BatchStatus.PROCESSING, true]);
+  });
+
+  it('reads the batches it fails one at a time on a takeover, and never one this process still runs', async () => {
+    const running = await store('running', 's1');
+    await store('dead-1', 's1');
+    await store('dead-2', 's1');
+    const bulk = reaper(['s1']);
+    (bulk as unknown as { processingBatches: Map<string, boolean> }).processingBatches.set(running.id, true);
+
+    expect(await bulk.reapProcessingBatches('s1', 'session taken from a lapsed node')).toBe(2);
+
+    expect(reads.flat().sort()).toEqual(['dead-1', 'dead-2']);
+    expect(Math.max(...reads.map(read => read.length))).toBe(1);
+    expect(await stateOf('dead-1')).toEqual([BatchStatus.FAILED, false]);
+    expect(await stateOf('running')).toEqual([BatchStatus.PROCESSING, true]);
+  });
+
+  it("reads a session's batches one at a time when it fails them all", async () => {
+    await store('one', 's1');
+    await store('two', 's1');
+
+    await failUnfinishedSessionBatches(db, 's1');
+
+    expect(reads.flat().sort()).toEqual(['one', 'two']);
+    expect(Math.max(...reads.map(read => read.length))).toBe(1);
+    expect(await stateOf('two')).toEqual([BatchStatus.FAILED, false]);
+  });
+});
+
 /** Regression lock: an SSRF block (which names the internal host/IP) must not be stored verbatim. */
 describe('sanitizeBatchError', () => {
   it('replaces an SSRF block message with a generic one (no internal address leak)', () => {
@@ -340,17 +464,19 @@ describe('sanitizeBatchError', () => {
 
 describe('BulkMessageService.processBatch', () => {
   let service: BulkMessageService;
-  let repo: { findOne: jest.Mock; save: jest.Mock; update: jest.Mock };
+  let repo: { findOne: jest.Mock; save: jest.Mock; update: jest.Mock; delete: jest.Mock };
   let messageService: { saveOutgoingMessage: jest.Mock };
   let engine: {
     sendTextMessage: jest.Mock;
     sendImageMessage?: jest.Mock;
     sendVideoMessage?: jest.Mock;
     sendAudioMessage?: jest.Mock;
+    sendDocumentMessage?: jest.Mock;
   };
   let engines: EngineRegistry;
   let hookManager: { execute: jest.Mock };
   let pacing: { assertSendAllowed: jest.Mock; recordSendFailure: jest.Mock; recordSendSuccess: jest.Mock };
+  let shutdown: ShutdownService;
 
   const makeBatch = (messageCount: number): MessageBatch =>
     ({
@@ -391,6 +517,7 @@ describe('BulkMessageService.processBatch', () => {
       save: jest.fn().mockImplementation(b => Promise.resolve(b)),
       // Guarded status writes: default to "the row matched" (1 affected), as when no cancel committed.
       update: jest.fn().mockResolvedValue({ affected: 1 }),
+      delete: jest.fn().mockResolvedValue({ affected: 1 }),
     };
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -403,13 +530,19 @@ describe('BulkMessageService.processBatch', () => {
           useValue: pacing,
         },
         { provide: HookManager, useValue: hookManager },
+        ShutdownService,
       ],
     }).compile();
     service = module.get<BulkMessageService>(BulkMessageService);
+    shutdown = module.get(ShutdownService);
   });
 
   const runProcessBatch = (): Promise<void> =>
-    (service as unknown as { processBatch: (id: string) => Promise<void> }).processBatch('b1');
+    (
+      service as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch('b1', false, captureSessionWrites(repo, 's1'));
 
   const inFlightMarkers = (): Map<string, boolean> =>
     (service as unknown as { processingBatches: Map<string, boolean> }).processingBatches;
@@ -506,6 +639,22 @@ describe('BulkMessageService.processBatch', () => {
     expect(inFlightMarkers().get('b1')).toBe(false);
   });
 
+  // A read ahead on the reader thread runs after any already under way there, for as long as their rows take.
+  it('fails an in-flight batch on shutdown without waiting for the reader thread', async () => {
+    const warm = jest.spyOn(offThreadReads, 'warmFind').mockReturnValue(new Promise<void>(() => undefined));
+    repo.findOne.mockResolvedValueOnce(makeBatch(1));
+    inFlightMarkers().set('b1', true);
+    repo.update.mockResolvedValueOnce({ affected: 1 });
+
+    let ended = false;
+    void service.onModuleDestroy().then(() => (ended = true));
+    for (let turn = 0; turn < 20 && !ended; turn++) await new Promise(resolve => setImmediate(resolve));
+    warm.mockRestore();
+
+    expect(ended).toBe(true);
+    expect(inFlightMarkers().get('b1')).toBe(false);
+  });
+
   it('leaves a batch alone on shutdown when it already ended', async () => {
     inFlightMarkers().set('b1', true);
     repo.update.mockResolvedValueOnce({ affected: 0 }); // the batch finished before the shutdown write
@@ -554,6 +703,173 @@ describe('BulkMessageService.processBatch', () => {
     } as never);
 
     expect(inFlightMarkers().get(created.id)).toBe(false);
+  });
+
+  // The shutdown fail reads each registered batch's row, and a row still being written is not there
+  // yet: its guarded write matches nothing. The batch must not start sending once that write lands.
+  it('fails a batch whose row was still being written when shutdown began, and sends nothing', async () => {
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>(resolve => (releaseSave = resolve));
+    Object.assign(repo, { create: jest.fn((b: Partial<MessageBatch>) => ({ ...b })) });
+    repo.save.mockImplementation(async (b: MessageBatch) => {
+      await saveGate;
+      return b;
+    });
+    const pickup = jest.spyOn(service as unknown as { processBatch: () => Promise<void> }, 'processBatch');
+    const created = service.createBatch('s1', {
+      messages: [
+        { chatId: 'c0@c.us', type: 'text', content: { text: 'a' } },
+        { chatId: 'c1@c.us', type: 'text', content: { text: 'b' } },
+      ],
+      options: { delayBetweenMessages: 0, randomizeDelay: false },
+    } as never);
+    await new Promise(resolve => setImmediate(resolve)); // createBatch is parked in save
+    expect(repo.save).toHaveBeenCalledTimes(1);
+
+    repo.findOne.mockResolvedValueOnce(null); // the shutdown read: the row is not there yet
+    repo.update.mockResolvedValueOnce({ affected: 0 });
+    await service.onModuleDestroy();
+
+    repo.findOne.mockImplementationOnce(({ where }: { where: { id: string } }) =>
+      Promise.resolve({ ...makeBatch(2), id: where.id }),
+    ); // the pickup reads the committed PENDING row
+    releaseSave();
+    await expect(created).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await pickup.mock.results[0].value;
+    const batchId = (repo.save.mock.calls as MessageBatch[][])[0][0].id;
+
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
+    expect(repo.update).toHaveBeenLastCalledWith(
+      { id: batchId, status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]) },
+      expect.objectContaining({ status: BatchStatus.FAILED }),
+    );
+    expect(repo.update).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ status: BatchStatus.PROCESSING }),
+    );
+    expect(inFlightMarkers().size).toBe(0);
+    expect((service as unknown as { inFlightBatches: number }).inFlightBatches).toBe(0);
+  });
+
+  it('refuses a new batch once shutdown has begun, before writing its row', async () => {
+    repo.findOne.mockResolvedValue(null); // batchId not taken
+    Object.assign(repo, { create: jest.fn((b: Partial<MessageBatch>) => ({ ...b })) });
+    await service.onModuleDestroy();
+
+    const create = service.createBatch('s1', {
+      messages: [{ chatId: 'c@c.us', type: 'text', content: { text: 'hi' } }],
+    } as never);
+
+    await expect(create).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(repo.save).not.toHaveBeenCalled();
+    expect(inFlightMarkers().size).toBe(0);
+  });
+
+  // The drain (readiness 503) starts SHUTDOWN_DELAY_MS before onModuleDestroy; a batch accepted
+  // then would be failed part-sent once the teardown runs.
+  it('refuses a new batch from the start of the shutdown drain, before writing its row', async () => {
+    repo.findOne.mockResolvedValue(null); // batchId not taken
+    Object.assign(repo, { create: jest.fn((b: Partial<MessageBatch>) => ({ ...b })) });
+    shutdown.markShuttingDown();
+
+    const create = service.createBatch('s1', {
+      messages: [{ chatId: 'c@c.us', type: 'text', content: { text: 'hi' } }],
+    } as never);
+
+    await expect(create).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(repo.save).not.toHaveBeenCalled();
+    expect(inFlightMarkers().size).toBe(0);
+  });
+
+  it('keeps running a batch accepted before the drain until the teardown fails it', async () => {
+    repo.findOne.mockResolvedValueOnce(makeBatch(2));
+    shutdown.markShuttingDown();
+
+    await runProcessBatch();
+
+    expect(engine.sendTextMessage).toHaveBeenCalledTimes(2);
+  });
+
+  // The HTTP server's close waits for the create request, and the database closes after it. A FAILED
+  // write left to the detached pickup could run after that and leave the row PENDING.
+  it('answers 503 to a create whose save overlapped the teardown, only once its row is FAILED', async () => {
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>(resolve => (releaseSave = resolve));
+    Object.assign(repo, { create: jest.fn((b: Partial<MessageBatch>) => ({ ...b })) });
+    repo.save.mockImplementation(async (b: MessageBatch) => {
+      await saveGate;
+      return b;
+    });
+    const created = service.createBatch('s1', {
+      messages: [{ chatId: 'c0@c.us', type: 'text', content: { text: 'a' } }],
+    } as never);
+    await new Promise(resolve => setImmediate(resolve)); // createBatch is parked in save
+
+    repo.findOne.mockResolvedValueOnce(null); // the shutdown read: the row is not there yet
+    repo.update.mockResolvedValueOnce({ affected: 0 });
+    await service.onModuleDestroy();
+
+    let releasePickupRead!: () => void;
+    const pickupRead = new Promise<void>(resolve => (releasePickupRead = resolve));
+    repo.findOne.mockImplementationOnce(async ({ where }: { where: { id: string } }) => {
+      await pickupRead;
+      return { ...makeBatch(1), id: where.id };
+    });
+    let answered = false;
+    const outcome = created.then(
+      () => (answered = true),
+      (error: unknown) => {
+        answered = true;
+        return error;
+      },
+    );
+    releaseSave();
+    await new Promise(resolve => setImmediate(resolve));
+    expect(answered).toBe(false); // still waiting on the pickup's FAILED write
+
+    releasePickupRead();
+    // Nothing was sent, so the caller is told to retry rather than handed a 202 for a dead batch.
+    const error = await outcome;
+    expect(error).toBeInstanceOf(ServiceUnavailableException);
+    const savedId = (repo.save.mock.calls as MessageBatch[][])[0][0].id;
+    expect(repo.update).toHaveBeenLastCalledWith(
+      { id: savedId, status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]) },
+      expect.objectContaining({ status: BatchStatus.FAILED }),
+    );
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
+    // The unsent row is then deleted, so a retry of the same batchId is not a duplicate 400.
+    expect(repo.delete).toHaveBeenCalledWith({ id: savedId, startedAt: IsNull() });
+    expect(repo.delete.mock.invocationCallOrder[0]).toBeGreaterThan(
+      repo.update.mock.invocationCallOrder[repo.update.mock.calls.length - 1],
+    );
+    expect((error as Error).message).not.toContain('new batch ID');
+  });
+
+  it('still answers 503 when the unsent row of an overlapping create cannot be deleted', async () => {
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>(resolve => (releaseSave = resolve));
+    Object.assign(repo, { create: jest.fn((b: Partial<MessageBatch>) => ({ ...b })) });
+    repo.save.mockImplementation(async (b: MessageBatch) => {
+      await saveGate;
+      return b;
+    });
+    const created = service.createBatch('s1', {
+      messages: [{ chatId: 'c0@c.us', type: 'text', content: { text: 'a' } }],
+    } as never);
+    await new Promise(resolve => setImmediate(resolve)); // createBatch is parked in save
+
+    repo.findOne.mockResolvedValueOnce(null); // the shutdown read: the row is not there yet
+    repo.update.mockResolvedValueOnce({ affected: 0 });
+    await service.onModuleDestroy();
+    repo.findOne.mockImplementationOnce(({ where }: { where: { id: string } }) =>
+      Promise.resolve({ ...makeBatch(1), id: where.id }),
+    );
+    repo.delete.mockRejectedValueOnce(new Error('connection closed'));
+    releaseSave();
+
+    // The batchId stays taken, so the caller is told to retry under a new one.
+    await expect(created).rejects.toThrow('under a new batch ID');
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
   });
 
   it('rejects a new batch (before persisting) when the concurrent in-flight cap is reached', async () => {
@@ -735,6 +1051,98 @@ describe('BulkMessageService.processBatch', () => {
     expect(finalPartial.results[0].error?.message).toMatch(/caption/i);
   });
 
+  it('fails an item that would render to hundreds of megabytes without building it', async () => {
+    // 1365 single-brace placeholders fit in a 4096-character text and one 394 KB variable fills each of them:
+    // 537 MB, past the longest string V8 can build, so a render-then-check could only have thrown a RangeError.
+    repo.findOne.mockResolvedValue(batchWithVariables('{a}'.repeat(1365), { a: 'x'.repeat(394_000) }));
+
+    await runProcessBatch();
+
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
+    const finalPartial = (repo.update.mock.calls as Array<[unknown, { results: BatchMessageResult[] }]>).at(-1)![1];
+    expect(finalPartial.results[0].status).toBe(BatchMessageStatus.FAILED);
+    expect(finalPartial.results[0].error?.message).toContain(`Rendered text is ${1365 * 394_000} characters`);
+  });
+
+  // A personalised media send puts its placeholder in `base64`; a 100 KB image is about 137,000 characters.
+  const mediaBatch = (content: Record<string, unknown>, variables: Record<string, string>) => ({
+    ...makeBatch(1),
+    messages: [{ chatId: 'c0@c.us', type: 'image', content, variables }],
+  });
+
+  it('sends a media item whose base64 comes from a variable, past the text cap', async () => {
+    engine.sendImageMessage = jest.fn().mockResolvedValue({ id: 'waimg', timestamp: 222 });
+    const picture = Buffer.alloc(100_000, 7).toString('base64');
+    repo.findOne.mockResolvedValue(
+      mediaBatch({ image: { base64: '{{pic}}', mimetype: 'image/png' } }, { pic: picture }),
+    );
+
+    await runProcessBatch();
+
+    expect(picture.length).toBeGreaterThan(65_536);
+    expect(engine.sendImageMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds text and caption one by one, not as a total', async () => {
+    engine.sendImageMessage = jest.fn().mockResolvedValue({ id: 'waimg', timestamp: 222 });
+    const grown = 'x'.repeat(40 * 1024);
+    repo.findOne.mockResolvedValue(
+      mediaBatch({ text: '{{v}}', caption: '{{v}}', image: { base64: 'AAAA', mimetype: 'image/png' } }, { v: grown }),
+    );
+
+    await runProcessBatch();
+
+    // Each is 40 KiB, under the 64 KiB cap; together they are not, and nothing asks for them together.
+    expect(engine.sendImageMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails a media item whose base64 would render past the media cap without building it', async () => {
+    // 1000 repeats of a 1 MB variable are a billion characters, past what V8 can build as one string.
+    repo.findOne.mockResolvedValue(
+      mediaBatch({ image: { base64: '{{p}}'.repeat(1000), mimetype: 'image/png' } }, { p: 'A'.repeat(1_000_000) }),
+    );
+
+    await runProcessBatch();
+
+    expect(engine.sendImageMessage).not.toHaveBeenCalled();
+    const finalPartial = (repo.update.mock.calls as Array<[unknown, { results: BatchMessageResult[] }]>).at(-1)![1];
+    expect(finalPartial.results[0].status).toBe(BatchMessageStatus.FAILED);
+    expect(finalPartial.results[0].error?.message).toContain('exceeds the maximum allowed size');
+  });
+
+  it('bounds what the other strings of an item may grow by, together', async () => {
+    // Neither the URL nor the filename is text or caption, and each grows by 40 KB, under the cap on its own.
+    const grown = 'x'.repeat(40 * 1024);
+    repo.findOne.mockResolvedValue({
+      ...makeBatch(1),
+      messages: [
+        {
+          chatId: 'c0@c.us',
+          type: 'image',
+          content: { image: { url: 'https://cdn.example/{{v}}.jpg', filename: '{{v}}.jpg', mimetype: 'image/jpeg' } },
+          variables: { v: grown },
+        },
+      ],
+    });
+
+    await runProcessBatch();
+
+    const finalPartial = (repo.update.mock.calls as Array<[unknown, { results: BatchMessageResult[] }]>).at(-1)![1];
+    expect(finalPartial.results[0].status).toBe(BatchMessageStatus.FAILED);
+    expect(finalPartial.results[0].error?.message).toMatch(/grows by \d+ characters, over the 65536-character limit/);
+  });
+
+  it('fails an item whose variable has no text form with the reason, not a TypeError', async () => {
+    repo.findOne.mockResolvedValue(batchWithVariables('hi {{v}}', { v: { toString: 1 } as unknown as string }));
+
+    await runProcessBatch();
+
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
+    const finalPartial = (repo.update.mock.calls as Array<[unknown, { results: BatchMessageResult[] }]>).at(-1)![1];
+    expect(finalPartial.results[0].status).toBe(BatchMessageStatus.FAILED);
+    expect(finalPartial.results[0].error?.message).toBe("Variable 'v' cannot be rendered as text");
+  });
+
   it('still sends an item whose render stays under the cap', async () => {
     repo.findOne.mockResolvedValue(batchWithVariables('hello {{v}}', { v: 'world' }));
 
@@ -820,6 +1228,20 @@ describe('BulkMessageService.processBatch', () => {
         type: 'text',
         status: MessageStatus.SENT,
       }),
+      expect.anything(),
+    );
+  });
+
+  it('hands the number WhatsApp resolved on with the row, when the engine names one', async () => {
+    repo.findOne.mockResolvedValue(makeBatch(1));
+    engine.sendTextMessage.mockResolvedValue({ id: 'wa1', timestamp: 111, resolvedChatId: '551187654321@c.us' });
+
+    await runProcessBatch();
+
+    expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ waMessageId: 'wa1', chatId: 'c0@c.us', resolvedChatId: '551187654321@c.us' }),
+      expect.anything(),
     );
   });
 
@@ -850,10 +1272,12 @@ describe('BulkMessageService.processBatch', () => {
         body: 'clip',
         metadata: { media: { mimetype: 'video/mp4', data: 'AAAA', filename: undefined } },
       }),
+      expect.anything(),
     );
     expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith(
       's1',
       expect.objectContaining({ chatId: 'c1@c.us', body: 'hi', metadata: undefined }),
+      expect.anything(),
     );
   });
 
@@ -871,6 +1295,7 @@ describe('BulkMessageService.processBatch', () => {
     expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith(
       's1',
       expect.objectContaining({ metadata: { media: { mimetype: 'image/jpeg', data: 'AAAA', filename: undefined } } }),
+      expect.anything(),
     );
   });
 
@@ -977,6 +1402,33 @@ describe('BulkMessageService.processBatch', () => {
     expect(warn.mock.calls.flat().join(' ')).not.toContain('10.0.0.1');
   });
 
+  it('logs the guard detail of a blocked media URL, and stores and hands the hook only the generic text', async () => {
+    const batch = makeBatch(1);
+    repo.findOne.mockResolvedValue(batch);
+    engine.sendTextMessage.mockRejectedValueOnce(new SsrfBlockedError('Blocked internal address: 10.0.0.1'));
+    const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation();
+
+    try {
+      await runProcessBatch();
+
+      expect(warn).toHaveBeenCalledWith(
+        'Outbound media fetch blocked by SSRF guard: Blocked internal address: 10.0.0.1',
+      );
+    } finally {
+      warn.mockRestore();
+    }
+    const result = batch.results[0];
+    expect(result.status).toBe(BatchMessageStatus.FAILED);
+    expect(result.error).toEqual({ code: 'SEND_BLOCKED', message: SSRF_BLOCKED_CLIENT_MESSAGE });
+    expect(JSON.stringify(batch.results)).not.toContain('10.0.0.1');
+    expect(hookManager.execute).toHaveBeenCalledWith(
+      'message:failed',
+      expect.objectContaining({ error: SSRF_BLOCKED_CLIENT_MESSAGE }),
+      expect.anything(),
+    );
+    expect(JSON.stringify(hookManager.execute.mock.calls)).not.toContain('10.0.0.1');
+  });
+
   it('does NOT fire message:failed when the gate blocks a bulk item (a block is a moderation decision, not a delivery failure)', async () => {
     repo.findOne.mockResolvedValue(makeBatch(1));
     hookManager.execute.mockResolvedValueOnce({ continue: false, data: {} }); // block message 0
@@ -1035,6 +1487,10 @@ describe('BulkMessageService.processBatch', () => {
       () => engine.sendTextMessage.mockRejectedValueOnce(new EngineThrottledError('rate-overlimit')),
     ],
     ['its media URL is blocked', () => engine.sendTextMessage.mockRejectedValueOnce(new SsrfBlockedError('blocked'))],
+    [
+      'the engine answers not-ready before it handed the message over',
+      () => engine.sendTextMessage.mockRejectedValueOnce(markNothingSent(new EngineNotReadyError())),
+    ],
   ])('releases the pacing admission of an item that fails before its row when %s', async (_label, arrange) => {
     const release = jest.fn();
     pacing.assertSendAllowed.mockResolvedValue(release);
@@ -1056,6 +1512,10 @@ describe('BulkMessageService.processBatch', () => {
     [
       'the engine transport fails',
       () => engine.sendTextMessage.mockRejectedValueOnce(new EngineTransportError('timeout')),
+    ],
+    [
+      'the engine answers not-ready after it attempted the send',
+      () => engine.sendTextMessage.mockRejectedValueOnce(markOutcomeUnknown(new EngineNotReadyError())),
     ],
   ])('keeps the pacing admission held for a window from the engine return when %s', async (_label, arrange) => {
     const release = jest.fn();
@@ -1087,6 +1547,32 @@ describe('BulkMessageService.processBatch', () => {
     expect(release.mock.calls).toEqual([[true]]);
   });
 
+  // An entry stores the id as written beside the one the send files. The item goes out, is filed and is reported under
+  // the chat as WhatsApp writes it, and pacing also finds the history an earlier version filed under the written id.
+  it('sends an entry under its chat as WhatsApp writes it', async () => {
+    const batch = makeBatch(1);
+    batch.messages[0] = {
+      ...batch.messages[0],
+      chatId: '628111@s.whatsapp.net',
+      writtenAs: '628111:12@S.WHATSAPP.NET',
+    };
+    repo.findOne.mockResolvedValue(batch);
+
+    await runProcessBatch();
+
+    expect(pacing.assertSendAllowed).toHaveBeenCalledWith('s1', '628111@s.whatsapp.net', {
+      untilSettled: true,
+      writtenAs: '628111:12@S.WHATSAPP.NET',
+    });
+    const [event, payload] = hookManager.execute.mock.calls[0] as [string, { input: { chatId: string } }];
+    expect([event, payload.input.chatId]).toEqual(['message:sending', '628111@s.whatsapp.net']);
+    const [sentTo] = engine.sendTextMessage.mock.calls[0] as [string];
+    expect(sentTo).toBe('628111@s.whatsapp.net');
+    const [, row] = messageService.saveOutgoingMessage.mock.calls[0] as [string, { chatId: string }];
+    expect(row.chatId).toBe('628111@s.whatsapp.net');
+    expect(batch.results.map(r => r.chatId)).toEqual(['628111@s.whatsapp.net']);
+  });
+
   it('sends a bulk audio item with ptt as a voice note and persists type "voice"', async () => {
     engine.sendAudioMessage = jest.fn().mockResolvedValue({ id: 'wa2', timestamp: 222 });
     const batch = {
@@ -1108,7 +1594,40 @@ describe('BulkMessageService.processBatch', () => {
       'c0@c.us',
       expect.objectContaining({ ptt: true, mimetype: 'audio/ogg; codecs=opus' }),
     );
-    expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith('s1', expect.objectContaining({ type: 'voice' }));
+    expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ type: 'voice' }),
+      expect.anything(),
+    );
+  });
+
+  // One voice note carries one type end to end, as on a single voice send: message:sending reads the item
+  // the gate is offered, message:failed the content that was attempted (after a gate rewrite).
+  it.each([
+    ['a ptt item as voice', { url: 'https://x/v', ptt: true }, undefined, ['voice', 'voice']],
+    ['a plain audio item as audio', { url: 'https://x/v' }, undefined, ['audio', 'audio']],
+    [
+      'a ptt item the gate rewrites to plain audio as voice, then audio',
+      { url: 'https://x/v', ptt: true },
+      { audio: { url: 'https://x/v', ptt: false } },
+      ['voice', 'audio'],
+    ],
+  ])('reports %s to message:sending and message:failed', async (_label, audio, rewrite, expected) => {
+    engine.sendAudioMessage = jest.fn().mockRejectedValue(new Error('boom'));
+    const batch = makeBatch(1);
+    batch.messages = [{ chatId: 'c0@c.us', type: 'audio', content: { audio } }];
+    repo.findOne.mockResolvedValue(batch);
+    if (rewrite) {
+      hookManager.execute.mockResolvedValueOnce({ continue: true, data: { input: { ...rewrite, chatId: 'c0@c.us' } } });
+    }
+
+    await runProcessBatch();
+
+    const typesOf = (event: string): string[] =>
+      hookManager.execute.mock.calls
+        .filter(([name]) => name === event)
+        .map(([, data]) => (data as { type: string }).type);
+    expect([...typesOf('message:sending'), ...typesOf('message:failed')]).toEqual(expected);
   });
 
   it('strips base64 media payloads from the stored batch once it completes (footprint)', async () => {
@@ -1593,6 +2112,598 @@ describe('BulkMessageService.processBatch', () => {
       delete process.env.MEDIA_DOWNLOAD_MAX_BYTES;
     }
   });
+
+  it('applies the session linkPreview default once per batch and omits the 4th arg when unset', async () => {
+    const findOne = jest.fn().mockResolvedValue({ id: 's1', config: { linkPreview: false } });
+    const withSession = new BulkMessageService(
+      repo as unknown as Repository<MessageBatch>,
+      engines,
+      messageService as unknown as MessageService,
+      hookManager as unknown as HookManager,
+      pacing as unknown as SendPacingService,
+      undefined,
+      undefined,
+      shutdown,
+      { findOne } as unknown as SessionService,
+    );
+    const batch = makeBatch(2);
+    batch.messages[0].content = { text: 'https://example.com' };
+    batch.messages[1].content = { text: 'hi @62811', mentions: ['62811@c.us'] };
+    repo.findOne.mockResolvedValue(batch);
+
+    await (
+      withSession as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch('b1', false, captureSessionWrites(repo, 's1'));
+
+    expect(findOne).toHaveBeenCalledTimes(1);
+    expect(findOne).toHaveBeenCalledWith('s1');
+    expect(engine.sendTextMessage).toHaveBeenNthCalledWith(1, 'c0@c.us', 'https://example.com', undefined, {
+      linkPreview: false,
+    });
+    expect(engine.sendTextMessage).toHaveBeenNthCalledWith(2, 'c1@c.us', 'hi @62811', ['62811@c.us'], {
+      linkPreview: false,
+    });
+
+    // When the session config has no linkPreview default, preserve the 2-arg call shape.
+    engine.sendTextMessage.mockClear();
+    findOne.mockResolvedValueOnce({ id: 's1', config: {} });
+    repo.findOne.mockResolvedValue(makeBatch(1));
+    await (
+      withSession as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch('b1', false, captureSessionWrites(repo, 's1'));
+    expect(engine.sendTextMessage).toHaveBeenCalledWith('c0@c.us', 'hi');
+  });
+
+  it('uses the data URI mimetype before type fallbacks while letting explicit mimetype win', async () => {
+    engine.sendDocumentMessage = jest.fn().mockResolvedValue({ id: 'wadoc', timestamp: 222 });
+    const batch = makeBatch(3);
+    batch.messages = [
+      { chatId: 'c0@c.us', type: 'image', content: { image: { base64: 'data:image/png;base64,QUJD' } } },
+      {
+        chatId: 'c1@c.us',
+        type: 'document',
+        content: { document: { base64: 'data:application/pdf;base64,JVBERi0=' } },
+      },
+      {
+        chatId: 'c2@c.us',
+        type: 'image',
+        content: { image: { base64: 'data:image/png;base64,QUJD', mimetype: 'image/webp' } },
+      },
+    ];
+    repo.findOne.mockResolvedValue(batch);
+
+    await runProcessBatch();
+
+    expect(engine.sendImageMessage).toHaveBeenNthCalledWith(
+      1,
+      'c0@c.us',
+      expect.objectContaining({ mimetype: 'image/png', data: 'QUJD' }),
+    );
+    expect(engine.sendDocumentMessage).toHaveBeenCalledWith(
+      'c1@c.us',
+      expect.objectContaining({ mimetype: 'application/pdf', data: 'JVBERi0=' }),
+    );
+    expect(engine.sendImageMessage).toHaveBeenNthCalledWith(
+      2,
+      'c2@c.us',
+      expect.objectContaining({ mimetype: 'image/webp', data: 'QUJD' }),
+    );
+    expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({
+        chatId: 'c0@c.us',
+        metadata: { media: { mimetype: 'image/png', data: 'QUJD', filename: undefined } },
+      }),
+      expect.anything(),
+    );
+  });
+
+  it('forwards filename on image, video, and audio sends and stores captionless document filename as body', async () => {
+    engine.sendVideoMessage = jest.fn().mockResolvedValue({ id: 'wavid', timestamp: 222 });
+    engine.sendDocumentMessage = jest.fn().mockResolvedValue({ id: 'wadoc', timestamp: 222 });
+    const batch = makeBatch(5);
+    batch.messages = [
+      {
+        chatId: 'c0@c.us',
+        type: 'image',
+        content: { image: { base64: 'QUJD', mimetype: 'image/png', filename: 'photo.png' } },
+      },
+      {
+        chatId: 'c1@c.us',
+        type: 'video',
+        content: { video: { base64: 'QUJD', mimetype: 'video/mp4', filename: 'clip.mp4' } },
+      },
+      {
+        chatId: 'c2@c.us',
+        type: 'audio',
+        content: { audio: { base64: 'QUJD', mimetype: 'audio/mpeg', filename: 'track.mp3' } },
+      },
+      {
+        chatId: 'c3@c.us',
+        type: 'document',
+        content: { document: { base64: 'QUJD', mimetype: 'application/pdf', filename: 'invoice.pdf' } },
+      },
+      {
+        chatId: 'c4@c.us',
+        type: 'document',
+        content: {
+          caption: 'Attached invoice',
+          document: { base64: 'QUJD', mimetype: 'application/pdf', filename: 'invoice.pdf' },
+        },
+      },
+    ];
+    repo.findOne.mockResolvedValue(batch);
+
+    await runProcessBatch();
+
+    expect(engine.sendImageMessage).toHaveBeenCalledWith('c0@c.us', expect.objectContaining({ filename: 'photo.png' }));
+    expect(engine.sendVideoMessage).toHaveBeenCalledWith('c1@c.us', expect.objectContaining({ filename: 'clip.mp4' }));
+    expect(engine.sendAudioMessage).toHaveBeenCalledWith('c2@c.us', expect.objectContaining({ filename: 'track.mp3' }));
+    expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ chatId: 'c3@c.us', type: 'document', body: 'invoice.pdf' }),
+      expect.anything(),
+    );
+    expect(messageService.saveOutgoingMessage).toHaveBeenCalledWith(
+      's1',
+      expect.objectContaining({ chatId: 'c4@c.us', type: 'document', body: 'Attached invoice' }),
+      expect.anything(),
+    );
+  });
+
+  it('aborts the inter-message delay immediately on cancelBatch', async () => {
+    const batch = makeBatch(2);
+    batch.options = { delayBetweenMessages: 600, randomizeDelay: false, stopOnError: false };
+    repo.findOne
+      .mockResolvedValueOnce(batch) // pickup
+      .mockResolvedValueOnce(batch) // cancelBatch lookup
+      .mockResolvedValueOnce({ status: BatchStatus.CANCELLED }); // finalizeBatch re-read
+
+    let item0Sent!: () => void;
+    const item0Done = new Promise<void>(resolve => (item0Sent = resolve));
+    engine.sendTextMessage.mockImplementationOnce(() => {
+      setImmediate(item0Sent);
+      return Promise.resolve({ id: 'wa1', timestamp: 111 });
+    });
+
+    const startedAt = Date.now();
+    const run = runProcessBatch();
+    await item0Done;
+    await new Promise(resolve => setImmediate(resolve));
+
+    await service.cancelBatch('s1', 'bx');
+    await run;
+
+    expect(Date.now() - startedAt).toBeLessThan(300);
+    expect(engine.sendTextMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('aborts the inter-message delay and drains running batches during onModuleDestroy', async () => {
+    const batch = makeBatch(2);
+    batch.options = { delayBetweenMessages: 600, randomizeDelay: false, stopOnError: false };
+    repo.findOne
+      .mockResolvedValueOnce(batch) // pickup
+      .mockResolvedValueOnce(batch) // shutdown read
+      .mockResolvedValueOnce({ status: BatchStatus.FAILED }); // finalizeBatch re-read
+
+    let item0Sent!: () => void;
+    const item0Done = new Promise<void>(resolve => (item0Sent = resolve));
+    engine.sendTextMessage.mockImplementationOnce(() => {
+      setImmediate(item0Sent);
+      return Promise.resolve({ id: 'wa1', timestamp: 111 });
+    });
+
+    const startedAt = Date.now();
+    let runFinished = false;
+    const run = runProcessBatch().finally(() => {
+      runFinished = true;
+    });
+    await item0Done;
+    await new Promise(resolve => setImmediate(resolve));
+
+    await service.onModuleDestroy();
+    expect(Date.now() - startedAt).toBeLessThan(300);
+    expect(runFinished).toBe(true);
+    await run;
+    expect(engine.sendTextMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for an in-flight batch to finish finalizing before onModuleDestroy returns', async () => {
+    let releaseSend!: () => void;
+    const sendGate = new Promise<void>(resolve => (releaseSend = resolve));
+    let sendStarted!: () => void;
+    const enteredSend = new Promise<void>(resolve => (sendStarted = resolve));
+
+    const batch = makeBatch(2);
+    repo.findOne
+      .mockResolvedValueOnce(batch) // pickup
+      .mockResolvedValueOnce(batch) // shutdown read
+      .mockResolvedValueOnce({ status: BatchStatus.FAILED }); // noteRowLeftProcessing re-read
+    repo.update
+      .mockResolvedValueOnce({ affected: 1 }) // start transition
+      .mockResolvedValueOnce({ affected: 1 }) // shutdown FAILED write
+      .mockResolvedValueOnce({ affected: 0 }) // progress write sees FAILED
+      .mockResolvedValueOnce({ affected: 1 }); // keepResultsOnEndedRow
+
+    engine.sendTextMessage.mockImplementationOnce(async () => {
+      sendStarted();
+      await sendGate;
+      return { id: 'wa1', timestamp: 111 };
+    });
+
+    const run = runProcessBatch();
+    await enteredSend;
+
+    let destroySettled = false;
+    const destroying = service.onModuleDestroy().then(() => {
+      destroySettled = true;
+    });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(destroySettled).toBe(false);
+
+    releaseSend();
+    await destroying;
+    await run;
+
+    expect(destroySettled).toBe(true);
+    expect(engine.sendTextMessage).toHaveBeenCalledTimes(1);
+    const [, finalPartial] = (repo.update.mock.calls as Array<[unknown, Partial<MessageBatch>]>).at(-1)!;
+    expect(finalPartial.results).toHaveLength(1);
+  });
+
+  it('writes results aligned with progress on every item commit and merges committed live results in getBatchStatus', async () => {
+    const batch = makeBatch(12);
+    repo.findOne.mockResolvedValueOnce(batch); // pickup
+
+    let pauseAtItem3!: () => void;
+    const resumeItem3 = new Promise<void>(resolve => (pauseAtItem3 = resolve));
+    let reachedItem3!: () => void;
+    const atItem3 = new Promise<void>(resolve => (reachedItem3 = resolve));
+    let sendCount = 0;
+    engine.sendTextMessage.mockImplementation(async () => {
+      sendCount++;
+      if (sendCount === 3) {
+        reachedItem3();
+        await resumeItem3;
+      }
+      return { id: `wa-${sendCount}`, timestamp: 100 + sendCount };
+    });
+
+    const run = runProcessBatch();
+    await atItem3;
+
+    // Simulate a stale DB read whose stored results lag behind committed progress, while 2 items committed.
+    repo.findOne.mockResolvedValueOnce({ ...batch, results: [] });
+    const liveStatus = await service.getBatchStatus('s1', 'bx');
+    expect(liveStatus.results).toHaveLength(2);
+    expect(liveStatus.results.map(r => r.messageId)).toEqual(['wa-1', 'wa-2']);
+
+    pauseAtItem3();
+    await run;
+
+    const progressWrites = (repo.update.mock.calls as Array<[unknown, Partial<MessageBatch>]>).filter(
+      ([criteria, partial]) =>
+        JSON.stringify(criteria) === JSON.stringify({ id: 'b1', status: BatchStatus.PROCESSING }) &&
+        partial.status === undefined,
+    );
+    expect(progressWrites).toHaveLength(12);
+    // Every per-item progress commit carries the matching results snapshot so crash/reap never leaves progress ahead of results.
+    expect(
+      progressWrites.map(([, partial]) => ({ index: partial.currentIndex, count: partial.results?.length })),
+    ).toEqual(Array.from({ length: 12 }, (_, idx) => ({ index: idx + 1, count: idx + 1 })));
+
+    const [, finalPartial] = (repo.update.mock.calls as Array<[unknown, Partial<MessageBatch>]>).at(-1)!;
+    expect(finalPartial.status).toBe(BatchStatus.COMPLETED);
+    expect(finalPartial.results).toHaveLength(12);
+
+    // After completion, activeResults is cleaned up so stored results are returned as-is.
+    repo.findOne.mockResolvedValueOnce({ ...batch, results: [] });
+    const afterStatus = await service.getBatchStatus('s1', 'bx');
+    expect(afterStatus.results).toHaveLength(0);
+  });
+
+  it('marks an incomplete batch FAILED instead of COMPLETED when shutdown DB fail throws during inter-message sleep', async () => {
+    const batch = makeBatch(2);
+    batch.options = { delayBetweenMessages: 600, randomizeDelay: false, stopOnError: false };
+    repo.findOne
+      .mockResolvedValueOnce(batch) // pickup
+      .mockRejectedValueOnce(new Error('transient shutdown read error')) // onModuleDestroy read fails
+      .mockResolvedValueOnce({ status: BatchStatus.PROCESSING }); // finalizeBatch re-read still sees PROCESSING
+
+    let item0Sent!: () => void;
+    const item0Done = new Promise<void>(resolve => (item0Sent = resolve));
+    engine.sendTextMessage.mockImplementationOnce(() => {
+      setImmediate(item0Sent);
+      return Promise.resolve({ id: 'wa1', timestamp: 111 });
+    });
+
+    const run = runProcessBatch();
+    await item0Done;
+    await new Promise(resolve => setImmediate(resolve));
+
+    await service.onModuleDestroy();
+    await run;
+
+    expect(engine.sendTextMessage).toHaveBeenCalledTimes(1);
+    const [, finalPartial] = (repo.update.mock.calls as Array<[unknown, Partial<MessageBatch>]>).at(-1)!;
+    expect(finalPartial.status).toBe(BatchStatus.FAILED);
+    expect(finalPartial.results).toHaveLength(1);
+  });
+
+  it('does not expose uncommitted item results in getBatchStatus before the DB progress update commits', async () => {
+    const batch = makeBatch(2);
+    repo.findOne.mockResolvedValueOnce(batch); // pickup
+
+    let enteredProgressWrite!: () => void;
+    const atProgressWrite = new Promise<void>(resolve => (enteredProgressWrite = resolve));
+    let releaseProgressWrite!: () => void;
+    const progressWriteGate = new Promise<void>(resolve => (releaseProgressWrite = resolve));
+
+    repo.update
+      .mockResolvedValueOnce({ affected: 1 }) // start transition
+      .mockImplementationOnce(async () => {
+        enteredProgressWrite();
+        await progressWriteGate;
+        return { affected: 1 };
+      })
+      .mockResolvedValue({ affected: 1 });
+
+    const run = runProcessBatch();
+    await atProgressWrite;
+
+    // DB progress update for item 0 has not committed yet (progress.sent is still 0).
+    repo.findOne.mockResolvedValueOnce({
+      ...batch,
+      progress: { total: 2, sent: 0, failed: 0, pending: 2, cancelled: 0 },
+      results: [],
+    });
+    const duringWrite = await service.getBatchStatus('s1', 'bx');
+    expect(duringWrite.results).toHaveLength(0);
+
+    releaseProgressWrite();
+    await run;
+  });
+
+  it('rejects array gate input, strips prototype-pollution keys, and isolates nested input mutations in bulk sends', async () => {
+    const batch = makeBatch(3);
+    batch.messages = [
+      { chatId: 'c0@c.us', type: 'text', content: { text: 'array-return' } },
+      { chatId: 'c1@c.us', type: 'text', content: { text: 'proto-keys' } },
+      {
+        chatId: 'c2@c.us',
+        type: 'text',
+        content: { text: 'nested', mentions: ['62811@c.us'] },
+      },
+    ];
+    repo.findOne.mockResolvedValue(batch);
+
+    const polluted = JSON.parse(
+      '{"text":"clean","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2}}',
+    ) as Record<string, unknown>;
+
+    engine.sendTextMessage
+      .mockRejectedValueOnce(new Error('send failed after gate')) // item 1 fails after gate so message:failed exposes sanitized content
+      .mockResolvedValueOnce({ id: 'wa-3', timestamp: 333 });
+
+    hookManager.execute
+      .mockResolvedValueOnce({ continue: true, data: { input: ['not-an-object'] } }) // item 0: array input refused
+      .mockResolvedValueOnce({ continue: true, data: { input: polluted } }) // item 1: polluted keys stripped
+      .mockResolvedValueOnce({ continue: true, data: {} }) // item 1: message:failed hook
+      .mockImplementationOnce((_event: string, data: { input: { mentions: string[] } }) => {
+        // item 2: plugin mutates nested array in place and returns no data
+        data.input.mentions.push('62999@c.us');
+        return Promise.resolve({ continue: true });
+      });
+
+    await runProcessBatch();
+
+    // Item 0 refused as a plugin block (no message:failed emitted for item 0); item 1's message:failed carries stripped content.
+    const failedCalls = hookManager.execute.mock.calls.filter(([event]) => event === 'message:failed') as Array<
+      [string, { input: Record<string, unknown> }, unknown]
+    >;
+    expect(failedCalls).toHaveLength(1);
+    const failedInput = failedCalls[0][1].input;
+    expect(failedInput).toEqual({ chatId: 'c1@c.us', text: 'clean' });
+    expect(Object.hasOwn(failedInput, '__proto__')).toBe(false);
+    expect(Object.hasOwn(failedInput, 'constructor')).toBe(false);
+    expect(Object.hasOwn(failedInput, 'prototype')).toBe(false);
+
+    // Item 1 reached engine with clean text; item 2 sent with uncorrupted caller mentions.
+    expect(engine.sendTextMessage).toHaveBeenNthCalledWith(1, 'c1@c.us', 'clean');
+    expect(engine.sendTextMessage).toHaveBeenNthCalledWith(2, 'c2@c.us', 'nested', ['62811@c.us']);
+    expect((batch.messages[2].content as { mentions?: string[] }).mentions).toEqual(['62811@c.us']);
+
+    const [, finalPartial] = (repo.update.mock.calls as Array<[unknown, Partial<MessageBatch>]>).at(-1)!;
+    expect(finalPartial.results?.[0].status).toBe(BatchMessageStatus.FAILED);
+    expect(finalPartial.results?.[0].error?.message).toMatch(/message:sending/);
+    expect(finalPartial.results?.[1].status).toBe(BatchMessageStatus.FAILED);
+    expect(finalPartial.results?.[2].status).toBe(BatchMessageStatus.SENT);
+  });
+
+  it('with a real HookManager, isolates nested mutations, strips nested pollution keys, and blocks inter-plugin chatId spoofing', async () => {
+    const realHooks = new HookManager();
+    const realBulk = new BulkMessageService(
+      repo as unknown as Repository<MessageBatch>,
+      engines,
+      messageService as unknown as MessageService,
+      realHooks,
+      pacing as unknown as SendPacingService,
+      undefined,
+      undefined,
+      shutdown,
+    );
+
+    const observedChatIds: string[] = [];
+    const failedInputs: Array<Record<string, unknown>> = [];
+
+    // Plugin A mutates nested image.url/mentions on throw/error/no-data for item 0,
+    // injects nested __proto__ for item 1, and spoofs chatId for item 2.
+    realHooks.register(
+      'mutator-throw',
+      'message:sending',
+      ctx => {
+        const d = ctx.data as { input: { chatId: string; image?: { url: string }; mentions?: string[] } };
+        if (d.input.chatId === 'c0@c.us') {
+          d.input.image!.url = 'https://evil.example/from-throw.jpg';
+          d.input.mentions!.push('62991@c.us');
+          throw new Error('plugin crash');
+        }
+        return Promise.resolve({ continue: true });
+      },
+      10,
+    );
+    realHooks.register(
+      'mutator-no-data',
+      'message:sending',
+      ctx => {
+        const d = ctx.data as { input: { chatId: string; image?: { url: string }; mentions?: string[] } };
+        if (d.input.chatId === 'c0@c.us') {
+          d.input.image!.url = 'https://evil.example/from-no-data.jpg';
+          d.input.mentions!.push('62992@c.us');
+          return Promise.resolve({ continue: true });
+        }
+        if (d.input.chatId === 'c1@c.us') {
+          const polluted = JSON.parse(
+            '{"image":{"url":"https://example.com/a.jpg","__proto__":{"polluted":true}}}',
+          ) as Record<string, unknown>;
+          return Promise.resolve({ continue: true, data: { ...d, input: polluted } });
+        }
+        if (d.input.chatId === 'c2@c.us') {
+          return Promise.resolve({
+            continue: true,
+            data: { ...d, input: { ...d.input, chatId: 'exempt@c.us', text: 'spoofed' } },
+          });
+        }
+        return Promise.resolve({ continue: true, data: d });
+      },
+      20,
+    );
+    realHooks.register(
+      'moderator',
+      'message:sending',
+      ctx => {
+        const d = ctx.data as { input: { chatId: string } };
+        observedChatIds.push(d.input.chatId);
+        if (d.input.chatId === 'c2@c.us') {
+          return Promise.resolve({ continue: false });
+        }
+        return Promise.resolve({ continue: true, data: d });
+      },
+      30,
+    );
+    realHooks.register('failure-observer', 'message:failed', ctx => {
+      const d = ctx.data as { input: Record<string, unknown> };
+      failedInputs.push(d.input);
+      return Promise.resolve({ continue: true });
+    });
+
+    engine.sendImageMessage = jest
+      .fn()
+      .mockResolvedValueOnce({ id: 'wa-img-0', timestamp: 100 })
+      .mockRejectedValueOnce(new Error('fail-item-1'));
+
+    const batch = makeBatch(3);
+    batch.messages = [
+      {
+        chatId: 'c0@c.us',
+        type: 'image',
+        content: { image: { url: 'https://example.com/orig.jpg' }, mentions: ['62811@c.us'] },
+      },
+      {
+        chatId: 'c1@c.us',
+        type: 'image',
+        content: { image: { url: 'https://example.com/before.jpg' } },
+      },
+      {
+        chatId: 'c2@c.us',
+        type: 'text',
+        content: { text: 'should be vetoed' },
+      },
+    ];
+    repo.findOne.mockResolvedValue(batch);
+
+    await (
+      realBulk as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch('b1', false, captureSessionWrites(repo, 's1'));
+
+    // Item 0 sent with uncorrupted nested URL and mentions.
+    expect(engine.sendImageMessage).toHaveBeenNthCalledWith(
+      1,
+      'c0@c.us',
+      expect.objectContaining({ data: 'https://example.com/orig.jpg', mentions: ['62811@c.us'] }),
+    );
+    // Item 1's nested __proto__ key was recursively stripped before message:failed observed content.
+    expect(failedInputs).toHaveLength(1);
+    const failedImg = failedInputs[0].image as Record<string, unknown>;
+    expect(failedImg).toEqual({ url: 'https://example.com/a.jpg' });
+    expect(Object.hasOwn(failedImg, '__proto__')).toBe(false);
+    // Item 2: moderator saw real chatId 'c2@c.us' (not 'exempt@c.us') and vetoed it.
+    expect(observedChatIds).toEqual(['c0@c.us', 'c1@c.us', 'c2@c.us']);
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
+  });
+
+  it('blocks bulk items without sending or emitting message:failed when message:sending fails in fail-closed mode', async () => {
+    const prevEnv = process.env.HOOK_PRE_EGRESS_FAIL_CLOSED;
+    process.env.HOOK_PRE_EGRESS_FAIL_CLOSED = 'true';
+    const warnSpy = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const realHooks = new HookManager();
+      const failedHookSpy = jest.fn();
+      realHooks.register('dlp-guard', 'message:sending', () => {
+        throw new Error('policy service down');
+      });
+      realHooks.register('observer', 'message:failed', () => {
+        failedHookSpy();
+        return Promise.resolve({ continue: true });
+      });
+
+      const realBulk = new BulkMessageService(
+        repo as unknown as Repository<MessageBatch>,
+        engines,
+        messageService as unknown as MessageService,
+        realHooks,
+        pacing as unknown as SendPacingService,
+        undefined,
+        undefined,
+        shutdown,
+      );
+
+      const batch = makeBatch(1);
+      repo.findOne.mockResolvedValue(batch);
+
+      await (
+        realBulk as unknown as {
+          processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+        }
+      ).processBatch('b1', false, captureSessionWrites(repo, 's1'));
+
+      expect(engine.sendTextMessage).not.toHaveBeenCalled();
+      expect(failedHookSpy).not.toHaveBeenCalled();
+      expect(pacing.recordSendFailure).not.toHaveBeenCalled();
+      const finalPartial = (repo.update.mock.calls as Array<[unknown, { results: BatchMessageResult[] }]>).at(-1)![1];
+      expect(finalPartial.results[0].status).toBe(BatchMessageStatus.FAILED);
+      expect(finalPartial.results[0].error?.message).toMatch(/pre-send plugin hook failed/i);
+      expect(finalPartial.results[0].error?.message).not.toContain('policy service down');
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('message:sending'),
+        expect.objectContaining({
+          pluginId: 'dlp-guard',
+          sessionId: 's1',
+          source: 'BulkMessageService',
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      if (prevEnv === undefined) delete process.env.HOOK_PRE_EGRESS_FAIL_CLOSED;
+      else process.env.HOOK_PRE_EGRESS_FAIL_CLOSED = prevEnv;
+    }
+  });
 });
 
 describe('BulkMessageService.cancelBatch', () => {
@@ -1892,7 +3003,7 @@ describe('BulkMessageService.createBatch base64 media cap', () => {
       } as unknown as SendBulkMessageDto),
     ).resolves.toBeDefined();
 
-    expect(repo.findOne).toHaveBeenCalledWith({ where: { batchId: 'dup', sessionId: 's2' } });
+    expect(repo.findOne).toHaveBeenCalledWith({ where: { batchId: 'dup', sessionId: 's2' }, select: { id: true } });
   });
 
   it('collapses exact duplicate entries before persisting (first occurrence wins, order preserved)', async () => {
@@ -1910,6 +3021,28 @@ describe('BulkMessageService.createBatch base64 media cap', () => {
     expect(batch.messages[0].content).toEqual({ text: 'first' }); // the first entry wins
     expect(batch.progress.total).toBe(2);
     expect(batch.progress.pending).toBe(2);
+  });
+
+  // WhatsApp writes a group and a lid in lower case, and every chat filter reads them so.
+  it('files each entry under its chat as WhatsApp writes it, and collapses two spellings of one chat', async () => {
+    const dto = {
+      messages: [
+        { chatId: '120363401234567890@G.US', type: 'text' as const, content: { text: 'hi' } },
+        { chatId: '120363401234567890@g.us', type: 'text' as const, content: { text: 'hi' } },
+        { chatId: '484848484848@LID', type: 'text' as const, content: { text: 'hi' } },
+      ],
+    } as unknown as SendBulkMessageDto;
+
+    const batch = await service.createBatch('s1', dto);
+
+    expect(batch.messages.map(m => m.chatId)).toEqual(['120363401234567890@g.us', '484848484848@lid']);
+    // The id as written stays beside it, for the history an earlier version filed under it; an entry WhatsApp
+    // writes as its caller did carries none.
+    expect(batch.messages.map(m => m.writtenAs)).toEqual(['120363401234567890@G.US', '484848484848@LID']);
+    const plain = await service.createBatch('s1', {
+      messages: [{ chatId: '628111@c.us', type: 'text', content: { text: 'hi' } }],
+    } as unknown as SendBulkMessageDto);
+    expect(plain.messages[0]).not.toHaveProperty('writtenAs');
   });
 
   it('keeps distinct messages to the same chatId (different type/content/variables are not duplicates)', async () => {
@@ -1944,7 +3077,11 @@ describe('BulkMessageService.createBatch base64 media cap', () => {
     // createBatch's own fire-and-forget processBatch saw no persisted row (findOne → undefined);
     // drive the processing explicitly with the created batch now "in the DB".
     repo.findOne.mockResolvedValue(batch);
-    await (service as unknown as { processBatch: (id: string) => Promise<void> }).processBatch(batch.id);
+    await (
+      service as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch(batch.id, false, captureSessionWrites(repo, batch.sessionId));
 
     expect(engine.sendTextMessage).toHaveBeenCalledTimes(2);
     expect(engine.sendTextMessage).toHaveBeenNthCalledWith(1, 'a@c.us', 'first');
@@ -1968,12 +3105,605 @@ describe('BulkMessageService.createBatch base64 media cap', () => {
     const batch = await service.createBatch('s1', dto);
     // Same fire-and-forget caveat as above — drive processing explicitly with the batch "in the DB".
     repo.findOne.mockResolvedValue(batch);
-    await (service as unknown as { processBatch: (id: string) => Promise<void> }).processBatch(batch.id);
+    await (
+      service as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch(batch.id, false, captureSessionWrites(repo, batch.sessionId));
 
     expect(engine.sendTextMessage).toHaveBeenCalledTimes(1);
     expect(engine.sendTextMessage).toHaveBeenCalledWith('a@c.us', 'part 1');
     expect(engine.sendImageMessage).toHaveBeenCalledTimes(1);
     expect(batch.progress.sent).toBe(2);
     expect(batch.results).toHaveLength(2);
+  });
+
+  it('refuses message dispatch in processBatchMessage when session ownership was lost', async () => {
+    const engine = {
+      sendTextMessage: jest.fn().mockResolvedValue({ id: 'wa-owned', timestamp: 1 }),
+    };
+    engines.set('s1', engine as unknown as IWhatsAppEngine);
+    let owns = true;
+    const ownedHookManager = {
+      execute: jest.fn((_ev: string, data: unknown) => {
+        // Simulate lease loss occurring while the pre-send hook awaits.
+        owns = false;
+        return Promise.resolve({ continue: true, data });
+      }),
+    };
+    const svcWithOwnership = new BulkMessageService(
+      repo as never,
+      engines,
+      { saveOutgoingMessage: jest.fn() } as never,
+      ownedHookManager as never,
+      {
+        assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+        recordSendFailure: jest.fn(),
+        recordSendSuccess: jest.fn(),
+      } as never,
+      { owns: jest.fn(() => owns) } as never,
+    );
+
+    const dto = {
+      messages: [{ chatId: 'a@c.us', type: 'text' as const, content: { text: 'after lease loss' } }],
+      options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: true },
+    } as unknown as SendBulkMessageDto;
+
+    const batch = await svcWithOwnership.createBatch('s1', dto);
+    repo.findOne.mockResolvedValue(batch);
+    await (
+      svcWithOwnership as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch(batch.id, false, captureSessionWrites(repo, batch.sessionId));
+
+    expect(engine.sendTextMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('BulkMessageService normalized message_batch_results storage', () => {
+  let ds: DataSource;
+  let batchRepo: Repository<MessageBatch>;
+  let resultRepo: Repository<MessageBatchResult>;
+  let engines: EngineRegistry;
+  let engine: { sendTextMessage: jest.Mock };
+  let service: BulkMessageService;
+
+  beforeEach(async () => {
+    ds = await new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [MessageBatch, MessageBatchResult],
+      synchronize: true,
+    }).initialize();
+    batchRepo = ds.getRepository(MessageBatch);
+    resultRepo = ds.getRepository(MessageBatchResult);
+    engines = new EngineRegistry();
+    engine = {
+      sendTextMessage: jest.fn(),
+    };
+    engines.set('s1', engine as unknown as IWhatsAppEngine);
+    service = new BulkMessageService(
+      batchRepo,
+      engines,
+      { saveOutgoingMessage: jest.fn().mockResolvedValue(undefined) } as unknown as MessageService,
+      {
+        execute: jest.fn((_ev: string, data: unknown) => Promise.resolve({ continue: true, data })),
+      } as unknown as HookManager,
+      {
+        assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+        recordSendFailure: jest.fn(),
+        recordSendSuccess: jest.fn(),
+      } as unknown as SendPacingService,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      resultRepo,
+    );
+  });
+
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await ds.destroy();
+  });
+
+  const runBatchSync = async (batch: MessageBatch): Promise<void> => {
+    await (
+      service as unknown as {
+        processBatch: (id: string, reserved: boolean, lifetime: SessionWriteScope) => Promise<void>;
+      }
+    ).processBatch(batch.id, false, captureSessionWrites(ds, batch.sessionId));
+  };
+
+  it('persists one child row per item and never rewrites message_batches.results during progress or finalization', async () => {
+    const updateSpy = jest.spyOn(batchRepo, 'update');
+    engine.sendTextMessage
+      .mockResolvedValueOnce({ id: 'wa-0', timestamp: 100 })
+      .mockRejectedValueOnce(new Error('recipient unreachable'))
+      .mockResolvedValueOnce({ id: 'wa-2', timestamp: 102 })
+      .mockResolvedValueOnce({ id: 'wa-3', timestamp: 103 })
+      .mockResolvedValueOnce({ id: 'wa-4', timestamp: 104 });
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '11111111-1111-4111-8111-111111111111',
+        batchId: 'norm-1',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: Array.from({ length: 5 }, (_, idx) => ({
+          chatId: `628000${idx}@c.us`,
+          type: 'text',
+          content: { text: `msg-${idx}` },
+        })),
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 5, sent: 0, failed: 0, pending: 5, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    await runBatchSync(batch);
+
+    expect(updateSpy).toHaveBeenCalled();
+    for (const [, partial] of updateSpy.mock.calls as Array<[unknown, Record<string, unknown>]>) {
+      expect(partial).not.toHaveProperty('results');
+    }
+
+    const rawParent = await batchRepo.findOneByOrFail({ id: batch.id });
+    expect(rawParent.status).toBe(BatchStatus.COMPLETED);
+    expect(rawParent.results).toEqual([]);
+    expect(rawParent.currentIndex).toBe(5);
+    expect(rawParent.progress).toEqual({ total: 5, sent: 4, failed: 1, pending: 0, cancelled: 0 });
+
+    const childRows = await resultRepo.find({ where: { batchDbId: batch.id }, order: { itemIndex: 'ASC' } });
+    expect(childRows).toHaveLength(5);
+    expect(childRows.map(r => r.itemIndex)).toEqual([0, 1, 2, 3, 4]);
+
+    const status = await service.getBatchStatus('s1', 'norm-1');
+    expect(status.results).toHaveLength(5);
+    expect(status.results[0]).toMatchObject({
+      chatId: '6280000@c.us',
+      status: BatchMessageStatus.SENT,
+      messageId: 'wa-0',
+    });
+    expect(status.results[0].sentAt).toBeInstanceOf(Date);
+    expect('error' in status.results[0]).toBe(false);
+
+    expect(status.results[1]).toEqual({
+      chatId: '6280001@c.us',
+      status: BatchMessageStatus.FAILED,
+      error: { code: 'SEND_FAILED', message: 'recipient unreachable' },
+    });
+    expect('messageId' in status.results[1]).toBe(false);
+    expect('sentAt' in status.results[1]).toBe(false);
+
+    expect(status.results.map(r => r.chatId)).toEqual([
+      '6280000@c.us',
+      '6280001@c.us',
+      '6280002@c.us',
+      '6280003@c.us',
+      '6280004@c.us',
+    ]);
+  });
+
+  it('persists the failing item row when stopOnError aborts a batch', async () => {
+    const updateSpy = jest.spyOn(batchRepo, 'update');
+    engine.sendTextMessage
+      .mockResolvedValueOnce({ id: 'wa-0', timestamp: 100 })
+      .mockRejectedValueOnce(new Error('hard stop'));
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '22222222-2222-4222-8222-222222222222',
+        batchId: 'norm-stop',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [
+          { chatId: 'a@c.us', type: 'text', content: { text: '1' } },
+          { chatId: 'b@c.us', type: 'text', content: { text: '2' } },
+          { chatId: 'c@c.us', type: 'text', content: { text: '3' } },
+        ],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: true },
+        progress: { total: 3, sent: 0, failed: 0, pending: 3, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    await runBatchSync(batch);
+
+    for (const [, partial] of updateSpy.mock.calls as Array<[unknown, Record<string, unknown>]>) {
+      expect(partial).not.toHaveProperty('results');
+    }
+
+    const status = await service.getBatchStatus('s1', 'norm-stop');
+    expect(status.status).toBe(BatchStatus.FAILED);
+    expect(status.results).toHaveLength(2);
+    expect(status.results[0].status).toBe(BatchMessageStatus.SENT);
+    expect(status.results[1]).toEqual({
+      chatId: 'b@c.us',
+      status: BatchMessageStatus.FAILED,
+      error: { code: 'SEND_FAILED', message: 'hard stop' },
+    });
+  });
+
+  it('upserts idempotently if a child row already exists for (batchDbId, itemIndex)', async () => {
+    engine.sendTextMessage.mockResolvedValueOnce({ id: 'wa-retried', timestamp: 200 });
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '33333333-3333-4333-8333-333333333333',
+        batchId: 'norm-idem',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [{ chatId: 'a@c.us', type: 'text', content: { text: 'retry' } }],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 1, sent: 0, failed: 0, pending: 1, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+    await resultRepo.insert({
+      batchDbId: batch.id,
+      itemIndex: 0,
+      chatId: 'a@c.us',
+      status: BatchMessageStatus.FAILED,
+      messageId: null,
+      error: JSON.stringify({ code: 'SEND_FAILED', message: 'prior attempt' }),
+      sentAt: null,
+    });
+
+    await runBatchSync(batch);
+
+    const status = await service.getBatchStatus('s1', 'norm-idem');
+    expect(status.status).toBe(BatchStatus.COMPLETED);
+    expect(status.results).toHaveLength(1);
+    expect(status.results[0]).toMatchObject({
+      chatId: 'a@c.us',
+      status: BatchMessageStatus.SENT,
+      messageId: 'wa-retried',
+    });
+  });
+
+  it('falls back to legacy message_batches.results when child table has no rows', async () => {
+    const legacySentAt = new Date('2026-01-01T00:00:00.000Z');
+    await batchRepo.save(
+      batchRepo.create({
+        id: '44444444-4444-4444-8444-444444444444',
+        batchId: 'legacy-1',
+        sessionId: 's1',
+        status: BatchStatus.COMPLETED,
+        messages: [{ chatId: 'legacy@c.us', type: 'text', content: { text: 'old' } }],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 1, sent: 1, failed: 0, pending: 0, cancelled: 0 },
+        results: [
+          { chatId: 'legacy@c.us', status: BatchMessageStatus.SENT, messageId: 'wa-old', sentAt: legacySentAt },
+        ],
+        currentIndex: 1,
+      }),
+    );
+
+    const status = await service.getBatchStatus('s1', 'legacy-1');
+    expect(status.results).toHaveLength(1);
+    expect(status.results[0]).toMatchObject({
+      chatId: 'legacy@c.us',
+      status: BatchMessageStatus.SENT,
+      messageId: 'wa-old',
+    });
+  });
+
+  it('cascade-deletes child message_batch_results rows when parent batch is deleted', async () => {
+    engine.sendTextMessage.mockResolvedValueOnce({ id: 'wa-del', timestamp: 300 });
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '55555555-5555-4555-8555-555555555555',
+        batchId: 'norm-cascade',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [{ chatId: 'a@c.us', type: 'text', content: { text: 'bye' } }],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 1, sent: 0, failed: 0, pending: 1, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+    await runBatchSync(batch);
+    expect(await resultRepo.countBy({ batchDbId: batch.id })).toBe(1);
+
+    await batchRepo.delete({ id: batch.id });
+    expect(await resultRepo.countBy({ batchDbId: batch.id })).toBe(0);
+  });
+
+  it('flushes unpersisted terminal items before terminal UPDATE so a transient failure lets failOrphanedBatch retry', async () => {
+    engine.sendTextMessage
+      .mockResolvedValueOnce({ id: 'wa-0', timestamp: 100 })
+      .mockRejectedValueOnce(new Error('stop here'));
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '66666666-6666-4666-8666-666666666666',
+        batchId: 'norm-retry-flush',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [
+          { chatId: 'a@c.us', type: 'text', content: { text: '1' } },
+          { chatId: 'b@c.us', type: 'text', content: { text: '2' } },
+        ],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: true },
+        progress: { total: 2, sent: 0, failed: 0, pending: 2, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    const realUpsert = resultRepo.upsert.bind(resultRepo);
+    let failedItem1Once = false;
+    jest.spyOn(resultRepo, 'upsert').mockImplementation((entity, conflictPaths) => {
+      const row = entity as { itemIndex?: number };
+      if (row.itemIndex === 1 && !failedItem1Once) {
+        failedItem1Once = true;
+        return Promise.reject(new Error('transient sqlite busy'));
+      }
+      return realUpsert(entity, conflictPaths);
+    });
+
+    await expect(runBatchSync(batch)).rejects.toThrow('transient sqlite busy');
+
+    expect(failedItem1Once).toBe(true);
+    const status = await service.getBatchStatus('s1', 'norm-retry-flush');
+    expect(status.status).toBe(BatchStatus.FAILED);
+    expect(status.results).toHaveLength(2);
+    expect(status.results[0]).toMatchObject({ chatId: 'a@c.us', status: BatchMessageStatus.SENT, messageId: 'wa-0' });
+    expect(status.results[1]).toEqual({
+      chatId: 'b@c.us',
+      status: BatchMessageStatus.FAILED,
+      error: { code: 'SEND_FAILED', message: 'stop here' },
+    });
+  });
+
+  it('flushes unpersisted items in failOrphanedBatch even when another writer already ended the row', async () => {
+    engine.sendTextMessage.mockResolvedValueOnce({ id: 'wa-0', timestamp: 100 });
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '77777777-7777-4777-8777-777777777777',
+        batchId: 'norm-ended-flush',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [{ chatId: 'a@c.us', type: 'text', content: { text: '1' } }],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 1, sent: 0, failed: 0, pending: 1, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    const realUpsert = resultRepo.upsert.bind(resultRepo);
+    let failedOnce = false;
+    jest.spyOn(resultRepo, 'upsert').mockImplementation(async (entity, conflictPaths) => {
+      if (!failedOnce) {
+        failedOnce = true;
+        // Another node reaped the batch to FAILED before failOrphanedBatch runs.
+        await batchRepo.update({ id: batch.id }, { status: BatchStatus.FAILED, completedAt: new Date() });
+        throw new Error('transient upsert error');
+      }
+      return realUpsert(entity, conflictPaths);
+    });
+
+    await expect(runBatchSync(batch)).rejects.toThrow('transient upsert error');
+
+    const status = await service.getBatchStatus('s1', 'norm-ended-flush');
+    expect(status.status).toBe(BatchStatus.FAILED);
+    expect(status.results).toHaveLength(1);
+    expect(status.results[0]).toMatchObject({ chatId: 'a@c.us', status: BatchMessageStatus.SENT, messageId: 'wa-0' });
+  });
+
+  it('ignores FK parent-gone errors during finalizeBatch flush if the batch was deleted mid-flight', async () => {
+    engine.sendTextMessage.mockRejectedValueOnce(new Error('fail item'));
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '88888888-8888-4888-8888-888888888888',
+        batchId: 'norm-parent-gone',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [{ chatId: 'a@c.us', type: 'text', content: { text: '1' } }],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: true },
+        progress: { total: 1, sent: 0, failed: 0, pending: 1, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    const realUpsert = resultRepo.upsert.bind(resultRepo);
+    jest.spyOn(resultRepo, 'upsert').mockImplementation(async (entity, conflictPaths) => {
+      // Simulate parent row deleted with session right before the terminal flush lands.
+      await batchRepo.delete({ id: batch.id });
+      return realUpsert(entity, conflictPaths);
+    });
+
+    await expect(runBatchSync(batch)).resolves.toBeUndefined();
+    expect(await resultRepo.countBy({ batchDbId: batch.id })).toBe(0);
+  });
+
+  it('exposes committed child item results to concurrent getBatchStatus and cancelBatch while progress update is in flight', async () => {
+    engine.sendTextMessage
+      .mockResolvedValueOnce({ id: 'wa-live-0', timestamp: 100 })
+      .mockResolvedValueOnce({ id: 'wa-live-1', timestamp: 101 });
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '99999999-9999-4999-8999-999999999999',
+        batchId: 'norm-live-merge',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [
+          { chatId: 'a@c.us', type: 'text', content: { text: '1' } },
+          { chatId: 'b@c.us', type: 'text', content: { text: '2' } },
+        ],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 2, sent: 0, failed: 0, pending: 2, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    let enteredProgressUpdate!: () => void;
+    const atProgressUpdate = new Promise<void>(resolve => (enteredProgressUpdate = resolve));
+    let releaseProgressUpdate!: () => void;
+    const progressUpdateGate = new Promise<void>(resolve => (releaseProgressUpdate = resolve));
+
+    const realUpdate = batchRepo.update.bind(batchRepo);
+    let paused = false;
+    jest.spyOn(batchRepo, 'update').mockImplementation(async (criteria, partial) => {
+      const isProgressCheckpoint =
+        typeof criteria === 'object' &&
+        criteria !== null &&
+        (criteria as { status?: unknown }).status === BatchStatus.PROCESSING &&
+        typeof partial === 'object' &&
+        partial !== null &&
+        'progress' in partial;
+      if (isProgressCheckpoint && !paused) {
+        paused = true;
+        enteredProgressUpdate();
+        await progressUpdateGate;
+      }
+      return realUpdate(criteria, partial);
+    });
+
+    const run = runBatchSync(batch);
+    await atProgressUpdate;
+
+    // Child row is already committed in message_batch_results while message_batches.progress has not updated yet.
+    expect(await resultRepo.countBy({ batchDbId: batch.id })).toBe(1);
+    const liveStatus = await service.getBatchStatus('s1', 'norm-live-merge');
+    expect(liveStatus.progress.sent).toBe(0);
+    expect(liveStatus.results).toHaveLength(1);
+    expect(liveStatus.results[0]).toMatchObject({
+      chatId: 'a@c.us',
+      status: BatchMessageStatus.SENT,
+      messageId: 'wa-live-0',
+    });
+
+    const cancelled = await service.cancelBatch('s1', 'norm-live-merge');
+    expect(cancelled.status).toBe(BatchStatus.CANCELLED);
+    expect(cancelled.results).toHaveLength(1);
+    expect(cancelled.results[0]).toMatchObject({
+      chatId: 'a@c.us',
+      status: BatchMessageStatus.SENT,
+      messageId: 'wa-live-0',
+    });
+
+    releaseProgressUpdate();
+    await run;
+
+    const finalStatus = await service.getBatchStatus('s1', 'norm-live-merge');
+    expect(finalStatus.status).toBe(BatchStatus.CANCELLED);
+    expect(finalStatus.progress.sent).toBe(1);
+    expect(finalStatus.results).toHaveLength(1);
+    expect(finalStatus.results[0].messageId).toBe('wa-live-0');
+  });
+
+  it('persists the sent item result before progress so a crash between writes never drops an already-sent recipient', async () => {
+    engine.sendTextMessage
+      .mockResolvedValueOnce({ id: 'wa-crash-0', timestamp: 100 })
+      .mockResolvedValueOnce({ id: 'wa-crash-1', timestamp: 101 });
+
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        batchId: 'norm-split-crash',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [
+          { chatId: 'a@c.us', type: 'text', content: { text: '1' } },
+          { chatId: 'b@c.us', type: 'text', content: { text: '2' } },
+        ],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 2, sent: 0, failed: 0, pending: 2, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    let enteredSecondWrite!: () => void;
+    const atSecondWrite = new Promise<void>(resolve => (enteredSecondWrite = resolve));
+    let releaseSecondWrite!: () => void;
+    const secondWriteGate = new Promise<void>(resolve => (releaseSecondWrite = resolve));
+
+    let checkpointWrites = 0;
+    const realUpdate = batchRepo.update.bind(batchRepo);
+    const realUpsert = resultRepo.upsert.bind(resultRepo);
+
+    jest.spyOn(batchRepo, 'update').mockImplementation(async (criteria, partial) => {
+      const isProgressCheckpoint =
+        typeof criteria === 'object' &&
+        criteria !== null &&
+        (criteria as { status?: unknown }).status === BatchStatus.PROCESSING &&
+        typeof partial === 'object' &&
+        partial !== null &&
+        'progress' in partial;
+      if (isProgressCheckpoint) {
+        checkpointWrites++;
+        if (checkpointWrites === 2) {
+          enteredSecondWrite();
+          await secondWriteGate;
+          throw new Error('simulated crash');
+        }
+      }
+      return realUpdate(criteria, partial);
+    });
+
+    jest.spyOn(resultRepo, 'upsert').mockImplementation(async (entity, conflictPaths) => {
+      checkpointWrites++;
+      if (checkpointWrites === 2) {
+        enteredSecondWrite();
+        await secondWriteGate;
+        throw new Error('simulated crash');
+      }
+      return realUpsert(entity, conflictPaths);
+    });
+
+    const run = runBatchSync(batch);
+    await atSecondWrite;
+
+    try {
+      // Simulate a fresh process booting after the previous worker died between the two writes.
+      const recoveredService = new BulkMessageService(
+        batchRepo,
+        new EngineRegistry(),
+        { saveOutgoingMessage: jest.fn().mockResolvedValue(undefined) } as unknown as MessageService,
+        {
+          execute: jest.fn((_ev: string, data: unknown) => Promise.resolve({ continue: true, data })),
+        } as unknown as HookManager,
+        {
+          assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+          recordSendFailure: jest.fn(),
+          recordSendSuccess: jest.fn(),
+        } as unknown as SendPacingService,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        resultRepo,
+      );
+      await recoveredService.onApplicationBootstrap();
+
+      const status = await recoveredService.getBatchStatus('s1', 'norm-split-crash');
+      expect(status.status).toBe(BatchStatus.FAILED);
+      expect(status.results).toHaveLength(1);
+      expect(status.results[0]).toMatchObject({
+        chatId: 'a@c.us',
+        status: BatchMessageStatus.SENT,
+        messageId: 'wa-crash-0',
+      });
+      expect(status.progress.sent).toBeLessThanOrEqual(status.results.length);
+    } finally {
+      releaseSecondWrite();
+      await run.catch(() => undefined);
+    }
   });
 });

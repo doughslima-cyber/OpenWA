@@ -106,7 +106,9 @@ function installFetchStub(): void {
     if (method === 'GET' && path === '/api/infra/engines/current') {
       return Promise.resolve(jsonResponse({ engineType: window.sessionStorage.getItem('openwa_engine_type') }));
     }
-    if (method === 'GET' && path === `/api/sessions/${sid}/chats`) return Promise.resolve(jsonResponse(chatList));
+    // The list is read in pages (`?limit=…&offset=…`).
+    if (method === 'GET' && (path === `/api/sessions/${sid}/chats` || path.startsWith(`/api/sessions/${sid}/chats?`)))
+      return Promise.resolve(jsonResponse(chatList));
     if (method === 'GET' && path.startsWith(`/api/sessions/${sid}/contacts/profile-pictures`)) {
       return Promise.resolve(jsonResponse({ pictures: {} }));
     }
@@ -161,7 +163,8 @@ before(async () => {
   installFetchStub();
   window.sessionStorage.setItem('openwa_user_role', 'admin');
   window.sessionStorage.setItem('openwa_engine_type', 'baileys');
-  window.sessionStorage.setItem('openwa_api_key', 'test-key');
+  // The cookie session's key id: the realtime socket connects only for an active session (upstream 0.39).
+  window.sessionStorage.setItem('openwa_api_key_id', 'test-key');
   const { i18nReady } = await import('../i18n/index.ts');
   await i18nReady;
   rtl = await import('@testing-library/react');

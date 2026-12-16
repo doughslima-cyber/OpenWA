@@ -41,8 +41,8 @@ npm --prefix dashboard run test:unit
 | `npm run test:docs`                                              | Run the docs and manifest drift gates that `npm test` excludes                                               |
 | `npm run test:pg-smoke`                                          | Run the PostgreSQL migration and UUID-default smoke test                                                     |
 | `npm run test:scripts`                                           | Run the repo-level script tests on the Node test runner                                                      |
-| `npm run build && npm run test:engine-real`                      | Exercise inbound messages and outbound recipient preparation with the real Baileys library and built adapter |
-| `OPENWA_SMOKE_IMAGE=<image> ./scripts/smoke-test-engine-libs.sh` | Import Baileys and launch the browser inside a built image                                                   |
+| `npm run build && npm run test:engine-real`                      | Exercise inbound messages, chat updates, and outbound recipient preparation through the real Baileys library |
+| `OPENWA_SMOKE_IMAGE=<image> ./scripts/smoke-test-engine-libs.sh` | Import Baileys, launch the browser, check the image has no TypeScript toolchain and run the migration CLI    |
 | `./scripts/smoke-test-backup-restore.sh`                         | Run the backup/restore smoke test used by the `scripts-smoke` job                                            |
 | `npm run lint`                                                   | Run backend ESLint with type-aware rules                                                                     |
 | `npm run format:check`                                           | Check Prettier formatting for backend source and specs                                                       |
@@ -53,11 +53,11 @@ npm --prefix dashboard run test:unit
 | `cd dashboard && npm run lint`                                   | Run dashboard ESLint                                                                                         |
 | `cd dashboard && npm run typecheck`                              | Type-check dashboard test files                                                                              |
 | `cd dashboard && npm run test:unit`                              | Run dashboard pure utility/unit tests                                                                        |
-| `cd dashboard && npm run test:cov`                               | Measure dashboard unit-test coverage (on demand, no enforced floor)                                          |
+| `cd dashboard && npm run test:cov`                               | Run dashboard unit tests with coverage floors (82% lines, 88% branches, 86% functions)                       |
 | `cd dashboard && npm run i18n:check`                             | Verify dashboard locale key parity                                                                           |
 | `cd dashboard && npm run build`                                  | Type-check and build the dashboard                                                                           |
 | `cd sdk/javascript && npm test && npm run typecheck`             | Type-check and unit-test the JavaScript SDK                                                                  |
-| `cd sdk/javascript && npm run build && npm run smoke`            | Build and dual CJS/ESM package-smoke the JavaScript SDK                                                      |
+| `cd sdk/javascript && npm run build && npm run smoke`            | Build the JavaScript SDK, then smoke-load both builds and send requests through each client                  |
 | `cd sdk/python && pytest`                                        | Run the Python SDK tests                                                                                     |
 | `cd sdk/php && ./vendor/bin/phpunit`                             | Run the PHP SDK tests                                                                                        |
 | `cd sdk/java && mvn -B verify`                                   | Run the Java SDK tests                                                                                       |
@@ -91,6 +91,15 @@ src/
         ├── webhook.service.ts
         └── webhook.service.spec.ts
 ```
+
+Jest recycles a unit-test worker once its heap passes 1 GB after a test file (`workerIdleMemoryLimit` in
+`jest.config.cjs`). A worker runs hundreds of files and what they leave behind accumulates: on a four-vCPU CI
+runner a worker otherwise reaches the default 4 GB heap limit of Node and crashes the file it is running.
+
+Before each unit-test file, `test/setup/release-async-local-storage.ts` (`setupFiles` in `jest.config.cjs`)
+disables the `AsyncLocalStorage` instances earlier files of the same worker used. On Node 22 every one that
+has run is walked by each new async resource until it is disabled, so without this a worker slows every file
+it runs later, and a long schedule walk late in a run can pass its test timeout.
 
 ### What Unit Tests Should Cover
 
@@ -174,55 +183,55 @@ authentication plumbing, public health endpoints, engine selection paths, and da
 
 ## 9.5 Coverage Policy
 
-Coverage thresholds are defined in `package.json` under the Jest configuration. Treat that file as the
+Coverage thresholds are defined in `jest.config.cjs`. Treat that file as the
 authoritative gate. Current policy:
 
 | Scope                       | Branches | Functions | Lines | Statements |
 | --------------------------- | -------- | --------- | ----- | ---------- |
-| Global                      | 54%      | 68%       | 60%   | 61%        |
-| `src/common/cache/`         | 34%      | 33%       | 42%   | 42%        |
-| `src/common/security/`      | 85%      | 95%       | 93%   | 92%        |
-| `src/common/services/`      | 82%      | 91%       | 90%   | 88%        |
-| `src/common/storage/`       | 75%      | 85%       | 84%   | 80%        |
-| `src/common/utils/`         | 87%      | 92%       | 92%   | 92%        |
-| `src/config/`               | 85%      | 92%       | 91%   | 91%        |
-| `src/core/agent-tools/`     | 83%      | 86%       | 83%   | 83%        |
-| `src/core/hooks/`           | 84%      | 71%       | 86%   | 85%        |
-| `src/core/plugins/`         | 73%      | 76%       | 82%   | 81%        |
-| `src/database/`             | 69%      | 69%       | 72%   | 72%        |
-| `src/engine/adapters/`      | 78%      | 85%       | 86%   | 86%        |
-| `src/engine/identity/`      | 85%      | 86%       | 94%   | 93%        |
-| `src/modules/audit/`        | 59%      | 45%       | 73%   | 70%        |
-| `src/modules/auth/`         | 76%      | 85%       | 86%   | 86%        |
-| `src/modules/automation/`   | 67%      | 86%       | 83%   | 79%        |
-| `src/modules/call/`         | 62%      | 57%       | 82%   | 79%        |
-| `src/modules/catalog/`      | 68%      | 88%       | 89%   | 87%        |
-| `src/modules/channel/`      | 73%      | 41%       | 76%   | 75%        |
-| `src/modules/chat-media/`   | 75%      | 72%       | 84%   | 84%        |
-| `src/modules/contact/`      | 82%      | 92%       | 89%   | 88%        |
-| `src/modules/docker/`       | 84%      | 93%       | 92%   | 92%        |
-| `src/modules/events/`       | 72%      | 84%       | 84%   | 82%        |
-| `src/modules/group/`        | 67%      | 65%       | 79%   | 79%        |
-| `src/modules/health/`       | 77%      | 66%       | 90%   | 87%        |
-| `src/modules/infra/`        | 75%      | 76%       | 89%   | 88%        |
-| `src/modules/integration/`  | 76%      | 83%       | 90%   | 89%        |
-| `src/modules/label/`        | 39%      | 42%       | 45%   | 44%        |
-| `src/modules/mcp/`          | 62%      | 76%       | 78%   | 78%        |
-| `src/modules/media/`        | 69%      | 86%       | 89%   | 88%        |
-| `src/modules/message/`      | 75%      | 66%       | 86%   | 85%        |
-| `src/modules/metrics/`      | 64%      | 58%       | 70%   | 67%        |
-| `src/modules/plugins/`      | 69%      | 64%       | 77%   | 76%        |
-| `src/modules/profile/`      | 78%      | 84%       | 88%   | 85%        |
-| `src/modules/queue/`        | 74%      | 81%       | 95%   | 95%        |
-| `src/modules/search/`       | 69%      | 86%       | 78%   | 78%        |
-| `src/modules/session/`      | 75%      | 79%       | 88%   | 87%        |
-| `src/modules/settings/`     | 50%      | 0%        | 85%   | 81%        |
-| `src/modules/stats/`        | 67%      | 63%       | 78%   | 76%        |
-| `src/modules/status-store/` | 79%      | 79%       | 92%   | 91%        |
-| `src/modules/status/`       | 70%      | 60%       | 83%   | 82%        |
-| `src/modules/template/`     | 76%      | 87%       | 91%   | 89%        |
-| `src/modules/takeover/`     | 74%      | 70%       | 85%   | 83%        |
-| `src/modules/webhook/`      | 72%      | 89%       | 90%   | 87%        |
+| Global                      | 66%      | 80%       | 77%   | 77%        |
+| `src/common/cache/`         | 72%      | 76%       | 95%   | 91%        |
+| `src/common/security/`      | 87%      | 95%       | 93%   | 92%        |
+| `src/common/services/`      | 92%      | 93%       | 94%   | 94%        |
+| `src/common/storage/`       | 83%      | 89%       | 91%   | 88%        |
+| `src/common/utils/`         | 90%      | 92%       | 93%   | 93%        |
+| `src/config/`               | 88%      | 94%       | 94%   | 93%        |
+| `src/core/agent-tools/`     | 88%      | 86%       | 91%   | 91%        |
+| `src/core/hooks/`           | 86%      | 88%       | 91%   | 90%        |
+| `src/core/plugins/`         | 80%      | 81%       | 85%   | 84%        |
+| `src/database/`             | 73%      | 81%       | 82%   | 80%        |
+| `src/engine/adapters/`      | 84%      | 89%       | 91%   | 90%        |
+| `src/engine/identity/`      | 88%      | 93%       | 95%   | 93%        |
+| `src/modules/audit/`        | 75%      | 63%       | 85%   | 85%        |
+| `src/modules/auth/`         | 83%      | 92%       | 92%   | 91%        |
+| `src/modules/automation/`   | 78%      | 93%       | 93%   | 92%        |
+| `src/modules/call/`         | 66%      | 77%       | 95%   | 95%        |
+| `src/modules/catalog/`      | 80%      | 90%       | 95%   | 95%        |
+| `src/modules/channel/`      | 74%      | 62%       | 85%   | 85%        |
+| `src/modules/chat-media/`   | 84%      | 87%       | 95%   | 93%        |
+| `src/modules/contact/`      | 83%      | 92%       | 93%   | 93%        |
+| `src/modules/docker/`       | 87%      | 93%       | 94%   | 93%        |
+| `src/modules/events/`       | 84%      | 94%       | 93%   | 93%        |
+| `src/modules/group/`        | 80%      | 70%       | 86%   | 86%        |
+| `src/modules/health/`       | 77%      | 81%       | 95%   | 95%        |
+| `src/modules/infra/`        | 84%      | 83%       | 92%   | 91%        |
+| `src/modules/integration/`  | 80%      | 87%       | 91%   | 90%        |
+| `src/modules/label/`        | 78%      | 59%       | 80%   | 81%        |
+| `src/modules/mcp/`          | 62%      | 80%       | 78%   | 78%        |
+| `src/modules/media/`        | 82%      | 92%       | 93%   | 92%        |
+| `src/modules/message/`      | 82%      | 80%       | 90%   | 90%        |
+| `src/modules/metrics/`      | 82%      | 92%       | 91%   | 92%        |
+| `src/modules/plugins/`      | 76%      | 82%       | 86%   | 86%        |
+| `src/modules/profile/`      | 68%      | 85%       | 95%   | 95%        |
+| `src/modules/queue/`        | 76%      | 88%       | 95%   | 95%        |
+| `src/modules/search/`       | 77%      | 90%       | 91%   | 89%        |
+| `src/modules/session/`      | 84%      | 89%       | 93%   | 91%        |
+| `src/modules/settings/`     | 62%      | 50%       | 94%   | 95%        |
+| `src/modules/stats/`        | 78%      | 84%       | 92%   | 92%        |
+| `src/modules/status-store/` | 84%      | 80%       | 93%   | 92%        |
+| `src/modules/status/`       | 75%      | 61%       | 86%   | 86%        |
+| `src/modules/template/`     | 77%      | 88%       | 95%   | 94%        |
+| `src/modules/takeover/`     | 76%      | 78%       | 93%   | 93%        |
+| `src/modules/webhook/`      | 79%      | 91%       | 92%   | 91%        |
 
 When raising a floor, set it about five points below that scope's measured coverage, so it catches
 a real regression without failing on ordinary churn, and then check that gap in UNITS rather than
@@ -246,34 +255,39 @@ The stricter scoped gates protect security-sensitive code and high-risk boundary
 security, engine-adapter, or integration-fabric behavior, add focused regression tests instead of relying
 on broad integration coverage.
 
-The dashboard is outside these floors. `npm --prefix dashboard run test:cov` measures its coverage on
-demand (Node's built-in coverage, test files and `src/test-helpers/` excluded); no CI floor is enforced.
+The dashboard is outside these Jest floors and has its own. `npm --prefix dashboard run test:cov`
+measures its coverage with Node's built-in coverage (test files, `src/test-helpers/` and assets
+excluded) and fails below 82% lines, 88% branches and 86% functions; the `dashboard` CI job runs it.
 
 ## 9.6 CI Checks
 
 Main CI is defined in `.github/workflows/ci.yml`. A new push to a pull request cancels that pull
-request's superseded run; push runs on `main` are never cancelled or queued behind one another.
+request's superseded run; push runs on `main` are never cancelled or queued behind one another. A pull
+request that changes only documentation skips the jobs that read no Markdown (see `changes` below), and
+every push to `main` runs all of them.
 
-| Job             | Checks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `lint`          | backend ESLint, full-program TypeScript check, formatting, version consistency, .dockerignore context, OpenAPI snapshot, SDK routes and webhook events against the contract, contract coverage per SDK, SDK docs against the shipped client surface, client wire shapes (`check:contract-shapes` — the JavaScript SDK's, dashboard's, Python's, Go's and Java's hand-written types against the OpenAPI schemas; the PHP client returns untyped arrays and has no types layer to gate)                                                              |
-| `audit`         | dependency security audit of BOTH npm trees (root and `dashboard/`); when npm's audit endpoint cannot answer, the root audit skips with a warning annotation here while the dashboard audit, a plain `npm audit`, fails closed, so the job still goes red until a re-run; the release gate and the weekly scan fail (`CHECK_AUDIT_REQUIRED=1`)                                                                                                                                                                                                     |
-| `test`          | backend coverage run, repo-file drift gates (`test:docs`), script unit tests (node:test), e2e smoke tests                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| `test-postgres` | real PostgreSQL 16 service, backend build, migration smoke, and the PostgreSQL specs (FTS provider, boot-migration lock, message list ordering, entity synchronize, UTC pin)                                                                                                                                                                                                                                                                                                                                                                       |
-| `dashboard`     | dashboard install, lint, formatting, type-check, i18n parity, build, unit tests                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `scripts-smoke` | shellcheck on `docker-entrypoint.sh` and every `scripts/*.sh`, plus the backup/restore smoke test                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `chart`         | helm lint, helm template with default and fully-toggled values, kubeconform on both renders, the rendered-behaviour check, actionlint on the workflows                                                                                                                                                                                                                                                                                                                                                                                             |
-| `build`         | backend build after lint/audit/test/dashboard/scripts-smoke/chart jobs pass, then `test:engine-real`, which feeds proto-built inbound messages through the real Baileys library and the compiled adapter (every jest lane stubs Baileys)                                                                                                                                                                                                                                                                                                           |
-| `docker`        | multi-arch build on pushes and pull requests, then against the built image `scripts/smoke-test-non-root.sh` (the entrypoint's root→openwa drop) and `scripts/smoke-test-engine-libs.sh` (imports Baileys and launches the browser, on the runner's native architecture only; the release workflow also runs it for linux/arm64 under emulation, where only the browser binary is executed). Publishes only on push: `:<sha>` from the build, then the branch tag (`:main`) once the smokes pass and only while the commit is still the branch head |
+| Job             | Checks                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `changes`       | classifies the paths a pull request changes; `true` when every one is Markdown under `docs/`, Markdown at the repository root or `.github/release-notes-sponsor.md`, and then `dashboard`, `scripts-smoke`, `chart` and `docker` skip, `build` with them. `lint`, `audit`, `test` and `test-postgres` never skip, because specs and checks in them read the docs and the changelog. A push to `main`, an empty list and any other path read `false`, so every job runs                                                                                                                                                                                                                                                                                                                |
+| `lint`          | backend ESLint, full-program TypeScript check, formatting, version consistency, .dockerignore context, OpenAPI snapshot, SDK routes and webhook events against the contract, contract coverage per SDK (every route, its verbs and its query parameters), SDK docs against the shipped client surface, client wire shapes (`check:contract-shapes` — the JavaScript SDK's, dashboard's, Python's, Go's and Java's hand-written types against the OpenAPI schemas; the PHP client returns untyped arrays and has no types layer to gate), generated SDK types (`check:sdk-types`)                                                                                                                                                                                                      |
+| `audit`         | dependency security audit of all three npm trees (root, `dashboard/` and `sdk/javascript/`) by one gate with a per-advisory allowlist; when npm's audit endpoint cannot answer, the root audit skips with a warning annotation here while the dashboard and SDK audits require it and fail, so the job still goes red until a re-run; the release gates and the weekly scan fail too (`CHECK_AUDIT_REQUIRED=1`)                                                                                                                                                                                                                                                                                                                                                                       |
+| `test`          | backend coverage run, repo-file drift gates (`test:docs`), script unit tests (node:test), e2e smoke tests                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `test-postgres` | real PostgreSQL 16 and `redis:7-alpine` services, `postgresql-client` (`pg_dump` / `psql`) provisioned, `uuid-ossp` pre-installed in `public`, backend build, migration smoke, the shared PostgreSQL spec runner (`scripts/run-pg-specs.mjs` covering every PostgreSQL-only and dialect-switched spec), and the two-node PostgreSQL + Redis HA smoke (`scripts/ha-ci-smoke.mjs` verifying cross-replica revocation, inter-node forwarding, legacy `registry.json` import, and credential placement)                                                                                                                                                                                                                                                                                   |
+| `dashboard`     | dashboard install, lint, formatting, type-check, i18n parity, build, unit tests with coverage                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `scripts-smoke` | shellcheck on `docker-entrypoint.sh` and every `scripts/*.sh`, plus the backup/restore smoke test                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `chart`         | helm lint, helm template with default and fully-toggled values, kubeconform on both renders, the rendered-behaviour check, `docker compose config --quiet` validation for `docker-compose.yml` and `docker-compose.dev.yml`, and actionlint on the workflows                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `build`         | backend build after lint/audit/test/dashboard/scripts-smoke/chart jobs pass, then `test:engine-real`, which feeds proto-built inbound messages, the chat updates Baileys raises for them and the outbound recipient preparation through the real Baileys library and the compiled adapter (every jest lane stubs Baileys; the script names its files, and `test-lane-partition.spec.ts` fails for a `.mjs` or `.js` file under `test/engine-real/`, in a subdirectory too and `support/` apart, that it leaves out)                                                                                                                                                                                                                                                                   |
+| `docker`        | one image build per architecture, linux/amd64 and linux/arm64, each on a runner of its own architecture and started with the gates, not after them; exercises release-rule `docker/metadata-action` multi-line semver tag generation on every PR. Pull requests build without pushing; pushes push each image by digest, under no tag. Against each leg's own image: `scripts/smoke-test-non-root.sh` (the entrypoint's root->openwa drop, then a boot to `/api/health/ready` under the `openwa-api` hardening from `docker-compose.yml`) and `scripts/smoke-test-engine-libs.sh` (imports Baileys, launches the browser natively on both architectures, and verifies LevelDB IndexedDB creation under `IdbSqliteOnDiskRollout:stage/UseLevelDbForNewStores`, in both CI and release) |
+| `publish`       | pushes only, once `build`, `test-postgres` and both `docker` builds have passed: builds the index of the two images without a name and checks that it lists both architectures, then tags it `:<sha>`, and `:main` only while the commit is still the branch head. The only job that gives an image a name                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 SDK CI is defined in `.github/workflows/sdk-ci.yml` and is path-filtered to SDK sources plus server
 contract surfaces that SDKs mirror (`src/**/dto/**`, `src/**/*.controller.ts`, `src/**/*.service.ts`, and
 `src/engine/interfaces/whatsapp-engine.interface.ts`), so any backend controller or service change also
 re-runs the SDK suites. It runs:
 
-- JavaScript SDK tests, type-check, build, and dual CJS/ESM smoke test on Node 18 (the `engines` floor) and 22.
+- JavaScript SDK type-check, build, and dual CJS/ESM smoke test (module loading plus requests through each build's client) on Node 18 (the `engines` floor), 20 and 22, with unit tests on 22 only (vitest 5 needs Node 22.12+).
 - Python SDK type check with `mypy` and tests with `pytest` on Python 3.9 and 3.12.
-- PHP SDK tests with PHPUnit.
+- PHP SDK syntax check (`php -l`) and tests with PHPUnit.
 - Java SDK tests with Maven.
 - Go SDK formatting, `go vet`, and race-enabled tests at the declared Go floor.
 
@@ -281,8 +295,12 @@ Release tags run `.github/workflows/release.yml`, which mirrors the CI gate rath
 lighter one: the same lint job (including all four SDK contract checks), the same test, PostgreSQL,
 dashboard, shell-script and chart jobs. It additionally verifies the tag matches `package.json`, and
 publishes the GitHub Release only after the Docker image has built and pushed successfully. Nothing in
-it packages or publishes the Helm chart — operators install that from the tagged ref, so the tag is the
+it packages or publishes the Helm chart: operators install that from the tagged ref, so the tag is the
 last gate the chart passes.
+
+Static security analysis runs separately in `.github/workflows/codeql.yml` on pushes and pull requests
+to `main` (and weekly on Thursdays at 04:00 UTC), covering `javascript-typescript`, `go`, `python`, and
+`java-kotlin`.
 
 ## 9.7 Testing Guidelines
 

@@ -8,8 +8,9 @@ import { AuditAction } from '../../modules/audit/entities/audit-log.entity';
 import { allowUnauthenticatedAuditRow } from '../../modules/audit/auth-failure-audit-limiter';
 import { KeyRateLimiter, readIpRateLimitConfig } from '../../modules/mcp/mcp-rate-limit';
 import { limiterKeyForIp, resolveClientIp } from '../utils/ip';
-import { bearerToken } from './bearer-token';
+import { presentedApiKey } from './bearer-token';
 import { setRequestActor } from '../services/request-context';
+import { hasBlockedCapabilities } from '../../modules/auth/api-key-permissions';
 
 /**
  * Protects the Bull Board UI (/admin/queues).
@@ -103,6 +104,13 @@ export class BullBoardAuthMiddleware implements NestMiddleware {
         throw new ForbiddenException('API keys restricted to selected chats cannot access the queue dashboard');
       }
 
+      // Bull Board is not split into capability-classified Nest handlers: it exposes deployment-wide
+      // queue payloads and mutation controls behind one raw Express mount. A partial blocklist cannot
+      // be enforced safely here, so refuse it exactly like the MCP mount and the two scope fences.
+      if (hasBlockedCapabilities(apiKey)) {
+        throw new ForbiddenException('Capability-restricted API keys cannot access the queue dashboard');
+      }
+
       // Boundary trace of queue-mutation attempts. GET/HEAD are the UI's read/poll traffic; every
       // other method reaching the Bull Board router mutates queue state, so record it with the
       // authenticated key, the resolved client IP, and the method + full path (no query string).
@@ -146,11 +154,8 @@ export class BullBoardAuthMiddleware implements NestMiddleware {
   }
 
   private extractKey(req: Request): string | undefined {
-    const header = req.headers['x-api-key'];
-    if (typeof header === 'string' && header) return header;
-
     // No ?apiKey query fallback — an admin key in the URL leaks into logs/history.
-    return bearerToken(req.headers['authorization']);
+    return presentedApiKey(req.headers);
   }
 
   private getClientIp(req: Request): string {

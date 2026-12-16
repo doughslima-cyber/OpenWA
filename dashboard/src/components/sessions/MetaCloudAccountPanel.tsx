@@ -43,6 +43,7 @@ function MetaCloudAccountPanel({ sessionId, canWrite }: MetaCloudAccountPanelPro
 
   const handleCopy = async (url: string) => {
     if (await copyToClipboard(url)) toast.success(t('metaCloud.account.copied'));
+    else toast.error(t('common.copyFailed'));
   };
 
   const row = (label: string, value: string | null) => (

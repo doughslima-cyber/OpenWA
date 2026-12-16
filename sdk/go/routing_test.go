@@ -38,6 +38,7 @@ func TestRouting(t *testing.T) {
 		{"Messages.List", func(c *Client) { c.Messages.List(ctx, "s1", nil) }, "GET", "/api/sessions/s1/messages"},
 		{"Messages.SendText", func(c *Client) { c.Messages.SendText(ctx, "s1", SendTextRequest{}) }, "POST", "/api/sessions/s1/messages/send-text"},
 		{"Messages.SendImage", func(c *Client) { c.Messages.SendImage(ctx, "s1", SendMediaRequest{}) }, "POST", "/api/sessions/s1/messages/send-image"},
+		{"Messages.SendAlbum", func(c *Client) { c.Messages.SendAlbum(ctx, "s1", SendAlbumRequest{}) }, "POST", "/api/sessions/s1/messages/send-album"},
 		{"Messages.SendVideo", func(c *Client) { c.Messages.SendVideo(ctx, "s1", SendMediaRequest{}) }, "POST", "/api/sessions/s1/messages/send-video"},
 		{"Messages.SendAudio", func(c *Client) { c.Messages.SendAudio(ctx, "s1", SendAudioRequest{}) }, "POST", "/api/sessions/s1/messages/send-audio"},
 		{"Messages.SendDocument", func(c *Client) { c.Messages.SendDocument(ctx, "s1", SendMediaRequest{}) }, "POST", "/api/sessions/s1/messages/send-document"},
@@ -54,6 +55,7 @@ func TestRouting(t *testing.T) {
 		{"Messages.EditMessage", func(c *Client) { c.Messages.EditMessage(ctx, "s1", EditMessageRequest{}) }, "POST", "/api/sessions/s1/messages/edit"},
 		{"Messages.History", func(c *Client) { c.Messages.History(ctx, "s1", "c1", nil) }, "GET", "/api/sessions/s1/messages/c1/history"},
 		{"Messages.Reactions", func(c *Client) { c.Messages.Reactions(ctx, "s1", "c1", "m1") }, "GET", "/api/sessions/s1/messages/c1/m1/reactions"},
+		{"Messages.Receipts", func(c *Client) { c.Messages.Receipts(ctx, "s1", "c1", "m1") }, "GET", "/api/sessions/s1/messages/c1/m1/receipts"},
 		{"Messages.SendBulk", func(c *Client) { c.Messages.SendBulk(ctx, "s1", SendBulkRequest{}) }, "POST", "/api/sessions/s1/messages/send-bulk"},
 		{"Messages.BatchStatus", func(c *Client) { c.Messages.BatchStatus(ctx, "s1", "b1") }, "GET", "/api/sessions/s1/messages/batch/b1"},
 		{"Messages.CancelBatch", func(c *Client) { c.Messages.CancelBatch(ctx, "s1", "b1") }, "POST", "/api/sessions/s1/messages/batch/b1/cancel"},
@@ -64,6 +66,7 @@ func TestRouting(t *testing.T) {
 		{"Contacts.ProfilePicture", func(c *Client) { c.Contacts.ProfilePicture(ctx, "s1", "u1") }, "GET", "/api/sessions/s1/contacts/u1/profile-picture"},
 		{"Contacts.ProfilePictures", func(c *Client) { c.Contacts.ProfilePictures(ctx, "s1", []string{"u1"}) }, "GET", "/api/sessions/s1/contacts/profile-pictures"},
 		{"Contacts.Phone", func(c *Client) { c.Contacts.Phone(ctx, "s1", "u1") }, "GET", "/api/sessions/s1/contacts/u1/phone"},
+		{"Contacts.Lid", func(c *Client) { c.Contacts.Lid(ctx, "s1", "628") }, "GET", "/api/sessions/s1/contacts/628/lid"},
 		{"Contacts.Upsert", func(c *Client) { c.Contacts.Upsert(ctx, "s1", "c1", UpsertContactRequest{}) }, "PUT", "/api/sessions/s1/contacts/c1"},
 		{"Contacts.Delete", func(c *Client) { c.Contacts.Delete(ctx, "s1", "c1") }, "DELETE", "/api/sessions/s1/contacts/c1"},
 		{"Contacts.Block", func(c *Client) { c.Contacts.Block(ctx, "s1", "u1") }, "POST", "/api/sessions/s1/contacts/u1/block"},
@@ -84,6 +87,7 @@ func TestRouting(t *testing.T) {
 		{"Groups.DemoteParticipants", func(c *Client) { c.Groups.DemoteParticipants(ctx, "s1", "g1", nil) }, "POST", "/api/sessions/s1/groups/g1/participants/demote"},
 		{"Groups.SetSubject", func(c *Client) { c.Groups.SetSubject(ctx, "s1", "g1", "x") }, "PUT", "/api/sessions/s1/groups/g1/subject"},
 		{"Groups.SetDescription", func(c *Client) { c.Groups.SetDescription(ctx, "s1", "g1", "x") }, "PUT", "/api/sessions/s1/groups/g1/description"},
+		{"Groups.SetMemberLabel", func(c *Client) { c.Groups.SetMemberLabel(ctx, "s1", "g1", "x") }, "PUT", "/api/sessions/s1/groups/g1/member-label"},
 		{"Groups.Leave", func(c *Client) { c.Groups.Leave(ctx, "s1", "g1") }, "POST", "/api/sessions/s1/groups/g1/leave"},
 		{"Groups.InviteCode", func(c *Client) { c.Groups.InviteCode(ctx, "s1", "g1") }, "GET", "/api/sessions/s1/groups/g1/invite-code"},
 		{"Groups.RevokeInviteCode", func(c *Client) { c.Groups.RevokeInviteCode(ctx, "s1", "g1") }, "POST", "/api/sessions/s1/groups/g1/invite-code/revoke"},
@@ -215,6 +219,37 @@ func TestRouting(t *testing.T) {
 			}
 			if h := rt.lastReq.Header.Get("X-API-Key"); h == "" {
 				t.Error("missing X-API-Key header")
+			}
+		})
+	}
+}
+
+func TestSessionsStartRelinkQuery(t *testing.T) {
+	ctx := context.Background()
+
+	cases := []struct {
+		name      string
+		opts      []StartSessionOptions
+		wantQuery string
+	}{
+		{"default omits relink", nil, ""},
+		{"empty options omits relink", []StartSessionOptions{{}}, ""},
+		{"relink true", []StartSessionOptions{{Relink: Ptr(true)}}, "relink=true"},
+		{"relink false", []StartSessionOptions{{Relink: Ptr(false)}}, "relink=false"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &recordTransport{status: 200, body: `{"id":"s1","name":"n","status":"initializing"}`}
+			c := newTestClient(t, rt)
+			if _, err := c.Sessions.Start(ctx, "s1", tc.opts...); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if rt.lastReq == nil {
+				t.Fatal("no request issued")
+			}
+			if got := rt.lastReq.URL.RawQuery; got != tc.wantQuery {
+				t.Errorf("RawQuery = %q, want %q", got, tc.wantQuery)
 			}
 		})
 	}

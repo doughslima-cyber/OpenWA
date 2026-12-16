@@ -1,5 +1,3 @@
-// archiver v8 is ESM-only (pulled in transitively via @Global StorageModule); stub for ts-jest CJS.
-jest.mock('archiver', () => ({ TarArchive: jest.fn() }));
 // Stub the heavy Baileys lib: no QR session is started here; Cloud sessions talk to a fake Graph.
 jest.mock('@whiskeysockets/baileys', () => ({
   __esModule: true,
@@ -105,6 +103,12 @@ describe('Meta Cloud API templates and service window (e2e)', () => {
   let operatorKey: string;
   let graph: FakeGraph;
   let dispatch: jest.SpyInstance;
+  let prepare: jest.SpyInstance;
+  /** Webhook events handed to WebhookService: message.* go through the outbox (prepareDeliveries), the rest through dispatch. */
+  const webhookCalls = (): unknown[][] => [
+    ...(dispatch.mock.calls as unknown[][]),
+    ...(prepare.mock.calls as unknown[][]),
+  ];
   const key = randomBytes(32);
   const ENV = {
     ENGINE_TYPE: 'baileys',
@@ -134,6 +138,7 @@ describe('Meta Cloud API templates and service window (e2e)', () => {
     messages = app.get(getRepositoryToken(Message, 'data'));
     contacts = app.get(getRepositoryToken(MetaCloudContact, 'data'));
     dispatch = jest.spyOn(app.get(WebhookService), 'dispatch');
+    prepare = jest.spyOn(app.get(WebhookService), 'prepareDeliveries');
     operatorKey = (await app.get(AuthService).createApiKey({ name: 'e2e-meta-templates', role: ApiKeyRole.OPERATOR }))
       .rawKey;
   });
@@ -220,7 +225,7 @@ describe('Meta Cloud API templates and service window (e2e)', () => {
     requests.filter(r => r.method === 'POST' && r.path.split('?')[0].endsWith('/messages'));
 
   const sentDispatchesFor = (wamid: string): unknown[][] =>
-    (dispatch.mock.calls as unknown[][]).filter(
+    webhookCalls().filter(
       ([, event, data]) => event === 'message.sent' && (data as { id?: string } | undefined)?.id === wamid,
     );
 

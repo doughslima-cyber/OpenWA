@@ -2,6 +2,7 @@
 // upstream changes there merge without touching this fork's additions.
 import { API_BASE_URL, request } from './api';
 import type { UserRole } from '../types/role';
+import { DASHBOARD_CSRF_HEADER, DASHBOARD_CSRF_HEADER_VALUE } from '../utils/authLifecycle';
 
 export interface DashboardUser {
   id: string;
@@ -70,12 +71,20 @@ export async function signIn(
   throw new SignInError('NETWORK');
 }
 
-/** Delete the sign-in key on the gateway. Best effort: the tab forgets the key either way. */
-export async function signOut(apiKey: string): Promise<void> {
+/**
+ * Delete the sign-in key behind the browser session cookie on the gateway. Best effort: the dashboard
+ * ends the cookie session right after (DELETE /auth/session), and the key expires on its own anyway.
+ */
+export async function signOut(options?: { timeoutMs?: number }): Promise<void> {
   try {
-    await fetch(`${API_BASE_URL}/auth/logout`, { method: 'POST', headers: { 'X-API-Key': apiKey } });
+    await fetch(`${API_BASE_URL}/auth/logout`, {
+      method: 'POST',
+      credentials: 'include',
+      signal: options?.timeoutMs ? AbortSignal.timeout(options.timeoutMs) : undefined,
+      headers: { [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE },
+    });
   } catch {
-    // Offline: the key still expires on the server.
+    // Offline or timed out: the key still expires on the server.
   }
 }
 

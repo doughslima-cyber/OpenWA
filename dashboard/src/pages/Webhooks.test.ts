@@ -1,6 +1,8 @@
 // Render test for the Webhooks page under the bare `node --test` runner, on the Templates.test.ts
-// harness. GET /webhooks is OPERATOR-only, so a viewer key always gets 403 there; a failed read must
-// say so instead of rendering the "no webhooks configured" empty state.
+// harness. GET /webhooks is OPERATOR-only: a viewer key is not sent it (the gateway records every refusal as a
+// failed authentication) and is shown the permission state, and a 403 or any other failed read must say so
+// instead of rendering the "no webhooks configured" empty state. The role defaults to operator, the lowest
+// one that can read the list.
 import '../test-helpers/register-hooks.ts';
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -8,6 +10,9 @@ import { createElement } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 let webhooksStatus = 200;
+// What a 403 on the list says: by default the role refusal.
+let forbiddenMessage = 'Insufficient permissions. Required: operator';
+let webhookReads = 0;
 let webhookList: unknown[] = [];
 let sessionList: unknown[] = [];
 let createCalls = 0;
@@ -18,6 +23,8 @@ let updateBody: Record<string, unknown> | undefined;
 let testCalls: string[] = [];
 let deleteCalls: string[] = [];
 let heldRequests: Promise<void> = Promise.resolve();
+// Every path the page asked for, in order.
+const requested: string[] = [];
 let releaseRequests: () => void = () => {};
 function holdRequests(): void {
   heldRequests = new Promise<void>(resolve => (releaseRequests = resolve));
@@ -31,6 +38,7 @@ function installFetchStub(): void {
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const path = url.replace(/^https?:\/\/[^/]+/, '');
+    requested.push(path);
     if (path === '/api/sessions') return Promise.resolve(jsonResponse(sessionList));
     if (init?.method === 'POST' && path === '/api/sessions/sess-1/webhooks') {
       // Never answers: the create stays in flight, like one held up by the gateway's URL check.
@@ -56,8 +64,9 @@ function installFetchStub(): void {
       );
     }
     if (path === '/api/webhooks') {
+      webhookReads++;
       if (webhooksStatus === 403) {
-        return Promise.resolve(jsonResponse({ message: 'Insufficient permissions. Required: operator' }, 403));
+        return Promise.resolve(jsonResponse({ message: forbiddenMessage }, 403));
       }
       if (webhooksStatus !== 200) return Promise.resolve(jsonResponse({ message: 'database offline' }, 500));
       return Promise.resolve(jsonResponse(webhookList));
@@ -76,7 +85,7 @@ before(async () => {
   const { installJsdomGlobals } = await import('../test-helpers/jsdom.ts');
   await installJsdomGlobals();
   installFetchStub();
-  window.sessionStorage.setItem('openwa_user_role', 'viewer');
+  window.sessionStorage.setItem('openwa_user_role', 'operator');
   const { i18nReady } = await import('../i18n/index.ts');
   await i18nReady;
   rtl = await import('@testing-library/react');
@@ -99,7 +108,10 @@ afterEach(() => {
   deleteCalls = [];
   releaseRequests();
   heldRequests = Promise.resolve();
-  window.sessionStorage.setItem('openwa_user_role', 'viewer');
+  webhookReads = 0;
+  requested.length = 0;
+  window.sessionStorage.setItem('openwa_user_role', 'operator');
+  window.sessionStorage.removeItem('openwa_denied_permissions');
 });
 
 function renderWebhooks(): void {
@@ -113,11 +125,40 @@ function renderWebhooks(): void {
   );
 }
 
+// The key's role is what the page learned at sign-in; a 403 for a key it took for a writer is still a refusal.
 test('a 403 on the webhook list shows a permission state, not an empty list', async () => {
   webhooksStatus = 403;
   renderWebhooks();
   await rtl.screen.findByText('No access to webhooks');
   assert.ok(!rtl.screen.queryByText('No webhooks configured'), 'a refused read claimed there are no webhooks');
+});
+
+// The page knows the key's role allows webhooks, so a refusal it did not predict has another cause, such as a key
+// restricted to selected chats, which no webhook route admits. Role copy sent that operator looking for a role.
+test('a 403 for a key whose role allows webhooks gives the gateway reason, not role copy', async () => {
+  webhooksStatus = 403;
+  forbiddenMessage = 'API key is restricted to selected chats';
+  try {
+    renderWebhooks();
+    await rtl.screen.findByText('No access to webhooks');
+    rtl.screen.getByText('API key is restricted to selected chats');
+    assert.equal(rtl.screen.queryByText('Webhooks require an API key with the operator or admin role.') === null, true);
+  } finally {
+    forbiddenMessage = 'Insufficient permissions. Required: operator';
+  }
+});
+
+test('a viewer key is shown the permission state without a list request the gateway would refuse', async () => {
+  webhooksStatus = 200;
+  window.sessionStorage.setItem('openwa_user_role', 'viewer');
+  renderWebhooks();
+  await rtl.screen.findByText('No access to webhooks');
+  assert.ok(!rtl.screen.queryByText('No webhooks configured'), 'a read nobody sent claimed there are no webhooks');
+
+  // A retry or a window focus would send it again; give either the time to.
+  window.dispatchEvent(new window.Event('focus'));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(webhookReads, 0, 'the viewer page asked the gateway for the webhook list');
 });
 
 test('any other failed read shows the error, not an empty list', async () => {
@@ -176,6 +217,65 @@ test('the filter badge popover names enum values in words, like the filter build
     // A contact field has no labels; its JIDs are shown as they are.
     'Sender is 628123@c.us',
   ]);
+});
+
+// The popover is fixed against the viewport and was placed at the badge's left edge and below its bottom edge, so a
+// badge near the right edge of a phone, or near the bottom of a short window, pushed it past the screen.
+test('the filter badge popover stays inside the viewport', async () => {
+  webhooksStatus = 200;
+  webhookList = [
+    {
+      id: 'w1',
+      sessionId: 'sess-1',
+      url: 'https://example.test/hook',
+      events: ['message.received'],
+      active: true,
+      filters: { conditions: [{ field: 'sender', operator: 'is', value: ['628123@c.us'] }] },
+    },
+  ];
+  const sizes = Object.getOwnPropertyDescriptors(window.HTMLElement.prototype);
+  const innerWidth = window.innerWidth;
+  const innerHeight = window.innerHeight;
+  // jsdom lays nothing out: the popover is 240 by 80 px, the window 390 by 700.
+  const size = (name: 'offsetWidth' | 'offsetHeight', value: number) =>
+    Object.defineProperty(window.HTMLElement.prototype, name, {
+      configurable: true,
+      get(this: HTMLElement) {
+        return this.classList.contains('filter-popover') ? value : 0;
+      },
+    });
+  size('offsetWidth', 240);
+  size('offsetHeight', 80);
+  window.innerWidth = 390;
+  window.innerHeight = 700;
+  try {
+    renderWebhooks();
+    const badge = (await rtl.screen.findByText('1 filter')).closest('.filter-badge') as HTMLElement;
+    const placeBadge = (left: number, top: number) => {
+      badge.getBoundingClientRect = () =>
+        ({ left, right: left + 70, top, bottom: top + 20, width: 70, height: 20, x: left, y: top }) as DOMRect;
+      rtl.fireEvent.blur(badge);
+      rtl.fireEvent.focus(badge);
+      const popover = document.querySelector<HTMLElement>('.filter-popover')!;
+      return { left: popover.style.left, top: popover.style.top };
+    };
+    // Room on both sides: below the badge, at its left edge.
+    assert.deepEqual(placeBadge(100, 200), { left: '100px', top: '226px' });
+    // Near the right edge: moved left until it ends 8px short of the edge.
+    assert.deepEqual(placeBadge(350, 200), { left: '142px', top: '226px' });
+    // Near the left edge: kept 8px off it.
+    assert.deepEqual(placeBadge(2, 200), { left: '8px', top: '226px' });
+    // Near the bottom: above the badge, whose top is at 650.
+    assert.deepEqual(placeBadge(100, 650), { left: '100px', top: '564px' });
+  } finally {
+    window.innerWidth = innerWidth;
+    window.innerHeight = innerHeight;
+    for (const name of ['offsetWidth', 'offsetHeight'] as const) {
+      const original = sizes[name];
+      if (original) Object.defineProperty(window.HTMLElement.prototype, name, original);
+      else delete (window.HTMLElement.prototype as unknown as Record<string, unknown>)[name];
+    }
+  }
 });
 
 test('a second click on Create while the first create is in flight sends nothing', async () => {
@@ -251,6 +351,36 @@ test('Create stays disabled with a hint while no event is selected', async () =>
   assert.equal(create.disabled, false);
 });
 
+// The gateway takes an http(s) URL of at most 2048 characters. Anything else was sent, and a production gateway, which
+// hides validation detail, answered "Failed to create webhook: Bad Request", naming no field.
+const LONG_URL = `https://example.test/${'a'.repeat(2030)}`;
+for (const [url, hint] of [
+  ['example.com/hook', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['localhost:3000/hook', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['ftp://example.com/hook', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['http://n8n_main:5678/webhook/x', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['https://hooks.example.com/a b', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  ['https://hooks.example.com/?x=<value>', 'Use a full http:// or https:// address, like https://example.com/webhook.'],
+  [LONG_URL, `Limited to 2048 characters (${LONG_URL.length} now).`],
+] as const) {
+  test(`Create holds a URL the gateway refuses, and says why (${url.slice(0, 24)})`, async () => {
+    const { screen, fireEvent } = rtl;
+    webhooksStatus = 200;
+    sessionList = [{ id: 'sess-1', name: 'Main', status: 'ready', createdAt: '2026-01-01T00:00:00.000Z' }];
+    window.sessionStorage.setItem('openwa_user_role', 'operator');
+    renderWebhooks();
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Add Webhook' }));
+    const sessionSelect = screen.getByLabelText<HTMLSelectElement>('Session');
+    await rtl.findByText(sessionSelect, 'Main');
+    fireEvent.change(sessionSelect, { target: { value: 'sess-1' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: url } });
+    const create = screen.getByRole<HTMLButtonElement>('button', { name: 'Create' });
+    assert.equal(create.disabled, true, 'Create was offered for a URL the gateway refuses');
+    screen.getByText(hint);
+  });
+}
+
 async function openEditModal(): Promise<HTMLButtonElement> {
   webhooksStatus = 200;
   webhookList = [
@@ -270,6 +400,25 @@ async function openEditModal(): Promise<HTMLButtonElement> {
   return rtl.screen.getByRole<HTMLButtonElement>('button', { name: 'Save Changes' });
 }
 
+for (const url of ['http://n8n_main:5678/webhook/x', 'https://hooks.example.com/a b', 'https://example.test/?x=>']) {
+  test(`Save holds a URL the gateway refuses (${url})`, async () => {
+    const save = await openEditModal();
+    rtl.fireEvent.change(rtl.screen.getByLabelText('URL'), { target: { value: url } });
+    assert.equal(save.disabled, true);
+    rtl.screen.getByText('Use a full http:// or https:// address, like https://example.com/webhook.');
+  });
+}
+
+test('a webhook URL with underscores in its path and encoded spaces is sent unchanged', async () => {
+  const url = 'https://example.test/path_name?q=some%20text&other=a_b';
+  const save = await openEditModal();
+  rtl.fireEvent.change(rtl.screen.getByLabelText('URL'), { target: { value: url } });
+  assert.equal(save.disabled, false);
+  rtl.fireEvent.click(save);
+  await rtl.waitFor(() => assert.equal(updateCalls, 1));
+  assert.equal(updateBody?.url, url);
+});
+
 test('Save stays disabled with a hint while no event is selected', async () => {
   const { screen, fireEvent } = rtl;
   const save = await openEditModal();
@@ -281,6 +430,18 @@ test('Save stays disabled with a hint while no event is selected', async () => {
   fireEvent.click(save);
   await new Promise(resolve => setTimeout(resolve, 50));
   assert.equal(updateCalls, 0);
+});
+
+// A URL stored before the gateway required a scheme is sent back on every save and refused with a bare "Bad Request",
+// so the edit says what is wrong with it instead of failing each time.
+test('Save holds a stored URL the gateway now refuses, and says why', async () => {
+  const { screen, fireEvent } = rtl;
+  const save = await openEditModal();
+  fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'example.com/hook' } });
+  assert.equal(save.disabled, true, 'Save was offered for a URL the gateway refuses');
+  screen.getByText('Use a full http:// or https:// address, like https://example.com/webhook.');
+  fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://example.com/hook' } });
+  assert.equal(save.disabled, false);
 });
 
 test('Save stays disabled while the URL is empty', async () => {
@@ -437,7 +598,7 @@ test('replacing headers sends the whole map, and no rows sends an empty map', as
 });
 
 const FILTERS_HINT =
-  'Give every filter condition a value, and use at most 20 conditions, 100 values per condition and 1000 characters of text.';
+  'Give every filter condition a value, and use at most 20 conditions, 100 values per condition, 128 characters per ID and 1000 characters of text.';
 
 // FilterBuilder starts a condition as "sender is" with no contact, and the gateway refuses an empty
 // value list and more than 20 conditions. Either would come back as raw English in a toast.
@@ -594,4 +755,53 @@ test('the delete confirmation stays open while its delete is in flight', async (
   assert.ok(screen.queryByRole('dialog'), 'the delete confirmation closed mid-delete');
   releaseRequests();
   await screen.findByText('Webhook deleted successfully');
+});
+
+const ONE_WEBHOOK = {
+  id: 'w1',
+  sessionId: 'sess-1',
+  url: 'https://example.test/hook',
+  events: ['message.received'],
+  active: true,
+};
+
+test('a key blocked from sessions:read is not sent the session list, nor offered a webhook it cannot address', async () => {
+  const { screen } = rtl;
+  webhooksStatus = 200;
+  webhookList = [ONE_WEBHOOK];
+  // The same key blocking nothing reads the sessions its Add webhook form picks from.
+  renderWebhooks();
+  await screen.findByText(ONE_WEBHOOK.url);
+  assert.ok(requested.includes('/api/sessions'), 'the session list was not requested');
+  assert.ok(screen.getByRole('button', { name: 'Add Webhook' }));
+  rtl.cleanup();
+  requested.length = 0;
+
+  window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(['sessions:read']));
+  renderWebhooks();
+  // The session read starts in the same commit as the webhook list's, which the card has waited for.
+  await screen.findByText(ONE_WEBHOOK.url);
+  assert.ok(!requested.includes('/api/sessions'), 'the session list was requested');
+  // A webhook is created under a session picked from that list.
+  assert.equal(screen.queryByRole('button', { name: 'Add Webhook' }) === null, true, 'Add Webhook was offered');
+});
+
+test('a key blocked from chats:read is not sent the chats behind the filter suggestions', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  webhooksStatus = 200;
+  webhookList = [ONE_WEBHOOK];
+  const chatReads = () => requested.filter(path => path.startsWith('/api/sessions/sess-1/chats'));
+  // The same key blocking nothing reads them when the edit form opens.
+  renderWebhooks();
+  fireEvent.click(await screen.findByTitle('Edit'));
+  await waitFor(() => assert.ok(chatReads().length > 0, "the session's chats were not requested"));
+  rtl.cleanup();
+  requested.length = 0;
+
+  window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(['chats:read']));
+  renderWebhooks();
+  fireEvent.click(await screen.findByTitle('Edit'));
+  // The suggestions are read in the commit that opens the form.
+  await screen.findByRole('button', { name: 'Save Changes' });
+  assert.deepEqual(chatReads(), []);
 });

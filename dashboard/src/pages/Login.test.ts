@@ -1,7 +1,8 @@
 // Login page under the bare `node --test` runner, on the jsdom harness the other page tests use. The
-// form signs in with email and password through POST /auth/login and hands the minted key up; bad
-// credentials, a lockout and a gateway that is down each read as their own message; and the form's
-// alignment must follow the document direction set on <html>.
+// form signs in with email and password through POST /auth/login, exchanges the minted key for the
+// HttpOnly browser session cookie (POST /auth/session, then GET /auth/session to see the cookie was
+// kept) and hands the session's metadata up; bad credentials, a lockout and a gateway that is down each
+// read as their own message; and the form's alignment must follow the document direction set on <html>.
 import '../test-helpers/register-hooks.ts';
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 
 let sent: { url: string; body: unknown } | null = null;
+let exchangedKey: string | null = null;
+let exchangedCredentials: RequestCredentials | undefined;
+const requests: string[] = [];
 let reply: () => Response = okReply;
+let sessionReply: () => Response = okSessionReply;
+let confirmReply: () => Response = okSessionReply;
 
 const USER = { id: 'u1', email: 'ana@example.com', name: 'Ana', role: 'admin', isActive: true, createdAt: '' };
 
@@ -28,9 +34,25 @@ function okReply(): Response {
   );
 }
 
+function okSessionReply(): Response {
+  return new Response(
+    JSON.stringify({ valid: true, role: 'admin', engineType: 'baileys', scoped: false, apiKeyId: 'key-admin-1' }),
+    { headers: { 'Content-Type': 'application/json' } },
+  );
+}
+
 function installFetchStub(): void {
   globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    sent = { url: String(input), body: JSON.parse(String(init?.body ?? 'null')) as unknown };
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? 'GET';
+    requests.push(`${method} ${url}`);
+    if (url.endsWith('/api/auth/session')) {
+      if (method === 'GET') return Promise.resolve(confirmReply());
+      exchangedKey = new Headers(init?.headers).get('X-API-Key');
+      exchangedCredentials = init?.credentials;
+      return Promise.resolve(sessionReply());
+    }
+    sent = { url, body: JSON.parse(String(init?.body ?? 'null')) as unknown };
     return Promise.resolve(reply());
   }) as typeof fetch;
 }
@@ -52,8 +74,14 @@ before(async () => {
 
 afterEach(() => {
   sent = null;
+  exchangedKey = null;
+  exchangedCredentials = undefined;
+  requests.length = 0;
   reply = okReply;
+  sessionReply = okSessionReply;
+  confirmReply = okSessionReply;
   sessionStorage.clear();
+  localStorage.clear();
   rtl.cleanup();
 });
 
@@ -64,16 +92,24 @@ function fill(email: string, password: string): void {
   fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 }
 
-test('signs in with the trimmed email and hands up the minted key, role and engine', async () => {
-  const logins: unknown[][] = [];
-  rtl.render(createElement(Login, { onLogin: (...args: unknown[]) => logins.push(args) }));
+test('signs in with the trimmed email, exchanges the minted key for the session cookie and hands up its metadata', async () => {
+  const logins: unknown[] = [];
+  rtl.render(createElement(Login, { onLogin: ((session: unknown) => logins.push(session)) as never }));
 
   fill('  ana@example.com ', 'correct horse battery');
 
   await rtl.waitFor(() => assert.equal(logins.length, 1));
-  assert.deepEqual(logins[0], ['owa_k1_minted', 'admin', 'baileys', false]);
+  assert.deepEqual(logins, [
+    { role: 'admin', engineType: 'baileys', scoped: false, apiKeyId: 'key-admin-1', deniedPermissions: [] },
+  ]);
   assert.ok((sent?.url ?? '').endsWith('/api/auth/login'));
   assert.deepEqual(sent?.body, { email: 'ana@example.com', password: 'correct horse battery' });
+  assert.deepEqual(requests, ['POST /api/auth/login', 'POST /api/auth/session', 'GET /api/auth/session']);
+  assert.equal(exchangedKey, 'owa_k1_minted');
+  assert.equal(exchangedCredentials, 'include');
+  // The key lives only in the HttpOnly cookie; the tab keeps the user's name and email, not the key.
+  assert.equal(sessionStorage.getItem('openwa_api_key'), null);
+  assert.equal(localStorage.getItem('openwa_api_key'), null);
   assert.equal(JSON.parse(sessionStorage.getItem('openmsg_user') ?? '{}').email, 'ana@example.com');
 });
 
@@ -98,6 +134,14 @@ test('a 401 reads as invalid credentials', async () => {
   reply = () =>
     new Response(JSON.stringify({ statusCode: 401, message: 'Invalid email or password' }), { status: 401 });
   assert.equal(await submitAndReadError(), 'Invalid email or password');
+  assert.deepEqual(requests, ['POST /api/auth/login']);
+});
+
+// The only feedback a failed sign-in gives is this message, so it has to reach a screen reader.
+test('a refused sign-in is announced', async () => {
+  reply = () => new Response(JSON.stringify({ statusCode: 401 }), { status: 401 });
+  await submitAndReadError();
+  assert.equal(rtl.screen.getByRole('alert').textContent, 'Invalid email or password');
 });
 
 test('a 429 reads as too many attempts', async () => {
@@ -117,16 +161,40 @@ test('a network failure is a connection error', async () => {
   assert.equal(await submitAndReadError(), 'Unable to connect to server. Please try again.');
 });
 
+// A browser that refuses the session cookie (an API on another site, blocked third-party cookies, a Secure cookie on
+// a plain-http page) still gets a 200 from the exchange, and every request after it answers 401.
+test('an exchange whose session cookie the browser did not keep stays on the form and says why', async () => {
+  confirmReply = () =>
+    new Response(JSON.stringify({ statusCode: 401, message: 'Session is required' }), { status: 401 });
+  assert.equal(
+    await submitAndReadError(),
+    'The key was accepted, but this browser did not keep the session cookie. The dashboard and the API must be on the same site, or served from the same origin.',
+  );
+  assert.deepEqual(requests, ['POST /api/auth/login', 'POST /api/auth/session', 'GET /api/auth/session']);
+});
+
+// A 200 that is not the gateway's answer (a reverse proxy serving the app's HTML for a misrouted /api) or that does not
+// say the session is valid must not sign anyone in.
+for (const [label, body] of [
+  ['an HTML page', '<!doctype html><title>OpenMsg</title>'],
+  ['valid: false', JSON.stringify({ valid: false })],
+] as const) {
+  test(`a session exchange answering 200 with ${label} is a connection error, not a sign-in`, async () => {
+    sessionReply = () => new Response(body, { status: 200 });
+    assert.equal(await submitAndReadError(), 'Unable to connect to server. Please try again.');
+  });
+}
+
 test('a temporary password asks for a password of their own and signs in with it', async () => {
   const bodies: unknown[] = [];
-  const logins: unknown[][] = [];
+  const logins: unknown[] = [];
   reply = () => {
     bodies.push(sent?.body);
     return bodies.length === 1
       ? new Response(JSON.stringify({ passwordChangeRequired: true }), { status: 200 })
       : okReply();
   };
-  rtl.render(createElement(Login, { onLogin: (...args: unknown[]) => logins.push(args) }));
+  rtl.render(createElement(Login, { onLogin: ((session: unknown) => logins.push(session)) as never }));
   fill('ana@example.com', 'temporary pw');
 
   const { screen, fireEvent } = rtl;
@@ -171,4 +239,17 @@ test('the login form aligns to the document direction, which is set on <html>', 
   // would need a second element carrying `dir` inside the page and never matches.
   assert.deepEqual(css.match(/[^\s,{}][^,{}]*\s\[dir[^\]]*\][^{]*/g) ?? [], []);
   assert.match(css, /\.login-container \.login-form \{\s*text-align: start;\s*\}/);
+});
+
+// The language picker shows the language in use; its name says it picks the language and keeps the shown words.
+test('the language picker is named for what it sets and for the language it shows', () => {
+  rtl.render(createElement(Login, { onLogin: () => undefined }));
+  assert.ok(rtl.screen.getByRole('button', { name: 'Language, English' }));
+});
+
+test('an explicit sign-out notice renders inside an alert banner on the login screen', () => {
+  const notice = 'Sign-out did not reach the gateway. Your browser session cookie may still be active.';
+  rtl.render(createElement(Login, { onLogin: () => undefined, notice }));
+  const alert = rtl.screen.getByRole('alert');
+  assert.equal(alert.textContent, notice);
 });

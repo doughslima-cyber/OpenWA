@@ -1,7 +1,8 @@
 import { Body, Controller, Get, Param, ParseUUIDPipe, Put, Req } from '@nestjs/common';
 import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
-import { RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { MetaCloudAccountResponseDto, UpdateMetaCloudAccountDto } from './dto/meta-cloud-account.dto';
 import { MetaCloudAccountService } from './meta-cloud-account.service';
@@ -18,6 +19,7 @@ const UNSCOPED_403 = "The key is restricted to specific sessions, or is below th
 export class MetaCloudAccountController {
   constructor(private readonly accounts: MetaCloudAccountService) {}
 
+  @Capability(ApiKeyCapability.SESSIONS_READ)
   @Get('account')
   @RequireUnscopedKey()
   @ApiOperation({ summary: 'Get the WhatsApp Cloud API number of a session, without its token' })
@@ -34,6 +36,7 @@ export class MetaCloudAccountController {
     return this.accounts.getAccount(sessionId, webhookUrlOf(req));
   }
 
+  @Capability(ApiKeyCapability.SESSIONS_CONFIG)
   @Put('account')
   @RequireRole(ApiKeyRole.OPERATOR)
   @RequireUnscopedKey()

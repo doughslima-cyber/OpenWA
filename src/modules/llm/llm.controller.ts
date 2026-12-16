@@ -1,7 +1,8 @@
 import { Body, Controller, Delete, Get, HttpCode, HttpStatus, Param, Post, Put, Req } from '@nestjs/common';
 import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
-import { CurrentApiKey, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { Capability, CurrentApiKey, RequireRole, RequireUnscopedKey } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKey, ApiKeyRole } from '../auth/entities/api-key.entity';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/entities/audit-log.entity';
@@ -30,6 +31,7 @@ export class LlmController {
     return { apiKey: actor, method: req.method, path: req.path };
   }
 
+  @Capability(ApiKeyCapability.INFRA_READ)
   @Get('status')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Get the AI account status: configured, reachable, connected, model and last error' })
@@ -38,6 +40,7 @@ export class LlmController {
     return this.llm.status();
   }
 
+  @Capability(ApiKeyCapability.INFRA_WRITE)
   @Post('connect')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({
@@ -55,6 +58,7 @@ export class LlmController {
     return attempt;
   }
 
+  @Capability(ApiKeyCapability.INFRA_READ)
   @Get('connect/:attemptId')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Poll a ChatGPT sign-in attempt (admin only)' })
@@ -67,6 +71,7 @@ export class LlmController {
     return this.llm.connectStatus(attemptId);
   }
 
+  @Capability(ApiKeyCapability.INFRA_WRITE)
   @Delete('connect')
   @RequireRole(ApiKeyRole.ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -79,6 +84,7 @@ export class LlmController {
     await this.auditService.logInfo(AuditAction.AI_ACCOUNT_DISCONNECTED, this.auditContext(req, actor));
   }
 
+  @Capability(ApiKeyCapability.INFRA_READ)
   @Get('models')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'List the models and reasoning efforts the connected account offers (admin only)' })
@@ -89,6 +95,7 @@ export class LlmController {
     return this.llm.models();
   }
 
+  @Capability(ApiKeyCapability.INFRA_WRITE)
   @Put('settings')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Choose the model and reasoning effort for AI replies (admin only)' })

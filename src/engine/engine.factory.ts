@@ -10,11 +10,13 @@ import { MetaCloudPlugin } from './builtin/meta-cloud';
 import { META_CLOUD_ENGINE, isMetaCloudEnabled } from './session-engine';
 import { createLogger } from '../common/services/logger.service';
 import { BaileysMessageStoreService } from './adapters/baileys-message-store.service';
+import { drainAuthFolder } from './adapters/baileys-auth-store';
 import { LidMappingStoreService } from './identity/lid-mapping-store.service';
 import { ChatStateStoreService } from './adapters/baileys-chat-state-store.service';
 import { MetaCloudAccountStore } from './adapters/meta-cloud-account-store.service';
 import { MetaCloudNumberRegistry } from './adapters/meta-cloud-number-registry';
 import { MetaCloudChatStore } from './adapters/meta-cloud-chat-store.service';
+import { StoredChatPreviewService } from './adapters/baileys-stored-chat-previews.service';
 import { isSafeSessionName } from '../common/utils/path-safety';
 import { ensurePrivateDir } from '../common/utils/private-dir.util';
 import { baileysAuthDir, readAuthDirEntries, wwjsAuthDir } from './auth-dir-paths';
@@ -46,6 +48,7 @@ export class EngineFactory implements OnModuleInit {
     private readonly baileysMessageStore: BaileysMessageStoreService,
     private readonly lidMappingStore: LidMappingStoreService,
     private readonly chatStateStore: ChatStateStoreService,
+    private readonly storedChatPreviews?: StoredChatPreviewService,
     // OpenMsg: the Cloud API account rows (docs/32). Trailing @Optional so direct-construction specs
     // that never start a meta-cloud session need not build it.
     @Optional() private readonly metaCloudAccounts?: MetaCloudAccountStore,
@@ -56,6 +59,7 @@ export class EngineFactory implements OnModuleInit {
   }
 
   async onModuleInit(): Promise<void> {
+    await this.pluginLoader.whenStorageHydrated?.();
     // Register built-in engine plugins
     await this.registerBuiltInEngines();
   }
@@ -94,7 +98,13 @@ export class EngineFactory implements OnModuleInit {
     };
     this.pluginLoader.registerBuiltInPlugin(
       baileysManifest,
-      new BaileysPlugin(this.baileysMessageStore, engineConfig, this.lidMappingStore, this.chatStateStore),
+      new BaileysPlugin(
+        this.baileysMessageStore,
+        engineConfig,
+        this.lidMappingStore,
+        this.chatStateStore,
+        this.storedChatPreviews,
+      ),
       engineConfig,
     );
 
@@ -181,6 +191,45 @@ export class EngineFactory implements OnModuleInit {
   }
 
   /**
+   * True when this node's local auth volume holds persisted WhatsApp credentials for `sessionId`
+   * under the active engine. Called before `create()` (which pre-creates empty directories) so a
+   * peer pod on a per-pod volume does not mistake an absent or empty directory for a linkable
+   * session and hijack it into QR pairing.
+   *
+   * OpenMsg (docs/32): a `meta-cloud` session keeps its credentials in the database (its Cloud API
+   * account), never on the auth volume, so it always counts as holding them.
+   */
+  hasAuthCredentials(sessionId: string, engine?: string | null): boolean {
+    if (engine === META_CLOUD_ENGINE) return true;
+    if (!isSafeSessionName(sessionId)) return false;
+    if (this.engineType === 'baileys') {
+      const root = path.resolve(this.baileysAuthBase());
+      const dir = path.resolve(root, sessionId);
+      if (!dir.startsWith(root + path.sep) || !this.authDirExists(dir)) return false;
+      const credsPath = path.resolve(dir, 'creds.json');
+      if (!credsPath.startsWith(dir + path.sep)) return false;
+      try {
+        const stat = fs.statSync(credsPath);
+        return stat.isFile() && stat.size > 0;
+      } catch {
+        return false;
+      }
+    }
+    if (this.engineType === 'whatsapp-web.js') {
+      const root = path.resolve(this.sessionDataPath());
+      const dir = path.resolve(root, `session-${sessionId}`);
+      if (!dir.startsWith(root + path.sep) || !this.authDirExists(dir)) return false;
+      try {
+        return fs.readdirSync(dir).length > 0;
+      } catch {
+        return false;
+      }
+    }
+    // Custom out-of-tree engine plugins manage their own credential storage.
+    return true;
+  }
+
+  /**
    * Remove a session's persistent on-disk auth/store directories so deleting a session fully purges
    * its footprint. The dir is keyed by session ID — the same key {@link create} uses
    * (`path.join(authDir, id)` for baileys, `session-${id}` under sessionDataPath for
@@ -195,6 +244,10 @@ export class EngineFactory implements OnModuleInit {
    * backups). Each rm is isolated best-effort: an unsafe key is refused up front, and one engine's
    * rm failure is logged per-engine — it neither fails the delete nor skips the other engine's purge.
    *
+   * A directory that is a symbolic link (a profile relocated onto another volume) is unlinked, never
+   * followed: the link goes and its target stays, with any WhatsApp login stored there. That is logged
+   * as a warning naming the target instead of as a purge, since removing the target is the operator's.
+   *
    * Note: session START deliberately does NOT purge the inactive engine's residue. An operator
    * trialling the other engine keeps the previous engine's link so switching back doesn't force a
    * re-pair; the residue is removed only when the session itself is deleted.
@@ -204,6 +257,9 @@ export class EngineFactory implements OnModuleInit {
    * id-keyed directory already there), so purging only the id-keyed dirs would strand a complete
    * WhatsApp login on the volume and in every backup taken after the delete. It is removed only when
    * the base directory really holds an entry with that exact name; see readAuthDirEntries.
+   *
+   * The session's lid mappings are kept (the table is shared) but handed to no session, so a phone
+   * this session stored can still be cleared by the session that replaces it (see LidMappingStoreService).
    */
   async purgeSessionData(sessionId: string, legacyName?: string): Promise<void> {
     if (!isSafeSessionName(sessionId)) {
@@ -214,6 +270,7 @@ export class EngineFactory implements OnModuleInit {
       });
       return;
     }
+    await this.lidMappingStore.releaseSession(sessionId);
     const dirs: Array<{ engine: string; dir: string }> = [
       { engine: 'whatsapp-web.js', dir: this.wwjsAuthDir(sessionId) },
       { engine: 'baileys', dir: this.baileysAuthDir(sessionId) },
@@ -229,8 +286,27 @@ export class EngineFactory implements OnModuleInit {
     }
     for (const { engine, dir } of dirs) {
       try {
-        await fs.promises.rm(dir, { recursive: true, force: true });
-        this.logger.log('Purged session auth directory', { action: 'engine_purge', engine, sessionId, dir });
+        if (engine === 'baileys') {
+          await drainAuthFolder(dir);
+        }
+        // readlink answers only for a symbolic link: a real directory or a missing one throws, and the rm
+        // below treats it exactly as before.
+        const linkedTo = await fs.promises.readlink(dir).then(
+          target => path.resolve(path.dirname(dir), target),
+          () => null,
+        );
+        await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
+        if (linkedTo) {
+          this.logger.warn('Removed a symlinked session auth directory; its target was left in place', {
+            action: 'engine_purge_link',
+            engine,
+            sessionId,
+            dir,
+            target: linkedTo,
+          });
+        } else {
+          this.logger.log('Purged session auth directory', { action: 'engine_purge', engine, sessionId, dir });
+        }
       } catch (error) {
         this.logger.warn('Failed to purge session auth directory', {
           action: 'engine_purge_failed',

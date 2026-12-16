@@ -2,6 +2,7 @@ package com.rmyndharis.openwa;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,8 +13,11 @@ import com.rmyndharis.openwa.errors.OpenWANotFoundError;
 import com.rmyndharis.openwa.errors.OpenWARateLimitError;
 import com.rmyndharis.openwa.http.BinaryResponse;
 import com.rmyndharis.openwa.http.HttpMethod;
+import com.rmyndharis.openwa.model.AuthValidateResponse;
 import com.rmyndharis.openwa.model.SuccessResult;
+import com.rmyndharis.openwa.schema.OpenApiSchemas;
 import com.rmyndharis.openwa.support.MockTransport;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
@@ -42,6 +46,27 @@ class ClientTest {
         assertThrows(IllegalArgumentException.class,
             () -> client.requestVoid(HttpMethod.DELETE, "/api/sessions/s1/labels/%2e%2E", null, null));
         assertNull(tx.lastRequest());
+    }
+
+    @Test
+    void dotPartInsideAnIdIsRefusedBeforeSending() {
+        // Sent as one encoded segment ("..%2Fx"), such an id reaches another route behind a proxy that decodes
+        // %2F before it resolves dot segments (nginx with a URI on proxy_pass).
+        assertThrows(IllegalArgumentException.class, () -> client.templates.delete("S", "../../../sessions/V"));
+        assertThrows(IllegalArgumentException.class, () -> client.webhooks.delete("s1", "a/./b"));
+        assertThrows(IllegalArgumentException.class,
+            () -> client.requestVoid(HttpMethod.DELETE, "/api/sessions/s1/contacts/..%2Fwebhooks%2Fw1", null, null));
+        assertThrows(IllegalArgumentException.class,
+            () -> client.requestVoid(HttpMethod.DELETE, "/api/sessions/s1/contacts/..\\webhooks\\w1", null, null));
+        assertNull(tx.lastRequest());
+
+        // A slash inside an id with no dot part, as a caller-chosen batch or label id may hold, still goes out.
+        tx.respond(204, "");
+        client.webhooks.delete("s1", "a/b");
+        assertEquals("http://h:2785/api/sessions/s1/webhooks/a%2Fb", tx.lastRequest().url());
+        tx.respond(204, "");
+        client.webhooks.delete("s1", "v1.0/x");
+        assertEquals("http://h:2785/api/sessions/s1/webhooks/v1.0%2Fx", tx.lastRequest().url());
     }
 
     @Test
@@ -93,6 +118,9 @@ class ClientTest {
         tx.respondRaw(503, new byte[0], Map.of("Retry-After", List.of("soon")));
         assertNull(assertThrows(OpenWAApiError.class,
             () -> client.requestVoid(HttpMethod.GET, "/api/sessions", null, null)).retryAfterSeconds());
+        tx.respondRaw(503, new byte[0], Map.of("Retry-After", List.of("Sun, 6 Nov 1994 08:49:37 GMT")));
+        assertEquals(0L, assertThrows(OpenWAApiError.class,
+            () -> client.requestVoid(HttpMethod.GET, "/api/sessions", null, null)).retryAfterSeconds());
 
         tx.respond(502, "{\"statusCode\":502,\"message\":\"x\",\"code\":\"SESSION_LOGOUT_INCOMPLETE\"}");
         assertEquals("SESSION_LOGOUT_INCOMPLETE", assertThrows(OpenWAApiError.class,
@@ -118,6 +146,41 @@ class ClientTest {
     }
 
     @Test
+    void rawRequestsKeepQueryBeforeFragment() {
+        OpenWAClient prefixed = new OpenWAClient(ClientConfig.builder()
+            .baseUrl("https://h:2785/gateway").apiKey("owa_k1_x").transport(tx).build());
+        String[][] cases = {
+            {"/api/sessions#part", "limit=50", "part"},
+            {"/api/sessions?offset=2#part", "offset=2&limit=50", "part"},
+            {"/api/sessions#part?x=2", "limit=50", "part?x=2"},
+            {"/api/sessions?offset=2", "offset=2&limit=50", null}
+        };
+        for (String[] row : cases) {
+            tx.respond(200, "{\"success\":true}");
+            SuccessResult result = prefixed.request(HttpMethod.GET, row[0], Map.of("limit", 50), null, SuccessResult.class);
+            assertTrue(result.success());
+            URI uri = URI.create(tx.lastRequest().url());
+            assertEquals("https", uri.getScheme(), row[0]);
+            assertEquals("h:2785", uri.getRawAuthority(), row[0]);
+            assertEquals("/gateway/api/sessions", uri.getRawPath(), row[0]);
+            assertEquals(row[1], uri.getRawQuery(), row[0]);
+            assertEquals(row[2], uri.getRawFragment(), row[0]);
+            assertEquals(HttpMethod.GET, tx.lastRequest().method());
+            assertEquals("owa_k1_x", tx.lastRequest().headers().get("X-API-Key"));
+        }
+    }
+
+    @Test
+    void fragmentCharactersInTypedIdsStayInThePath() {
+        tx.respond(200, "{\"id\":\"s#part\",\"name\":\"n\",\"status\":\"ready\"}");
+        assertEquals("s#part", client.sessions.get("s#part").id());
+        URI uri = URI.create(tx.lastRequest().url());
+        assertEquals("/api/sessions/s%23part", uri.getRawPath());
+        assertNull(uri.getRawQuery());
+        assertNull(uri.getRawFragment());
+    }
+
+    @Test
     void nonOkResponseThrowsClassifiedError() {
         tx.respond(404, "{\"statusCode\":404,\"message\":\"nope\",\"error\":\"Not Found\"}");
         assertThrows(OpenWANotFoundError.class,
@@ -126,10 +189,43 @@ class ClientTest {
 
     @Test
     void authPostsToValidatePath() {
-        tx.respond(200, "{\"valid\":true,\"role\":\"OPERATOR\",\"scoped\":true}");
+        tx.respond(200, "{\"valid\":true,\"role\":\"operator\",\"scoped\":true}");
         assertEquals(Boolean.TRUE, client.auth().scoped());
         assertEquals("http://h:2785/api/auth/validate", tx.lastRequest().url());
         assertEquals(HttpMethod.POST, tx.lastRequest().method());
+    }
+
+    @Test
+    void authDecodesEveryField() {
+        // A renamed component would read a valid key as invalid or drop its role without any other test noticing.
+        tx.respond(200, "{\"valid\":true,\"role\":\"operator\",\"engineType\":\"baileys\",\"scoped\":false,"
+            + "\"deniedPermissions\":[\"messages:read\"]}");
+        AuthValidateResponse ok = client.auth();
+        assertTrue(ok.valid());
+        assertEquals("operator", ok.role());
+        assertEquals("baileys", ok.engineType());
+        assertEquals(Boolean.FALSE, ok.scoped());
+        assertEquals(List.of("messages:read"), ok.deniedPermissions());
+
+        // A key the gateway refuses is answered with the one key.
+        tx.respond(200, "{\"valid\":false}");
+        AuthValidateResponse refused = client.auth();
+        assertFalse(refused.valid());
+        assertNull(refused.role());
+        assertNull(refused.engineType());
+        assertNull(refused.scoped());
+        assertNull(refused.deniedPermissions());
+    }
+
+    @Test
+    void authResponseKeepsTheConstructorOfSdk0140() {
+        // Code built against SDK 0.14.0 constructs the response with four components, a test double above all.
+        AuthValidateResponse legacy = new AuthValidateResponse(true, "admin", "baileys", false);
+        assertTrue(legacy.valid());
+        assertEquals("admin", legacy.role());
+        assertEquals("baileys", legacy.engineType());
+        assertEquals(Boolean.FALSE, legacy.scoped());
+        assertNull(legacy.deniedPermissions());
     }
 
     @Test
@@ -173,5 +269,36 @@ class ClientTest {
         BinaryResponse r = client.requestBytes(HttpMethod.GET, "/api/x", null);
         assertEquals(0, r.data().length);
         assertNull(r.contentType());
+    }
+
+    @Test
+    void generatedNullableClearDtosEmitExplicitNullsWhilePartialUpdatesOmitNulls() {
+        tx.respond(200, "{\"success\":true}");
+        client.request(
+            HttpMethod.POST,
+            "/api/sessions/s1/chats/mute",
+            null,
+            new OpenApiSchemas.MuteChatDto("628123@c.us", null),
+            SuccessResult.class);
+        assertEquals("{\"chatId\":\"628123@c.us\",\"muteUntil\":null}", tx.lastRequest().body());
+
+        tx.respond(200, "{\"success\":true}");
+        client.request(
+            HttpMethod.PATCH,
+            "/api/sessions/s1/proxy",
+            null,
+            new OpenApiSchemas.UpdateSessionProxyDto(null),
+            SuccessResult.class);
+        assertEquals("{\"proxyUrl\":null}", tx.lastRequest().body());
+
+        // Partial-update generated DTOs must stay on the default Gson instance so omitted fields are not reset.
+        tx.respond(200, "{\"success\":true}");
+        client.request(
+            HttpMethod.PATCH,
+            "/api/sessions/s1/config",
+            null,
+            new OpenApiSchemas.UpdateSessionConfigDto(true, null, null, null),
+            SuccessResult.class);
+        assertEquals("{\"autoRejectCalls\":true}", tx.lastRequest().body());
     }
 }

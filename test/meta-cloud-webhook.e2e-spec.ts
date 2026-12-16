@@ -1,5 +1,3 @@
-// archiver v8 is ESM-only (pulled in transitively via @Global StorageModule); stub for ts-jest CJS.
-jest.mock('archiver', () => ({ TarArchive: jest.fn() }));
 // Stub the heavy Baileys lib: no QR session is started here; Cloud sessions talk to a fake Graph.
 jest.mock('@whiskeysockets/baileys', () => ({
   __esModule: true,
@@ -25,6 +23,7 @@ import { ApiKeyRole } from './../src/modules/auth/entities/api-key.entity';
 import { Message, MessageStatus } from './../src/modules/message/entities/message.entity';
 import { Session } from './../src/modules/session/entities/session.entity';
 import { WebhookService } from './../src/modules/webhook/webhook.service';
+import { EventsGateway } from './../src/modules/events/events.gateway';
 import { MetaCloudWebhookRouter } from './../src/modules/meta-cloud/meta-cloud-router.service';
 import { MetaCloudContact } from './../src/engine/adapters/meta-cloud-contact.entity';
 import { FakeGraph, sendingGraph, startFakeGraph } from './../src/engine/adapters/__fixtures__/fake-graph-server';
@@ -52,6 +51,13 @@ describe('Meta Cloud API webhook (e2e)', () => {
   let operatorKey: string;
   let graph: FakeGraph;
   let dispatch: jest.SpyInstance;
+  let prepare: jest.SpyInstance;
+  let announced: jest.SpyInstance;
+  /** Webhook events handed to WebhookService: message.* go through the outbox (prepareDeliveries), the rest through dispatch. */
+  const webhookCalls = (): unknown[][] => [
+    ...(dispatch.mock.calls as unknown[][]),
+    ...(prepare.mock.calls as unknown[][]),
+  ];
   let routed: jest.SpyInstance;
   const key = randomBytes(32);
   const APP_SECRET = 'e2e-meta-app-secret-6b1f0c2d9e8a';
@@ -87,6 +93,8 @@ describe('Meta Cloud API webhook (e2e)', () => {
     sessions = app.get(getRepositoryToken(Session, 'data'));
     contacts = app.get(getRepositoryToken(MetaCloudContact, 'data'));
     dispatch = jest.spyOn(app.get(WebhookService), 'dispatch');
+    prepare = jest.spyOn(app.get(WebhookService), 'prepareDeliveries');
+    announced = jest.spyOn(app.get(EventsGateway), 'emitMessage');
     routed = jest.spyOn(app.get(MetaCloudWebhookRouter), 'handle');
     operatorKey = (await app.get(AuthService).createApiKey({ name: 'e2e-meta-webhook', role: ApiKeyRole.OPERATOR }))
       .rawKey;
@@ -134,9 +142,7 @@ describe('Meta Cloud API webhook (e2e)', () => {
   };
 
   const dispatchesOf = (event: string, match: (data: Record<string, unknown>) => boolean): unknown[][] =>
-    (dispatch.mock.calls as unknown[][]).filter(
-      ([, name, data]) => name === event && match((data ?? {}) as Record<string, unknown>),
-    );
+    webhookCalls().filter(([, name, data]) => name === event && match((data ?? {}) as Record<string, unknown>));
 
   // One READY Cloud session on the fixtures' number, created on first use, so each check runs alone with `-t`.
   // Its state is polled from the database, not over HTTP: the `short` tier allows 10 API calls a second.
@@ -233,14 +239,14 @@ describe('Meta Cloud API webhook (e2e)', () => {
     await readyCloudSession();
     const body = messagesBody(messagesValue({ messages: [{ ...INBOUND_MESSAGES.text, id: 'wamid.C52-unsigned' }] }));
     const runsBefore = routed.mock.calls.length;
-    const dispatchesBefore = dispatch.mock.calls.length;
+    const dispatchesBefore = webhookCalls().length;
 
     await postWebhook(body, null).expect(401);
     await postWebhook(body, 'some-other-app-secret-000000000').expect(401);
     await pause(300);
 
     expect(routed.mock.calls.length).toBe(runsBefore);
-    expect(dispatch.mock.calls.length).toBe(dispatchesBefore);
+    expect(webhookCalls().length).toBe(dispatchesBefore);
   });
 
   it('C56 30 signed POSTs from one client within one second all answer 200', async () => {
@@ -335,7 +341,9 @@ describe('Meta Cloud API webhook (e2e)', () => {
     const body = messagesBody(
       messagesValue({ messages: [{ ...INBOUND_MESSAGES.text, id: wamid, text: { body: 'twice' } }] }),
     );
-    const received = () => dispatchesOf('message.received', d => d.id === wamid);
+    // prepareDeliveries runs before the insert that dedups, so count what the projector announced after it.
+    const received = () =>
+      (announced.mock.calls as [string, Record<string, unknown>][]).filter(([sid, m]) => sid === id && m.id === wamid);
 
     await postWebhook(body).expect(200);
     await postWebhook(body).expect(200);
@@ -373,12 +381,12 @@ describe('Meta Cloud API webhook (e2e)', () => {
     const warn = jest.spyOn((router as unknown as { logger: { warn: (...args: unknown[]) => void } }).logger, 'warn');
     const wamid = 'wamid.C66-unknown-number';
     const body = messagesBody(messagesValue({ messages: [{ ...INBOUND_MESSAGES.text, id: wamid }] }, '999000999000'));
-    const dispatchesBefore = dispatch.mock.calls.length;
+    const dispatchesBefore = webhookCalls().length;
 
     await postWebhook(body).expect(200);
     await routerIdle();
 
-    expect(dispatch.mock.calls.length).toBe(dispatchesBefore);
+    expect(webhookCalls().length).toBe(dispatchesBefore);
     expect(warn.mock.calls.some(([message]) => String(message).includes('999000999000'))).toBe(true);
     warn.mockRestore();
   });
@@ -391,13 +399,13 @@ describe('Meta Cloud API webhook (e2e)', () => {
       messagesValue({ messages: [{ ...INBOUND_MESSAGES.text, id: wamid, text: { body: 'C96' } }] }, phoneNumberId),
     );
     const received = () => dispatchesOf('message.received', d => d.id === wamid);
-    const dispatchesBefore = dispatch.mock.calls.length;
+    const dispatchesBefore = webhookCalls().length;
 
     await postWebhook(body).expect(503);
     await pause(300);
 
     expect(routed.mock.calls.length).toBe(runsAtStart);
-    expect(dispatch.mock.calls.length).toBe(dispatchesBefore);
+    expect(webhookCalls().length).toBe(dispatchesBefore);
     expect(await messages.countBy({ waMessageId: wamid })).toBe(0);
 
     await startReady(id);
@@ -472,9 +480,7 @@ describe('Meta Cloud API webhook (e2e)', () => {
         dispatchesOf('message.failed', d => d.id === failed).length > 0,
     );
 
-    const payloads = (dispatch.mock.calls as unknown[][]).filter(
-      ([sid, event]) => sid === id && String(event).startsWith('message.'),
-    );
+    const payloads = webhookCalls().filter(([sid, event]) => sid === id && String(event).startsWith('message.'));
     const events = new Set(payloads.map(([, event]) => event));
     for (const event of ['message.sent', 'message.received', 'message.ack', 'message.failed']) {
       expect(events.has(event)).toBe(true);

@@ -27,6 +27,9 @@ import com.rmyndharis.openwa.model.ClickButtonRequest;
 import com.rmyndharis.openwa.model.SendBulkRequest;
 import com.rmyndharis.openwa.model.SendContactRequest;
 import com.rmyndharis.openwa.model.SendLocationRequest;
+import com.rmyndharis.openwa.model.AlbumItem;
+import com.rmyndharis.openwa.model.AlbumResponse;
+import com.rmyndharis.openwa.model.SendAlbumRequest;
 import com.rmyndharis.openwa.model.SendMediaRequest;
 import com.rmyndharis.openwa.model.SendAudioRequest;
 import com.rmyndharis.openwa.model.SendPollRequest;
@@ -64,6 +67,8 @@ class MessagesResourceTest {
             "s", SendMediaRequest.builder().chatId("c@c.us").base64("YQ==")
                 .mimetype("application/pdf").filename("a.pdf").build(), key));
         sends.put("send-sticker", key -> client.messages.sendSticker("s", media, key));
+        sends.put("send-album", key -> client.messages.sendAlbum("s", new SendAlbumRequest("c@c.us", List.of(
+            AlbumItem.builder().url("http://one").build(), AlbumItem.builder().url("http://two").build())), key));
         sends.put("send-location", key -> client.messages.sendLocation(
             "s", SendLocationRequest.builder().chatId("c@c.us").latitude(1.0).longitude(2.0).build(), key));
         sends.put("send-contact", key -> client.messages.sendContact(
@@ -75,6 +80,8 @@ class MessagesResourceTest {
             "s", SendPollRequest.builder().chatId("c@c.us").name("Question").options(List.of("A", "B")).build(), key));
         sends.put("reply", key -> client.messages.reply(
             "s", ReplyMessageRequest.builder().chatId("c@c.us").quotedMessageId("q").text("reply").build(), key));
+        sends.put("click-button", key -> client.messages.clickButton(
+            "s", ClickButtonRequest.builder().chatId("c@c.us").messageId("p").buttonId("yes").text("Yes").build(), key));
         sends.put("forward", key -> client.messages.forward(
             "s", ForwardMessageRequest.builder().fromChatId("a@c.us").toChatId("b@c.us").messageId("m").build(), key));
 
@@ -119,7 +126,7 @@ class MessagesResourceTest {
         var body = SendTextRequest.builder().chatId("c@c.us").text("hi").build();
         client.messages.sendText("s", body, "valid-key");
         var previous = tx.lastRequest();
-        for (String key : List.of("", "has space", " key", "key ", "key\n", "key\t", "caf\u00e9", "x".repeat(256))) {
+        for (String key : List.of("", "has space", " key", "key ", "key\n", "key\t", "caf\u00e9", "a\u007fb", "x".repeat(256))) {
             assertThrows(IllegalArgumentException.class, () -> client.messages.sendText("s", body, key));
             assertSame(previous, tx.lastRequest());
         }
@@ -129,7 +136,7 @@ class MessagesResourceTest {
     void visibleAsciiKeysAtBothLengthLimitsAreAccepted() {
         tx.respond(201, MSG);
         var body = SendTextRequest.builder().chatId("c@c.us").text("hi").build();
-        for (String key : List.of("!", "x".repeat(255))) {
+        for (String key : List.of("!", "~", "x", "x".repeat(255))) {
             client.messages.sendText("s", body, key);
             assertEquals(key, tx.lastRequest().headers().get("Idempotency-Key"));
         }
@@ -200,6 +207,21 @@ class MessagesResourceTest {
     }
 
     @Test
+    void sendAlbumPostsThePhotosAndReadsTheAlbum() {
+        tx.respond(200, "{\"albumId\":\"A1\",\"messages\":[" + MSG + "]}");
+
+        AlbumResponse album = client.messages.sendAlbum("s", new SendAlbumRequest("628@c.us", List.of(
+            AlbumItem.builder().url("http://one").caption("one").build(),
+            AlbumItem.builder().base64("YQ==").mimetype("image/jpeg").build())));
+
+        assertEquals("http://h/api/sessions/s/messages/send-album", tx.lastRequest().url());
+        assertEquals("A1", album.albumId());
+        assertEquals("m1", album.messages().get(0).messageId());
+        assertTrue(tx.lastRequest().body().contains("\"caption\":\"one\""));
+        assertTrue(tx.lastRequest().body().contains("\"mimetype\":\"image/jpeg\""));
+    }
+
+    @Test
     void sendImageResolvesToSendImagePath() {
         tx.respond(200, MSG);
         client.messages.sendImage("s", SendMediaRequest.builder().chatId("628@c.us").url("http://image-url").build());
@@ -251,6 +273,20 @@ class MessagesResourceTest {
         assertEquals("http://h/api/sessions/s/messages/send-location", tx.lastRequest().url());
         assertEquals(HttpMethod.POST, tx.lastRequest().method());
         assertTrue(tx.lastRequest().body().contains("12.5"));
+    }
+
+    @Test
+    void locationBuilderRefusesAnUnsetCoordinateButKeepsZero() {
+        // 0.0 is a real place, so a coordinate left unset must not become a pin there.
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SendLocationRequest.builder().chatId("628@c.us").longitude(98.7).build());
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> SendLocationRequest.builder().chatId("628@c.us").latitude(12.5).build());
+        SendLocationRequest origin = SendLocationRequest.builder().chatId("628@c.us").latitude(0).longitude(0).build();
+        assertEquals(0.0, origin.latitude());
+        assertEquals(0.0, origin.longitude());
     }
 
     @Test
@@ -438,6 +474,14 @@ class MessagesResourceTest {
         tx.respond(200, "[]");
         client.messages.reactions("s", "chat1", "msg1");
         assertEquals("http://h/api/sessions/s/messages/chat1/msg1/reactions", tx.lastRequest().url());
+        assertEquals(HttpMethod.GET, tx.lastRequest().method());
+    }
+
+    @Test
+    void receiptsHitsReceiptsPath() {
+        tx.respond(200, "{\"delivery\":[],\"read\":[],\"played\":[]}");
+        client.messages.receipts("s", "chat1", "msg1");
+        assertEquals("http://h/api/sessions/s/messages/chat1/msg1/receipts", tx.lastRequest().url());
         assertEquals(HttpMethod.GET, tx.lastRequest().method());
     }
 

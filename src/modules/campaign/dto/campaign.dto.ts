@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsArray, IsIn, IsInt, IsNotEmpty, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
-import { ToStrictNumber } from '../../../common/utils/strict-boolean';
+import { ToStrictArray, ToStrictNumber, ToStrictString } from '../../../common/utils/strict-boolean';
 import { MaxCodePoints } from '../../../common/validation/max-code-points';
 import { NoNulCharacter } from '../../../common/validation/no-nul-character';
 import { MESSAGE_TEXT_MAX_LENGTH } from '../../message/dto/send-message.dto';
@@ -15,6 +15,7 @@ export const CAMPAIGN_RECIPIENTS_PAGE_MAX = 100;
 
 export class CreateCampaignDto {
   @ApiProperty({ description: 'Name shown in the campaign list', example: 'October follow-up', maxLength: 100 })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @Matches(/\S/, { message: 'name must not be empty' })
@@ -27,6 +28,7 @@ export class CreateCampaignDto {
     example: 'Hi! We have news about your order.',
     maxLength: MESSAGE_TEXT_MAX_LENGTH,
   })
+  @ToStrictString()
   @IsString()
   @MaxLength(MESSAGE_TEXT_MAX_LENGTH)
   @Matches(/\S/, { message: 'text must not be empty' })
@@ -42,6 +44,7 @@ export class CreateCampaignDto {
     example: ['+55 (11) 98888-7777', '5511977776666'],
     type: [String],
   })
+  @ToStrictArray()
   @IsArray()
   @IsString({ each: true })
   recipients!: string[];
@@ -55,17 +58,19 @@ export class ListRecipientsQueryDto {
 
   @ApiPropertyOptional({
     description: 'Page size',
+    type: 'integer',
     default: CAMPAIGN_RECIPIENTS_PAGE_DEFAULT,
     minimum: 1,
     maximum: CAMPAIGN_RECIPIENTS_PAGE_MAX,
   })
+  @ToStrictNumber()
   @IsOptional()
   @IsInt()
   @Min(1)
   @Max(CAMPAIGN_RECIPIENTS_PAGE_MAX)
   limit?: number;
 
-  @ApiPropertyOptional({ description: 'Rows to skip', default: 0, minimum: 0 })
+  @ApiPropertyOptional({ description: 'Rows to skip', type: 'integer', default: 0, minimum: 0 })
   @IsOptional()
   @ToStrictNumber()
   @IsInt()

@@ -1,12 +1,19 @@
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, Repository, SelectQueryBuilder } from 'typeorm';
 import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from './entities/webhook.entity';
 import { WebhookDeliveryFailure } from './entities/webhook-delivery-failure.entity';
 import { WebhookDeliveryService } from './webhook-delivery.service';
 import { MAX_WEBHOOK_REDRIVE_LIMIT, WebhookRedriveService } from './webhook-redrive.service';
+import { MAX_TIMER_MS } from '../../common/services/shutdown-budget';
+import * as offThreadReads from '../../database/off-thread-reads';
 import { recordWebhookDeliveryFailure } from './utils/record-delivery-failure';
+import { WebhooksListController } from './webhooks-list.controller';
+import { WebhookService } from './webhook.service';
+import { AuditService } from '../audit/audit.service';
+import { AuditAction } from '../audit/entities/audit-log.entity';
+import type { ApiKey } from '../auth/entities/api-key.entity';
 
 describe('WebhookRedriveService', () => {
   let ds: DataSource;
@@ -15,6 +22,7 @@ describe('WebhookRedriveService', () => {
   let primary: Webhook;
   let otherSession: Webhook;
   let retentionHours: number;
+  let drainMs: number;
   let delivery: { redeliver: jest.MockedFunction<WebhookDeliveryService['redeliver']> };
   let service: WebhookRedriveService;
 
@@ -61,11 +69,15 @@ describe('WebhookRedriveService', () => {
       ),
     );
     retentionHours = 24;
+    drainMs = 5000;
     delivery = {
       redeliver: jest.fn<
         ReturnType<WebhookDeliveryService['redeliver']>,
         Parameters<WebhookDeliveryService['redeliver']>
       >(async (webhook, sessionId, event, key, data) => {
+        // A preflight refusal (a body over the payload cap after the hooks): reported as failed, with
+        // nothing recorded, so the row keeps the attempt count it had.
+        if (data.refuse === true) return 'failed';
         if (data.fail === true) {
           const recorded = await recordWebhookDeliveryFailure(
             failures,
@@ -92,7 +104,9 @@ describe('WebhookRedriveService', () => {
       webhooks,
       failures,
       delivery as unknown as WebhookDeliveryService,
-      { get: () => retentionHours } as unknown as ConfigService,
+      {
+        get: (key: string) => (key === 'webhook.shutdownDrainMs' ? drainMs : retentionHours),
+      } as unknown as ConfigService,
     );
   });
 
@@ -118,10 +132,93 @@ describe('WebhookRedriveService', () => {
       row.event,
       row.idempotencyKey,
       row.payload,
-      { singleAttempt: true },
+      { singleAttempt: true, fromKeptCopy: true },
     );
     expect(await failures.count()).toBe(0);
     expect(await service.redrive({})).toMatchObject({ delivered: 0, remaining: 0 });
+  });
+
+  it('counts a replay the delivery path refused before sending, so that row does not head every batch', async () => {
+    const refused = await addFailure({ attempts: 1, payload: { id: 'big', refuse: true } });
+    const other = await addFailure({ attempts: 1, createdAt: new Date(Date.now() - 30_000) });
+
+    expect(await service.redrive({ limit: 1 })).toMatchObject({ failed: 1, remaining: 2 });
+    // The recorder raised nothing for a refusal, so the redrive counts the attempt itself, once.
+    expect((await failures.findOneByOrFail({ id: refused.id })).attempts).toBe(2);
+
+    await service.redrive({ limit: 1 });
+    expect(delivery.redeliver.mock.calls.map(call => call[3])).toEqual([refused.idempotencyKey, other.idempotencyKey]);
+  });
+
+  it('raises the attempts of a replay the recorder already counted by one, not two', async () => {
+    const row = await addFailure({ attempts: 3, payload: { id: 'm', fail: true } });
+    await service.redrive({});
+    expect((await failures.findOneByOrFail({ id: row.id })).attempts).toBe(4);
+  });
+
+  it('moves a cancelled replay behind other rows without discarding its retained payload', async () => {
+    const cancelled = await addFailure({ attempts: 1, payload: { id: 'cancelled' } });
+    const next = await addFailure({ attempts: 1, createdAt: new Date(Date.now() - 30_000) });
+    const deliver = delivery.redeliver.getMockImplementation()!;
+    delivery.redeliver.mockImplementation((...args) =>
+      args[3] === cancelled.idempotencyKey ? Promise.resolve('cancelled') : deliver(...args),
+    );
+
+    expect(await service.redrive({ limit: 1 })).toMatchObject({ skipped: 1, failed: 0, remaining: 2 });
+    expect(await service.redrive({ limit: 1 })).toMatchObject({ delivered: 1, skipped: 0, remaining: 1 });
+    expect(delivery.redeliver.mock.calls.map(call => call[3])).toEqual([cancelled.idempotencyKey, next.idempotencyKey]);
+    const retained = await failures
+      .createQueryBuilder('failure')
+      .addSelect('failure.payload')
+      .where('failure.id = :id', { id: cancelled.id })
+      .getOneOrFail();
+    expect(retained).toMatchObject({
+      attempts: 2,
+      payload: cancelled.payload,
+      idempotencyKey: cancelled.idempotencyKey,
+    });
+  });
+
+  it('reads each retained payload only as its replay starts, never the whole batch at once', async () => {
+    for (let i = 0; i < 6; i++) await addFailure({ payload: { id: `m${i}`, body: 'x'.repeat(200) } });
+    const statements: string[] = [];
+    jest.spyOn(ds.logger, 'logQuery').mockImplementation(query => void statements.push(query));
+
+    await service.redrive({});
+
+    // A batch holds up to 500 rows but runs four replays at a time; loading the bodies with the batch
+    // held every one of them in memory for the whole call.
+    const selectList = (statement: string) => /^SELECT\s+(.*?)\s+FROM\s/is.exec(statement)?.[1] ?? '';
+    const payloadReads = statements.filter(
+      statement => /webhook_delivery_failures/i.test(statement) && /payload/i.test(selectList(statement)),
+    );
+    expect(payloadReads).toHaveLength(6);
+    expect(delivery.redeliver).toHaveBeenCalledTimes(6);
+  });
+
+  it('skips a row that lost its copy between the batch and its replay, without sending an empty event', async () => {
+    const rows: WebhookDeliveryFailure[] = [];
+    for (let i = 0; i < 5; i++) {
+      rows.push(await addFailure({ createdAt: new Date(Date.now() - 120_000 + i * 1000), payload: { id: `m${i}` } }));
+    }
+    // Four replays run at once, so the fifth row's body is read only after one of them ends. Remove it from
+    // inside the first replay, the way a second node or the payload retention sweep would.
+    delivery.redeliver.mockImplementationOnce(async (webhook, _sessionId, _event, key) => {
+      await failures.delete({ id: rows[4].id });
+      await failures.delete({ webhookId: webhook.id, idempotencyKey: key });
+      return 'delivered';
+    });
+
+    expect(await service.redrive({})).toEqual({
+      redriven: 4,
+      delivered: 4,
+      enqueued: 0,
+      failed: 0,
+      skipped: 1,
+      remaining: 0,
+    });
+    expect(delivery.redeliver).toHaveBeenCalledTimes(4);
+    expect(delivery.redeliver.mock.calls.map(call => call[3])).not.toContain(rows[4].idempotencyKey);
   });
 
   it('selects eligible subscriptions before the batch limit, past more than 100 old unavailable rows', async () => {
@@ -213,6 +310,28 @@ describe('WebhookRedriveService', () => {
     expect(delivery.redeliver.mock.calls[0][2]).toBe('session.disconnected');
   });
 
+  it('keeps opt-in events out of a wildcard subscription, so they cannot pin the head of a batch', async () => {
+    // message.receipt must be named; '*' no longer covers it. Rows left over from a time the webhook did
+    // name it would otherwise be selected, skipped without a counter change, and selected again forever.
+    await webhooks.update(primary.id, { events: ['*'] });
+    for (let i = 0; i < 3; i++) {
+      await addFailure({ event: 'message.receipt', createdAt: new Date(Date.now() - 120_000) });
+    }
+    const wanted = await addFailure({ event: 'message.received' });
+
+    expect(await service.redrive({ limit: 2 })).toMatchObject({ delivered: 1, skipped: 0, remaining: 0 });
+    expect(delivery.redeliver).toHaveBeenCalledTimes(1);
+    expect(delivery.redeliver.mock.calls[0][3]).toBe(wanted.idempotencyKey);
+  });
+
+  it('replays an opt-in event once the webhook names it', async () => {
+    await webhooks.update(primary.id, { events: ['*', 'message.receipt'] });
+    await addFailure({ event: 'message.receipt' });
+
+    expect(await service.redrive({})).toMatchObject({ delivered: 1, remaining: 0 });
+    expect(delivery.redeliver.mock.calls[0][2]).toBe('message.receipt');
+  });
+
   it('matches exact event members and ignores non-array subscriptions', async () => {
     await webhooks.update(primary.id, { events: ['message.received.extra'] });
     await addFailure();
@@ -226,6 +345,74 @@ describe('WebhookRedriveService', () => {
     const exact = await addFailure({ event: 'message.received.extra' });
     expect(await service.redrive({})).toMatchObject({ delivered: 1, remaining: 0 });
     expect(delivery.redeliver.mock.calls[0][3]).toBe(exact.idempotencyKey);
+  });
+
+  it('ignores a webhook row whose events column holds invalid JSON instead of failing redrive', async () => {
+    const corrupt = await webhooks.save(
+      webhooks.create({ ...primary, id: randomUUID(), events: ['message.received'] }),
+    );
+    await ds.query('UPDATE webhooks SET events = ? WHERE id = ?', ['{not-json', corrupt.id]);
+    await addFailure({ webhookId: corrupt.id });
+    const healthy = await addFailure();
+
+    expect(await service.redrive({})).toMatchObject({ delivered: 1, skipped: 0, remaining: 0 });
+    expect(delivery.redeliver).toHaveBeenCalledTimes(1);
+    expect(delivery.redeliver.mock.calls[0][3]).toBe(healthy.idempotencyKey);
+  });
+
+  it('guards PostgreSQL subscription expansion with a bound PG 12-18 RFC 8259 JSON string-array regex', async () => {
+    const andWhereCalls: Array<{ sql: string; params?: Record<string, unknown> }> = [];
+    const qb: Record<string, jest.Mock> = {
+      innerJoin: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      andWhere: jest.fn((sql: string, params?: Record<string, unknown>) => {
+        andWhereCalls.push({ sql, params });
+        return qb;
+      }),
+      clone: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      addOrderBy: jest.fn().mockReturnThis(),
+      take: jest.fn().mockReturnThis(),
+      getMany: jest.fn().mockResolvedValue([]),
+      getCount: jest.fn().mockResolvedValue(0),
+    };
+    const pgFailures = {
+      manager: { connection: { options: { type: 'postgres' } } },
+      createQueryBuilder: jest.fn(() => qb),
+    } as unknown as Repository<WebhookDeliveryFailure>;
+    const pgService = new WebhookRedriveService(
+      webhooks,
+      pgFailures,
+      delivery as unknown as WebhookDeliveryService,
+      {
+        get: (key: string) => (key === 'webhook.shutdownDrainMs' ? drainMs : retentionHours),
+      } as unknown as ConfigService,
+    );
+
+    await pgService.redrive({});
+
+    const expectedGuard = "CASE WHEN webhook.events ~ :eventsPattern THEN webhook.events::json ELSE '[]'::json END";
+    const subCall = andWhereCalls.find(({ sql }) => sql.includes(expectedGuard));
+    expect(subCall).toBeDefined();
+    expect(andWhereCalls.some(({ sql }) => sql.includes('IS JSON ARRAY'))).toBe(false);
+    expect(andWhereCalls.some(({ sql }) => sql.includes('json_typeof(webhook.events::json)'))).toBe(false);
+
+    const pattern = subCall?.params?.eventsPattern;
+    expect(pattern).toBe(
+      String.raw`^[ \t\r\n]*\[([ \t\r\n]*"[^"\\[:cntrl:]]*"([ \t\r\n]*,[ \t\r\n]*"[^"\\[:cntrl:]]*")*)?[ \t\r\n]*\][ \t\r\n]*$`,
+    );
+    const re = new RegExp(String(pattern).replace(/\[:cntrl:\]/g, '\\x00-\\x1f\\x7f'));
+    expect(re.test('[]')).toBe(true);
+    expect(re.test('["message.received","*"]')).toBe(true);
+    expect(re.test(' \t\r\n[ "message.received" , "*" ]\r\n')).toBe(true);
+    expect(re.test('{not-json')).toBe(false);
+    expect(re.test('{"a":1}')).toBe(false);
+    expect(re.test('[123]')).toBe(false);
+    expect(re.test('\x0b[]')).toBe(false);
+    expect(re.test('\x0c["message.received"]')).toBe(false);
+    expect(re.test('\u00a0["message.received"]')).toBe(false);
+    expect(re.test('["bad\\escape"]')).toBe(false);
+    expect(re.test('["bad\nctrl"]')).toBe(false);
   });
 
   it('supports unrestricted redrive with more than 1000 active webhooks', async () => {
@@ -280,7 +467,7 @@ describe('WebhookRedriveService', () => {
       .mockRejectedValueOnce(new Error('receiver failed'));
 
     expect(await service.redrive({})).toMatchObject({ redriven: 1, enqueued: 1, failed: 1, skipped: 1, remaining: 3 });
-    expect(await failures.countBy({ attempts: 4 })).toBe(1);
+    expect(await failures.countBy({ attempts: 4 })).toBe(2);
   });
 
   it('continues the batch when recording a failed replay fails', async () => {
@@ -332,5 +519,155 @@ describe('WebhookRedriveService', () => {
 
     expect(await service.redrive({})).toMatchObject({ delivered: 10, remaining: 0 });
     expect(peak).toBe(4);
+  });
+
+  it('stops a batch at shutdown and waits for the replays in hand', async () => {
+    for (let i = 0; i < 6; i++) await addFailure();
+    const deliver = delivery.redeliver.getMockImplementation()!;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => (release = resolve));
+    let inHand!: () => void;
+    const fourInHand = new Promise<void>(resolve => (inHand = resolve));
+    delivery.redeliver.mockImplementation(async (...args) => {
+      if (delivery.redeliver.mock.calls.length === 4) inHand();
+      await gate;
+      return deliver(...args);
+    });
+
+    const batch = service.redrive({});
+    await fourInHand;
+    // The batch has read its rows; a call queued behind it must read none.
+    const select = jest.spyOn(SelectQueryBuilder.prototype, 'getMany');
+    const queued = service.redrive({});
+    let destroyed = false;
+    const destroy = service.onModuleDestroy().then(() => (destroyed = true));
+    for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
+    expect(destroyed).toBe(false);
+
+    release();
+    await destroy;
+    expect(await batch).toMatchObject({ delivered: 4, remaining: 2 });
+    expect(await queued).toMatchObject({ delivered: 0, remaining: 2 });
+    expect(select).not.toHaveBeenCalled();
+    expect(delivery.redeliver).toHaveBeenCalledTimes(4);
+  });
+
+  // As when shutdown begins while a reader thread reads a row's payload ahead of its read: the row is left as one the
+  // batch had not reached yet, neither read nor sent nor counted.
+  it('reads and sends no row once shutdown began during the read ahead of its payload', async () => {
+    await addFailure();
+    await addFailure();
+    let destroyed: Promise<void> | undefined;
+    const warm = jest.spyOn(offThreadReads, 'warmQuery').mockImplementation(() => {
+      destroyed ??= service.onModuleDestroy();
+      return Promise.resolve();
+    });
+    const read = jest.spyOn(SelectQueryBuilder.prototype, 'getOne');
+
+    const result = await service.redrive({});
+    await destroyed;
+
+    expect(warm).toHaveBeenCalledTimes(1);
+    expect(read).not.toHaveBeenCalled();
+    expect(delivery.redeliver).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ delivered: 0, enqueued: 0, skipped: 0, failed: 0, remaining: 2 });
+  });
+
+  // A redrive sends real events, and can then fail on a later database read: its controller audits what went out.
+  it('has its controller audit what a batch sent before it failed, with the error, and still fail', async () => {
+    await addFailure();
+    const locked = new Error('SQLITE_BUSY: database is locked');
+    // The count of what is left, read once the replays are done, is refused.
+    jest.spyOn(SelectQueryBuilder.prototype, 'getCount').mockRejectedValueOnce(locked);
+    const audit = { logInfo: jest.fn() };
+    const controller = new WebhooksListController({} as WebhookService, service, audit as unknown as AuditService);
+    const apiKey = { allowedSessions: null } as unknown as ApiKey;
+
+    await expect(controller.redriveDeliveryFailures({}, apiKey)).rejects.toBe(locked);
+
+    expect(delivery.redeliver).toHaveBeenCalledTimes(1);
+    expect(audit.logInfo).toHaveBeenCalledTimes(1);
+    expect(audit.logInfo).toHaveBeenCalledWith(AuditAction.WEBHOOK_DELIVERIES_REDRIVEN, {
+      apiKey,
+      sessionId: undefined,
+      metadata: {
+        webhookId: undefined,
+        ids: undefined,
+        redriven: 1,
+        failed: 0,
+        skipped: 0,
+        error: 'SQLITE_BUSY: database is locked',
+      },
+    });
+  });
+
+  describe('shutdown wait bound', () => {
+    const holdReplay = async (): Promise<() => void> => {
+      await addFailure();
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => (release = resolve));
+      const deliver = delivery.redeliver.getMockImplementation()!;
+      delivery.redeliver.mockImplementation(async (...args) => {
+        await gate;
+        return deliver(...args);
+      });
+      void service.redrive({});
+      await new Promise(resolve => setImmediate(resolve));
+      expect(delivery.redeliver).toHaveBeenCalledTimes(1);
+      return release;
+    };
+
+    it('stops waiting for a replay that never settles after WEBHOOK_SHUTDOWN_DRAIN_MS and logs it', async () => {
+      drainMs = 30;
+      const release = await holdReplay();
+      const warn = jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
+      const startedAt = Date.now();
+
+      await service.onModuleDestroy();
+
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(25);
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringContaining('redrive still running'),
+        expect.objectContaining({ action: 'webhook_redrive_shutdown_timeout', waitMs: 30 }),
+      );
+      release();
+    });
+
+    it('caps the wait at the largest timer delay when the drain exceeds it', async () => {
+      drainMs = 2 ** 31 + 1000;
+      const release = await holdReplay();
+      const warn = jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
+      const setTimeoutSpy = jest.spyOn(global, 'setTimeout');
+
+      const destroy = service.onModuleDestroy();
+      release();
+      await destroy;
+
+      expect(setTimeoutSpy).toHaveBeenCalledWith(expect.any(Function), MAX_TIMER_MS, false);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('returns without waiting when the drain is 0', async () => {
+      drainMs = 0;
+      const release = await holdReplay();
+      const warn = jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
+
+      await service.onModuleDestroy();
+
+      expect(warn).toHaveBeenCalledTimes(1);
+      release();
+    });
+
+    it('resolves as soon as the replay settles and logs nothing', async () => {
+      drainMs = 60_000;
+      const release = await holdReplay();
+      const warn = jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
+
+      const destroy = service.onModuleDestroy();
+      release();
+      await destroy;
+
+      expect(warn).not.toHaveBeenCalled();
+    });
   });
 });

@@ -1,5 +1,7 @@
+import * as http from 'http';
+import type { AddressInfo } from 'net';
 import { effectiveNetAllow, isNetHostAllowed, performPluginFetch } from './plugin-net';
-import type { withSafeFetch } from '../../common/security/ssrf-guard';
+import { withSafeFetch } from '../../common/security/ssrf-guard';
 
 /** A stand-in for withSafeFetch that hands `use` a canned Response and records the init it was given. */
 function fakeSafeFetch(response: Response, sink: { init?: RequestInit }): typeof withSafeFetch {
@@ -88,6 +90,14 @@ describe('performPluginFetch', () => {
     expect(sink.init?.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it.each([1.5, 0.4, 2500.9])('accepts a fractional timeoutMs of %s', async timeoutMs => {
+    // AbortSignal.timeout throws ERR_OUT_OF_RANGE for a non-integer, which failed the plugin's request.
+    const fetcher = fakeSafeFetch(cannedResponse('{}', {}), {});
+    await expect(
+      performPluginFetch('https://api.example.com/t', { timeoutMs }, { fetch: fetcher }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
   it('rejects a response whose declared content-length exceeds the cap', async () => {
     const sink: { init?: RequestInit } = {};
     const big = String(11 * 1024 * 1024);
@@ -123,6 +133,61 @@ describe('performPluginFetch', () => {
     ).resolves.toMatchObject({ ok: true });
   });
 
+  it('caps concurrent fetches per plugin at 8 so one slow plugin cannot starve other plugins', async () => {
+    let releaseA!: () => void;
+    let releaseB!: () => void;
+    const gateA = new Promise<void>(r => (releaseA = r));
+    const gateB = new Promise<void>(r => (releaseB = r));
+    const blockingA = (<T>(_url: string, _init: RequestInit, use: (r: Response) => Promise<T> | T): Promise<T> =>
+      gateA.then(() => use(cannedResponse('{}', {})))) as unknown as typeof withSafeFetch;
+    const blockingB = (<T>(_url: string, _init: RequestInit, use: (r: Response) => Promise<T> | T): Promise<T> =>
+      gateB.then(() => use(cannedResponse('{}', {})))) as unknown as typeof withSafeFetch;
+
+    const inFlightA: Promise<unknown>[] = [];
+    const inFlightB: Promise<unknown>[] = [];
+    try {
+      for (let i = 0; i < 8; i++) {
+        inFlightA.push(performPluginFetch('https://api.example.com/a', {}, { fetch: blockingA, pluginId: 'plugin-a' }));
+      }
+
+      // Plugin A's 9th concurrent fetch is rejected immediately.
+      await expect(
+        performPluginFetch('https://api.example.com/a', {}, { fetch: blockingA, pluginId: 'plugin-a' }),
+      ).rejects.toThrow(/plugin-a.*max 8/i);
+
+      // Plugin B can still execute fetches cleanly while Plugin A holds all 8 of its own slots.
+      const sinkB: { init?: RequestInit } = {};
+      await expect(
+        performPluginFetch(
+          'https://api.example.com/b',
+          {},
+          { fetch: fakeSafeFetch(cannedResponse('{"ok":true}', {}), sinkB), pluginId: 'plugin-b' },
+        ),
+      ).resolves.toMatchObject({ ok: true, body: '{"ok":true}' });
+
+      // Global cap (16) still applies across Plugin A (8) + Plugin B (8) -> Plugin C's 17th rejects.
+      for (let i = 0; i < 8; i++) {
+        inFlightB.push(performPluginFetch('https://api.example.com/b', {}, { fetch: blockingB, pluginId: 'plugin-b' }));
+      }
+      await expect(
+        performPluginFetch('https://api.example.com/c', {}, { fetch: blockingB, pluginId: 'plugin-c' }),
+      ).rejects.toThrow(/too many concurrent.*max 16/i);
+    } finally {
+      releaseA();
+      releaseB();
+      await Promise.allSettled([...inFlightA, ...inFlightB]);
+    }
+
+    // After draining, Plugin A can fetch again.
+    await expect(
+      performPluginFetch(
+        'https://api.example.com/a',
+        {},
+        { fetch: fakeSafeFetch(cannedResponse('{}', {}), {}), pluginId: 'plugin-a' },
+      ),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
   it('treats a null init as no options and never holds a concurrency slot for it', async () => {
     // A sandboxed plugin can send `null` across the worker bridge; the `= {}` default only covers undefined.
     const sink: { init?: RequestInit } = {};
@@ -133,6 +198,42 @@ describe('performPluginFetch', () => {
       });
     }
     expect(sink.init?.method).toBe('GET');
+  });
+
+  it('aborts a live local HTTP request when the external AbortSignal aborts', async () => {
+    let requestReceived!: () => void;
+    let serverClosed!: () => void;
+    const onRequestReceived = new Promise<void>(resolve => (requestReceived = resolve));
+    const onServerClosed = new Promise<void>(resolve => (serverClosed = resolve));
+
+    const server = http.createServer(req => {
+      requestReceived();
+      req.on('close', () => serverClosed());
+      // Intentionally hang without writing headers so only abort terminates the request.
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    const controller = new AbortController();
+
+    try {
+      const fetchPromise = performPluginFetch(
+        `http://127.0.0.1:${port}/hang`,
+        { timeoutMs: 30_000 },
+        {
+          fetch: (url, init, use) => withSafeFetch(url, init, use, { guard: false }),
+          signal: controller.signal,
+        },
+      );
+
+      await onRequestReceived;
+      controller.abort(new Error('capability timed out'));
+
+      await expect(fetchPromise).rejects.toThrow();
+      await onServerClosed;
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 });
 
@@ -168,5 +269,10 @@ describe('effectiveNetAllow', () => {
     expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://%2A' })).toEqual([]); // encoded '*' too
     expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://*:443/x' })).toEqual([]);
     expect(effectiveNetAllow([], ['baseUrl'], { baseUrl: 'https://host.com:8443' })).toEqual(['https://host.com:8443']);
+  });
+
+  it('matches uppercase entries in net.allow case-insensitively', () => {
+    expect(isNetHostAllowed(['API.Example.COM'], 'https://api.example.com/v1')).toBe(true);
+    expect(isNetHostAllowed(['HTTPS://API.Example.COM:443'], 'https://api.example.com/v1')).toBe(true);
   });
 });

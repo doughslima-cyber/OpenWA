@@ -9,7 +9,7 @@ function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
-let sent: { path: string; key: string | null; body: unknown }[] = [];
+let sent: { path: string; credentials: RequestCredentials | undefined; csrf: string | null; body: unknown }[] = [];
 let reply: () => Response = () => new Response(null, { status: 204 });
 
 let rtl: typeof import('@testing-library/react');
@@ -23,7 +23,8 @@ before(async () => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     sent.push({
       path: url.replace(/^https?:\/\/[^/]+/, ''),
-      key: new Headers(init?.headers).get('X-API-Key'),
+      credentials: init?.credentials,
+      csrf: new Headers(init?.headers).get('X-Requested-With'),
       body: JSON.parse(String(init?.body ?? 'null')) as unknown,
     });
     return Promise.resolve(reply());
@@ -75,13 +76,15 @@ test('checks length and confirmation before calling the gateway', () => {
   assert.equal(sent.length, 0);
 });
 
-test('posts the change with the session key and clears the form', async () => {
+// The dashboard authenticates with the session cookie (upstream 0.39), so the write carries the CSRF header.
+test('posts the change with the session cookie and clears the form', async () => {
   renderAccount();
   submit('old password', 'a long new password', 'a long new password');
   await rtl.waitFor(() => assert.equal(sent.length, 1));
   assert.deepEqual(sent[0], {
     path: '/api/auth/me/password',
-    key: 'owa_k1_session',
+    credentials: 'include',
+    csrf: 'OpenWA-Dashboard',
     body: { currentPassword: 'old password', newPassword: 'a long new password' },
   });
   await rtl.waitFor(() => assert.equal((rtl.screen.getByLabelText('Current password') as HTMLInputElement).value, ''));

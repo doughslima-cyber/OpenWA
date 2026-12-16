@@ -2,7 +2,7 @@ import { Body, Controller, HttpCode, HttpException, HttpStatus, NotFoundExceptio
 import { ConfigService } from '@nestjs/config';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request } from 'express';
-import { CurrentApiKey, Public, RequireUnscopedKey } from './decorators/auth.decorators';
+import { CapabilityAgnostic, CurrentApiKey, Public, RequireUnscopedKey } from './decorators/auth.decorators';
 import { ApiKey } from './entities/api-key.entity';
 import { ChangePasswordDto, LoginDto, LoginResponseDto } from './dto/user.dto';
 import { normalizeEmail, UsersService } from './users.service';
@@ -114,6 +114,7 @@ export class AuthLoginController {
     };
   }
 
+  @CapabilityAgnostic()
   @Post('me/password')
   @RequireUnscopedKey()
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -155,6 +156,7 @@ export class AuthLoginController {
     });
   }
 
+  @CapabilityAgnostic()
   @Post('logout')
   @RequireUnscopedKey()
   @HttpCode(HttpStatus.NO_CONTENT)

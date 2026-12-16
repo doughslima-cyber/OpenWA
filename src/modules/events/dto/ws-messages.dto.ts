@@ -10,6 +10,7 @@ export const SUBSCRIBABLE_EVENTS = [
   'message.received',
   'message.sent',
   'message.ack',
+  'message.receipt',
   'message.revoked',
   'message.reaction',
   'message.edited',
@@ -25,6 +26,9 @@ export const SUBSCRIBABLE_EVENTS = [
   'call.received',
   'status.received',
   'presence.update',
+  'event.response',
+  'poll.vote',
+  'chat.update',
   'call.accepted',
   'call.rejected',
   'call.missed',
@@ -42,6 +46,8 @@ export interface WSSubscribeRequest {
 export interface WSUnsubscribeRequest {
   type: 'unsubscribe';
   sessionId: string;
+  // Event types whose rooms to leave; omitted, or holding '*', leaves every room of the session.
+  events?: string[];
   requestId?: string;
 }
 
@@ -67,6 +73,8 @@ export interface WSSubscribedResponse {
 export interface WSUnsubscribedResponse {
   type: 'unsubscribed';
   sessionId: string;
+  // The event types left, when the unsubscribe named some.
+  events?: string[];
   requestId?: string;
   timestamp: string;
 }

@@ -17,6 +17,9 @@ export const RESERVED_PLUGIN_IDS = new Set(['whatsapp-web.js', 'baileys', 'auto-
 /** Only extensions are user-installable / directory-loadable; engines (and other tiers) are built-in by design. */
 export const INSTALLABLE_TYPES = new Set<string>([PluginType.EXTENSION]);
 
+/** Maximum manifest id length, matching the varchar(120) pluginId column in plugin_registry and plugin_kv. */
+export const MAX_PLUGIN_ID_LENGTH = 120;
+
 const SAFE_ID = /^[a-z0-9][a-z0-9._-]*$/i;
 const REQUIRED_FIELDS = ['id', 'name', 'version', 'type', 'main'] as const;
 // compareSemver reads garbage as 0.0.0, so a floor must be well-formed before it is compared.
@@ -58,6 +61,9 @@ export function validatePluginManifest(
   if (!SAFE_ID.test(m.id) || m.id.includes('..')) {
     throw new Error(`Invalid plugin id: "${m.id}"`);
   }
+  if (m.id.length > MAX_PLUGIN_ID_LENGTH) {
+    throw new Error(`Invalid plugin id: "${m.id}" exceeds maximum length of ${MAX_PLUGIN_ID_LENGTH} characters`);
+  }
   // SAFE_ID accepts mixed case, so the reservation check is case-insensitive — else `Auto-Reply`
   // loads as a distinct plugin that shadows the reserved `auto-reply`.
   if (RESERVED_PLUGIN_IDS.has(m.id.toLowerCase())) {
@@ -89,6 +95,64 @@ export function validatePluginManifest(
     }
     if (compareSemver(hostVersion, min) < 0) {
       throw new Error(`Plugin ${m.id} requires OpenWA >= ${min} (running ${hostVersion})`);
+    }
+  }
+}
+
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * Remove, in place and at any depth, a configSchema `properties` or `items` that is not a plain object and a
+ * `properties` entry that is not a field object. Every reader of the schema (secret masking and restore, the
+ * dashboard form) takes such an entry as a field and fails on a null one, which took down the plugin list for
+ * every plugin. The key is then read as an undescribed one, as seedConfigDefaults already does. Not a refusal:
+ * such a package loads today.
+ */
+export function dropMalformedConfigFields(schema: unknown): void {
+  if (!isPlainObject(schema)) return;
+  if ('properties' in schema) {
+    const properties = schema.properties;
+    if (!isPlainObject(properties)) {
+      delete schema.properties;
+    } else {
+      for (const [key, field] of Object.entries(properties)) {
+        if (isPlainObject(field)) dropMalformedConfigFields(field);
+        else delete properties[key];
+      }
+    }
+  }
+  if ('items' in schema) {
+    if (isPlainObject(schema.items)) dropMalformedConfigFields(schema.items);
+    else delete schema.items;
+  }
+}
+
+const dropNonText = (obj: Record<string, unknown>, ...keys: string[]): void => {
+  for (const key of keys) if (key in obj && typeof obj[key] !== 'string') delete obj[key];
+};
+
+/**
+ * Remove, in place, the manifest text the dashboard renders when it is not text: `description` and `author`, the
+ * entries of `provides` (all of it when it is not a list), and a locale's `name`, `description` and config field
+ * `title`/`description` under `i18n`. Each is a React child on the plugin list, and an object there took down the
+ * Plugins page for every operator, the page that would disable or remove the plugin. Not a refusal: such a package
+ * loads today.
+ */
+export function dropMalformedDisplayFields(manifest: PluginManifest): void {
+  const m = manifest as unknown as Record<string, unknown>;
+  dropNonText(m, 'description', 'author');
+  if ('provides' in m) {
+    if (Array.isArray(m.provides)) m.provides = m.provides.filter(item => typeof item === 'string');
+    else delete m.provides;
+  }
+  if (!isPlainObject(m.i18n)) return;
+  for (const locale of Object.values(m.i18n)) {
+    if (!isPlainObject(locale)) continue;
+    dropNonText(locale, 'name', 'description');
+    if (!isPlainObject(locale.config)) continue;
+    for (const field of Object.values(locale.config)) {
+      if (isPlainObject(field)) dropNonText(field, 'title', 'description');
     }
   }
 }

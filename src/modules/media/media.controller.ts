@@ -3,7 +3,8 @@ import { ApiOperation, ApiParam, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ConversionStatusResponseDto, ConvertedMediaResponseDto } from './dto/media-response.dto';
 import { MediaConversionService } from './media-conversion.service';
 import { ConvertMediaDto } from './dto/convert-media.dto';
-import { RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { MEDIA_URL_PROXY_503 } from '../../common/openapi/engine-status-responses';
 
@@ -26,6 +27,7 @@ import { MEDIA_URL_PROXY_503 } from '../../common/openapi/engine-status-response
 export class MediaController {
   constructor(private readonly mediaConversion: MediaConversionService) {}
 
+  @Capability(ApiKeyCapability.MEDIA_CONVERT)
   @Get('convert')
   @ApiOperation({ summary: 'Whether server-side media conversion is available' })
   @ApiResponse({
@@ -40,6 +42,7 @@ export class MediaController {
   }
 
   // 200, not 201: this creates no resource, it answers with a representation of what was sent.
+  @Capability(ApiKeyCapability.MEDIA_CONVERT)
   @Post('convert/voice')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -54,20 +57,22 @@ export class MediaController {
   @ApiResponse({
     status: 400,
     description:
-      'Neither url nor base64 given, the url answers non-2xx, times out or cannot be reached, or ffmpeg ' +
-      'refused the input.',
+      'Neither url nor base64 given, the url is not an absolute http(s) URL or answers non-2xx, times out or ' +
+      'cannot be reached, or ffmpeg refused the input.',
   })
   @ApiResponse({ status: 413, description: 'The supplied media is above the media size cap.' })
   @ApiResponse({
     status: 503,
     description:
       'Conversion is disabled, the ffmpeg binary is not runnable, or the conversion queue is saturated — retry shortly. ' +
+      'It also answers 503 once the gateway is shutting down. ' +
       MEDIA_URL_PROXY_503,
   })
   async convertVoice(@Param('sessionId') sessionId: string, @Body() dto: ConvertMediaDto) {
     return this.mediaConversion.convertToVoice(sessionId, dto);
   }
 
+  @Capability(ApiKeyCapability.MEDIA_CONVERT)
   @Post('convert/video')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -82,14 +87,15 @@ export class MediaController {
   @ApiResponse({
     status: 400,
     description:
-      'Neither url nor base64 given, the url answers non-2xx, times out or cannot be reached, or ffmpeg ' +
-      'refused the input.',
+      'Neither url nor base64 given, the url is not an absolute http(s) URL or answers non-2xx, times out or ' +
+      'cannot be reached, or ffmpeg refused the input.',
   })
   @ApiResponse({ status: 413, description: 'The supplied media is above the media size cap.' })
   @ApiResponse({
     status: 503,
     description:
       'Conversion is disabled, the ffmpeg binary is not runnable, or the conversion queue is saturated — retry shortly. ' +
+      'It also answers 503 once the gateway is shutting down. ' +
       MEDIA_URL_PROXY_503,
   })
   async convertVideo(@Param('sessionId') sessionId: string, @Body() dto: ConvertMediaDto) {

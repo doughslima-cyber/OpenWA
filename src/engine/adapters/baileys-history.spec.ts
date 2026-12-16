@@ -1,5 +1,5 @@
-import type { WAMessage, WASocket } from '@whiskeysockets/baileys';
-import { BaileysHistory, BaileysHistoryHost } from './baileys-history';
+import { BufferJSON, type WAMessage, type WASocket } from '@whiskeysockets/baileys';
+import { BaileysHistory, type BaileysHistoryHost, toUnixSeconds } from './baileys-history';
 import { BaileysSessionStore } from './baileys-session-store';
 
 describe('history chat previews', () => {
@@ -34,6 +34,8 @@ describe('history chat previews', () => {
       recordMessageEdit: (...args: Parameters<typeof store.recordMessageEdit>) => store.recordMessageEdit(...args),
       upsertContacts: () => undefined,
       getOnHistoryMessages: () => () => undefined,
+      applyHistoryRevoke: (key: WAMessage['key']) => Promise.resolve(key),
+      wasDeletedForEveryone: () => false,
     } as unknown as BaileysHistoryHost;
     const history = new BaileysHistory(host);
     await history.captureHistoryMessages(reversed ? [...messages].reverse() : messages);
@@ -55,6 +57,101 @@ describe('history chat previews', () => {
       },
     ] as WAMessage[]);
     expect(store.listChats()[0]).toMatchObject({ lastMessage: 'newer', lastMessageType: 'text' });
+  });
+});
+
+describe('history messages made of protocol noise', () => {
+  /** Baileys 7.1.1 `getContentType`: the first key that is `conversation` or contains `Message`, but the plain sender-key distribution. */
+  const libraryContentType = (content: Record<string, unknown>): string | undefined =>
+    Object.keys(content).find(
+      key => (key === 'conversation' || key.includes('Message')) && key !== 'senderKeyDistributionMessage',
+    );
+  const FAST_RATCHET = 'fastRatchetKeySenderKeyDistributionMessage';
+
+  /** The messages the capture hands over for one history chunk of these message contents. */
+  const handedOver = async (contents: Array<Record<string, unknown>>): Promise<Array<[string, string, string]>> => {
+    const handed: Array<[string, string, string]> = [];
+    const host = {
+      loadLib: () =>
+        Promise.resolve({
+          normalizeMessageContent: (m: unknown) => m,
+          getContentType: libraryContentType,
+          proto: { Message: { ProtocolMessage: { Type: { REVOKE: 0 } } } },
+        }),
+      normalizedSelfJid: () => 'me@s.whatsapp.net',
+      toNeutralJid: (id: string) => id,
+      extractEphemeralDuration: () => undefined,
+      recordMessage: jest.fn(),
+      recordMessageEdit: jest.fn(),
+      upsertContacts: jest.fn(),
+      getOnHistoryMessages: () => (messages: Array<{ id: string; type: string; body: string }>) => {
+        handed.push(...messages.map((m): [string, string, string] => [m.id, m.type, m.body]));
+      },
+      applyHistoryRevoke: (key: WAMessage['key']) => Promise.resolve(key),
+      wasDeletedForEveryone: () => false,
+    } as unknown as BaileysHistoryHost;
+    await new BaileysHistory(host).captureHistoryMessages(
+      contents.map((message, i) => ({
+        key: { id: `H${i}`, remoteJid: '100@s.whatsapp.net', fromMe: false },
+        message,
+        messageTimestamp: 100 + i,
+      })),
+    );
+    return handed;
+  };
+
+  it.each<[string, Record<string, unknown>]>([
+    ['a sender-key distribution', { senderKeyDistributionMessage: {} }],
+    ['a fast-ratchet sender-key distribution', { [FAST_RATCHET]: {} }],
+    ['a fast-ratchet distribution with its context info', { messageContextInfo: {}, [FAST_RATCHET]: {} }],
+  ])('hands over nothing for %s', async (_what, content) => {
+    expect(await handedOver([content])).toEqual([]);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['before', { [FAST_RATCHET]: {}, conversation: 'hi' }],
+    ['after', { conversation: 'hi', [FAST_RATCHET]: {} }],
+  ])(
+    'hands over a text that merged with a fast-ratchet distribution %s it as the text it is',
+    async (_where, content) => {
+      expect(await handedOver([content])).toEqual([['H0', 'text', 'hi']]);
+    },
+  );
+
+  it('drops a pin that merged after a fast-ratchet distribution, as it drops a pin', async () => {
+    expect(await handedOver([{ pinInChatMessage: {} }, { [FAST_RATCHET]: {}, pinInChatMessage: {} }])).toEqual([]);
+  });
+});
+
+describe('history sender names', () => {
+  it('files the push name of a 1:1 message whose key names an empty participant under the chat', async () => {
+    const upsertContacts = jest.fn();
+    const host = {
+      loadLib: () =>
+        Promise.resolve({
+          normalizeMessageContent: (m: unknown) => m,
+          getContentType: (m: object) => Object.keys(m)[0],
+          proto: { Message: { ProtocolMessage: { Type: { REVOKE: 0 } } } },
+        }),
+      normalizedSelfJid: () => 'me@s.whatsapp.net',
+      toNeutralJid: (id: string) => id,
+      extractEphemeralDuration: () => undefined,
+      recordMessage: jest.fn(),
+      recordMessageEdit: jest.fn(),
+      upsertContacts,
+      getOnHistoryMessages: () => () => undefined,
+      applyHistoryRevoke: (key: WAMessage['key']) => Promise.resolve(key),
+      wasDeletedForEveryone: () => false,
+    } as unknown as BaileysHistoryHost;
+    await new BaileysHistory(host).captureHistoryMessages([
+      {
+        key: { id: 'M1', remoteJid: '100@s.whatsapp.net', fromMe: false, participant: '' },
+        pushName: 'Rina',
+        message: { conversation: 'hi' },
+        messageTimestamp: 100,
+      },
+    ] as WAMessage[]);
+    expect(upsertContacts).toHaveBeenCalledWith([{ id: '100@s.whatsapp.net', notify: 'Rina' }]);
   });
 });
 
@@ -282,5 +379,71 @@ describe('hydrateNames', () => {
 
     expect(set).not.toHaveBeenCalled();
     expect(resyncAppState).toHaveBeenCalledWith([...PATCH_NAMES], false);
+  });
+});
+
+describe('toUnixSeconds shared timestamp normalization', () => {
+  it('handles numbers, numeric strings, Long instances, and plain { low, high, unsigned } BufferJSON round-trips', () => {
+    expect(toUnixSeconds(1_700_000_000)).toBe(1_700_000_000);
+    expect(toUnixSeconds('1700000000')).toBe(1_700_000_000);
+    expect(toUnixSeconds('-1')).toBe(-1);
+    expect(toUnixSeconds({ toNumber: () => 1_700_000_123 })).toBe(1_700_000_123);
+
+    // Plain Long shapes produced after JSON/BufferJSON round-trip (no .toNumber method).
+    const roundTripped = JSON.parse(
+      JSON.stringify({ low: 1_700_000_456, high: 0, unsigned: true }, BufferJSON.replacer),
+      BufferJSON.reviver,
+    ) as { low: number; high: number; unsigned: boolean };
+    expect(toUnixSeconds(roundTripped)).toBe(1_700_000_456);
+    // Unsigned value above 2^31 - 1 (negative low bits).
+    expect(toUnixSeconds({ low: -1_294_967_296, high: 0, unsigned: true })).toBe(3_000_000_000);
+    // Unsigned value above 2^32 (non-zero high bits): 395 * 2^32 + 3487918080 = 1_700_000_000_000.
+    expect(toUnixSeconds({ low: -807_049_216, high: 395, unsigned: true })).toBe(1_700_000_000_000);
+    // Signed -1 (permanent mute sentinel).
+    expect(toUnixSeconds({ low: -1, high: -1, unsigned: false })).toBe(-1);
+
+    // Absent or invalid inputs fall back to custom fallback (or current unix seconds when omitted).
+    expect(toUnixSeconds(null, 0)).toBe(0);
+    expect(toUnixSeconds(undefined, 0)).toBe(0);
+    expect(toUnixSeconds('', 0)).toBe(0);
+    expect(toUnixSeconds('not-a-number', 0)).toBe(0);
+    expect(toUnixSeconds(NaN, 0)).toBe(0);
+    expect(toUnixSeconds({ low: NaN, high: 0, unsigned: true }, 0)).toBe(0);
+  });
+
+  it('normalizes BufferJSON round-tripped { low, high, unsigned } timestamps in BaileysSessionStore', () => {
+    const store = new BaileysSessionStore(undefined, 's1');
+    const roundTrippedTs = JSON.parse(
+      JSON.stringify({ low: 1_700_000_500, high: 0, unsigned: true }, BufferJSON.replacer),
+      BufferJSON.reviver,
+    ) as unknown as number;
+    const roundTrippedMute = JSON.parse(
+      JSON.stringify({ low: -1, high: -1, unsigned: false }, BufferJSON.replacer),
+      BufferJSON.reviver,
+    ) as unknown as number;
+
+    store.upsertChats([
+      {
+        id: '628111@s.whatsapp.net',
+        conversationTimestamp: roundTrippedTs,
+        muteEndTime: roundTrippedMute,
+      },
+    ]);
+    store.recordMessage(
+      {
+        key: { id: 'M-LONG-1', remoteJid: '628111@s.whatsapp.net', fromMe: false },
+        message: { conversation: 'round-tripped' },
+        messageTimestamp: roundTrippedTs,
+      },
+      'text',
+    );
+
+    const [chat] = store.listChats();
+    expect(chat).toMatchObject({
+      id: '628111@c.us',
+      timestamp: 1_700_000_500,
+      muted: true,
+      lastMessage: 'round-tripped',
+    });
   });
 });

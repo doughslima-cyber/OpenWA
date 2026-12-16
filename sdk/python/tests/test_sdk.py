@@ -3,20 +3,34 @@
 from __future__ import annotations
 
 import json
+import math
 import time
-from typing import get_args, get_type_hints
+import warnings
+from typing import Callable, get_args, get_type_hints
 
 import httpx
 import pytest
 
-from openwa import OpenWAClient, OpenWAApiError, OpenWANotFoundError
+from openwa import (
+    OpenWAApiError,
+    OpenWAAuthError,
+    OpenWAClient,
+    OpenWAConflictError,
+    OpenWAForbiddenError,
+    OpenWANotFoundError,
+    OpenWANotImplementedError,
+    OpenWARateLimitError,
+    OpenWATimeoutError,
+)
 from openwa._http import build_url
 from openwa.errors import OpenWAServiceUnavailableError
 from openwa.resources.catalog import CatalogResource
 from openwa.resources.messages import MessagesResource
 from openwa.types import (
+    SendAlbumRequest,
     AuthValidateResponse,
     BatchCancelResponse,
+    ClickButtonRequest,
     HealthReadyResponse,
     ForwardMessageRequest,
     ReplyMessageRequest,
@@ -114,6 +128,28 @@ class TestClientCore:
         client.webhooks.delete("s1", "628123@c.us")
         assert backend.last_call.url == "http://localhost:2785/api/sessions/s1/webhooks/628123@c.us"
 
+    def test_a_dot_part_inside_an_id_is_refused_before_sending(self) -> None:
+        # Sent as one encoded segment ("..%2Fx"), such an id reaches another route behind a proxy that
+        # decodes %2F before it resolves dot segments (nginx with a URI on proxy_pass).
+        backend = MockBackend()
+        client = make_client(backend)
+        with pytest.raises(ValueError, match="dot path segment"):
+            client.templates.delete("S", "../../../sessions/V")
+        with pytest.raises(ValueError, match="dot path segment"):
+            client.webhooks.delete("s1", "a/./b")
+        with pytest.raises(ValueError, match="dot path segment"):
+            client.request("DELETE", "/api/sessions/s1/contacts/..%2Fwebhooks%2Fw1")
+        assert backend.calls == []
+
+        # A slash inside an id with no dot part, as a caller-chosen batch or label id may hold, still goes out.
+        backend.on("DELETE", "/webhooks/", status=204)
+        client.webhooks.delete("s1", "a/b")
+        client.webhooks.delete("s1", "v1.0/x")
+        assert [c.url for c in backend.calls] == [
+            "http://localhost:2785/api/sessions/s1/webhooks/a%2Fb",
+            "http://localhost:2785/api/sessions/s1/webhooks/v1.0%2Fx",
+        ]
+
     def test_raw_request_escape_hatch(self):
         backend = MockBackend().on("GET", "/api/anything", body={"ok": True})
         result = make_client(backend).request("GET", "/api/anything", query={"a": 1})
@@ -139,6 +175,62 @@ class TestClientCore:
         with pytest.raises(OpenWAApiError):
             client.sessions.list()
         assert len(calls) == 1  # the redirect target was never requested
+
+    @pytest.mark.parametrize("binary", [False, True])
+    @pytest.mark.parametrize(
+        ("status", "ok"), [(100, False), (101, False), (199, False), (200, True), (204, True), (299, True), (300, False)]
+    )
+    def test_only_a_2xx_response_is_a_success(self, binary: bool, status: int, ok: bool) -> None:
+        # A custom transport can hand back a final informational status; it is no more usable than a 3xx.
+        def handler(_: httpx.Request) -> httpx.Response:
+            return httpx.Response(status, content=b"" if status == 204 else b'{"status": "ok"}')
+
+        with OpenWAClient(base_url="http://localhost", api_key="k", transport=httpx.MockTransport(handler)) as client:
+            call = (lambda: client.messages.media("s", "c", "m")) if binary else client.health.check
+            if ok:
+                call()
+            else:
+                with pytest.raises(OpenWAApiError) as caught:
+                    call()
+                assert caught.value.status == status
+
+    @pytest.mark.parametrize("binary", [False, True])
+    def test_a_retry_after_too_long_to_parse_keeps_the_api_error(self, binary: bool) -> None:
+        import sys
+
+        limit = getattr(sys, "get_int_max_str_digits", lambda: 0)()
+        if limit == 0:
+            pytest.skip("this interpreter has no limit on integer string conversion")
+        headers = {"Retry-After": "9" * (limit + 1)}
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(429, json={"statusCode": 429, "message": "slow down"}, headers=headers)
+        )
+        with OpenWAClient(base_url="http://localhost", api_key="k", transport=transport) as client:
+            with pytest.raises(OpenWARateLimitError) as caught:
+                client.messages.media("s", "c", "m") if binary else client.health.check()
+        assert caught.value.status == 429
+        assert caught.value.retry_after_seconds is None
+
+    def test_errors_survive_pickle_and_copy(self) -> None:
+        # Worker pools (multiprocessing, concurrent.futures) carry a raised exception across processes.
+        import copy
+        import pickle
+
+        err = OpenWAApiError.from_response(
+            429,
+            '{"statusCode": 429, "message": "slow", "error": "Too Many Requests", "code": "SEND_PACING_LIMITED"}',
+            "POST /x",
+            headers={"Retry-After": "7"},
+        )
+        for clone in (pickle.loads(pickle.dumps(err)), copy.copy(err), copy.deepcopy(err)):
+            assert type(clone) is OpenWARateLimitError
+            assert str(clone) == str(err)
+            assert (clone.status, clone.body, clone.error_kind, clone.code) == (429, err.body, "Too Many Requests", err.code)
+            assert clone.retry_after_seconds == 7
+            assert clone.headers == {"Retry-After": "7"}
+        timeout = pickle.loads(pickle.dumps(OpenWATimeoutError(30.0)))
+        assert str(timeout) == "Request timed out after 30.0s"
+        assert timeout.timeout == 30.0
 
     def test_strips_trailing_slash(self):
         backend = MockBackend().on("GET", "/api/sessions", body=[])
@@ -194,6 +286,66 @@ class TestClientCore:
         backend = MockBackend().on("GET", "/api/sessions", body=[])
         make_client(backend).request("GET", "/api/sessions?limit=5", query={"name": "x"})
         assert backend.last_call.url == "http://localhost:2785/api/sessions?limit=5&name=x"
+
+    def test_raw_request_refuses_dot_path_segments_before_sending(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(200, json={"ok": True})
+
+        client = OpenWAClient(
+            base_url="http://localhost:2785",
+            api_key="owa_test_key",
+            transport=httpx.MockTransport(handler),
+        )
+        for bad_path in (
+            "/api/sessions/s1/..",
+            "/api/sessions/.",
+            "/api/sessions/s1/../api-keys",
+            "/api/sessions/%2e%2e",
+            "/api/sessions/%2E",
+        ):
+            with pytest.raises(ValueError, match="dot path segment"):
+                client.request("GET", bad_path)
+            with pytest.raises(ValueError, match="dot path segment"):
+                build_url("http://localhost:2785", bad_path)
+
+        assert calls == []
+        client.request("GET", "/api/sessions/s1/labels/a.b?x=/..")
+        assert calls == ["http://localhost:2785/api/sessions/s1/labels/a.b?x=/.."]
+
+    def test_raw_request_with_leading_double_slash_does_not_strip_first_segment_as_host(self) -> None:
+        calls: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(str(request.url))
+            return httpx.Response(200, json={"ok": True})
+
+        client = OpenWAClient(
+            base_url="http://localhost:2785",
+            api_key="owa_test_key",
+            transport=httpx.MockTransport(handler),
+        )
+        client.request("GET", "//api/sessions", query={"limit": 5})
+        assert calls == ["http://localhost:2785//api/sessions?limit=5"]
+
+    def test_raw_request_carries_an_idempotency_key(self) -> None:
+        backend = MockBackend().on("POST", "/messages/send-text", body={"messageId": "m", "timestamp": 1})
+        client = make_client(backend)
+        client.request("POST", "/api/sessions/s/messages/send-text", body={"chatId": "a@c.us", "text": "hi"}, idempotency_key="order-1")
+        assert backend.last_call.headers.get("idempotency-key") == "order-1"
+        with pytest.raises(ValueError):
+            client.request("POST", "/api/sessions/s/messages/send-text", body={}, idempotency_key="has space")
+        assert len(backend.calls) == 1
+
+    def test_a_base_url_path_prefix_is_kept_by_typed_and_raw_calls(self) -> None:
+        # Behind a reverse proxy at /openwa/, losing the prefix would send every call to a route that 404s.
+        backend = MockBackend().on("GET", "/openwa/", body=[])
+        client = make_client(backend, base_url="http://h/openwa/")
+        client.sessions.list()
+        client.request("GET", "//api/x", query={"limit": 5})
+        assert [c.url for c in backend.calls] == ["http://h/openwa/api/sessions", "http://h/openwa//api/x?limit=5"]
 
     def test_204_is_none(self):
         # `delete` is declared `-> None`, so asserting on its result is a type error and proves
@@ -254,6 +406,135 @@ class TestClientCore:
         plain = fail(500, text="oops")
         assert plain.code is None and plain.retry_after_seconds is None
 
+    def test_an_error_with_no_body_names_the_status_text_not_none(self):
+        # A proxy in front of the gateway answers 502 and 504 with nothing.
+        transport = httpx.MockTransport(lambda _: httpx.Response(502, content=b""))
+        client = OpenWAClient(base_url="https://x", api_key="k", transport=transport)
+        with pytest.raises(OpenWAApiError) as caught:
+            client.health.live()
+        assert "Bad Gateway" in str(caught.value)
+        assert "None" not in str(caught.value)
+
+    def test_non_envelope_json_error_bodies_render_as_compact_json(self):
+        # Readiness 503 returns {status, details} with no NestJS statusCode/message envelope.
+        readiness = OpenWAApiError.from_response(
+            503,
+            '{"status":"error","details":{"mainDatabase":{"status":"down"}}}',
+            "GET /api/health/ready",
+            reason="Service Unavailable",
+        )
+        assert '"mainDatabase":{"status":"down"}' in str(readiness)
+        assert "'mainDatabase'" not in str(readiness)
+
+        array_err = OpenWAApiError.from_response(
+            400,
+            '[{"field":"chatId","error":"invalid"}]',
+            "POST /api/sessions/s1/messages/send-text",
+            reason="Bad Request",
+        )
+        assert '{"field":"chatId","error":"invalid"}' in str(array_err)
+        assert "'field'" not in str(array_err)
+
+        mixed_err = OpenWAApiError.from_response(
+            400,
+            '{"statusCode":400,"message":["bad",{"detail":"x"},null]}',
+            "POST /api/sessions/s1/messages/send-text",
+            reason="Bad Request",
+        )
+        assert 'bad, {"detail":"x"}, null' in str(mixed_err)
+        assert "None" not in str(mixed_err)
+
+        no_message_env = OpenWAApiError.from_response(
+            503,
+            '{"statusCode":503,"details":{"db":"down"}}',
+            "GET /api/health/ready",
+            reason="Service Unavailable",
+        )
+        assert '{"statusCode":503,"details":{"db":"down"}}' in str(no_message_env)
+
+    def test_an_httpx_timeout_or_a_tuple_is_taken_as_given(self):
+        # The published 0.5.1 handed `timeout` straight to httpx, which takes both.
+        per_operation = httpx.Timeout(10.0, connect=2.0)
+        client = OpenWAClient(base_url="https://x", api_key="k", timeout=per_operation)
+        assert client._http._client.timeout == per_operation
+        client = OpenWAClient(base_url="https://x", api_key="k", timeout=(1.0, 2.0, 3.0, 4.0))
+        assert client._http._client.timeout == httpx.Timeout(connect=1.0, read=2.0, write=3.0, pool=4.0)
+        for bad in [(1.0, 2.0), (1.0, 2.0, 3.0, -1.0), (1.0, "2", 3.0, 4.0)]:
+            with pytest.raises(ValueError, match="timeout tuple"):
+                OpenWAClient(base_url="https://x", api_key="k", timeout=bad)  # type: ignore[arg-type]
+        # 0 and infinity mean no limit for that operation, as they do for the scalar: left as they are,
+        # httpx fails the first connect or read, or raises OverflowError, instead of the call.
+        client = OpenWAClient(base_url="https://x", api_key="k", timeout=(5, 0, 5, math.inf))
+        assert client._http._client.timeout == httpx.Timeout(connect=5.0, read=None, write=5.0, pool=None)
+
+    def test_the_api_key_loses_a_trailing_newline_and_an_illegal_one_is_refused_without_being_quoted(self):
+        client = OpenWAClient(base_url="https://x", api_key="owa_k1_secret\n")
+        assert client._http._client.headers["X-API-Key"] == "owa_k1_secret"
+        for bad in ["owa_k1_se\tcret", "owa_k1_se\x00cret", "owa_k1_sécret", "owa_k1_se\ncret"]:
+            with pytest.raises(ValueError, match="api_key") as raised:
+                OpenWAClient(base_url="https://x", api_key=bad)
+            assert bad not in str(raised.value)
+        with pytest.raises(ValueError, match="required"):
+            OpenWAClient(base_url="https://x", api_key="  \n")
+
+    def test_a_key_with_an_inner_space_is_accepted_as_the_gateway_and_other_clients_take_it(self):
+        client = OpenWAClient(base_url="https://x", api_key="correct horse battery staple correct horse\n")
+        assert client._http._client.headers["X-API-Key"] == "correct horse battery staple correct horse"
+
+    def test_a_default_header_the_stack_would_refuse_is_refused_without_quoting_its_value(self):
+        for name, value in [
+            ("CF-Access-Client-Secret", "s3cret-token\n"),
+            ("X-Trace", "caf\u00e9"),
+            ("X-Trace", "a\x00b"),
+        ]:
+            with pytest.raises(ValueError, match=name) as raised:
+                OpenWAClient(base_url="https://x", api_key="k", default_headers={name: value})
+            assert value.strip() not in str(raised.value)
+        with pytest.raises(ValueError, match="header name"):
+            OpenWAClient(base_url="https://x", api_key="k", default_headers={"X Bad": "v"})
+        # A tab and plain printable ASCII are fine.
+        client = OpenWAClient(base_url="https://x", api_key="k", default_headers={"X-Trace": "a\tb c"})
+        assert client._http._client.headers["X-Trace"] == "a\tb c"
+
+    def test_a_default_header_value_is_trimmed_of_the_spaces_the_stack_would_refuse_at_its_ends(self):
+        client = OpenWAClient(
+            base_url="https://x", api_key="k", default_headers={"X-Proxy-Cred": "  token \t", "X-Other": "\tv"}
+        )
+        assert client._http._client.headers["X-Proxy-Cred"] == "token"
+        assert client._http._client.headers["X-Other"] == "v"
+
+    def test_default_headers_take_every_shape_httpx_takes_and_refuse_the_rest_by_name(self):
+        pairs = OpenWAClient(
+            base_url="https://x", api_key="k", default_headers=[("X-Trace", "abc"), ("X-Two", "2")]  # type: ignore[arg-type]
+        )
+        assert pairs._http._client.headers["X-Trace"] == "abc"
+        assert pairs._http._client.headers["X-Two"] == "2"
+        raw = OpenWAClient(base_url="https://x", api_key="k", default_headers={b"X-Trace": b"abc"})  # type: ignore[dict-item]
+        assert raw._http._client.headers["X-Trace"] == "abc"
+        with pytest.raises(ValueError, match="X-Trace") as raised:
+            OpenWAClient(base_url="https://x", api_key="k", default_headers={"X-Trace": b"s3cret\n"})  # type: ignore[dict-item]
+        assert "s3cret" not in str(raised.value)
+        # An httpx.Headers keeps a repeated name as separate lines, and so does the client.
+        repeated = OpenWAClient(
+            base_url="https://x",
+            api_key="k",
+            default_headers=httpx.Headers([("Cookie", "a=1"), ("Cookie", "b=2")]),
+        )
+        assert repeated._http._client.headers.get_list("Cookie") == ["a=1", "b=2"]
+        for bad in (42, ["X-Trace"], [("X-Trace", "a", "b")]):
+            with pytest.raises(ValueError, match="default_headers"):
+                OpenWAClient(base_url="https://x", api_key="k", default_headers=bad)  # type: ignore[arg-type]
+
+    def test_timeout_zero_none_and_inf_mean_none_and_a_bad_value_raises(self):
+        for none in (0, None, float("inf")):
+            client = OpenWAClient(base_url="https://x", api_key="k", timeout=none)
+            assert client._http._client.timeout == httpx.Timeout(None)
+        client = OpenWAClient(base_url="https://x", api_key="k", timeout=2.5)
+        assert client._http._client.timeout == httpx.Timeout(2.5)
+        for bad in (-1, float("nan"), "30", True):
+            with pytest.raises(ValueError, match="timeout"):
+                OpenWAClient(base_url="https://x", api_key="k", timeout=bad)  # type: ignore[arg-type]
+
     def test_maps_503_to_service_unavailable(self):
         # The gateway answers 503 when the engine never confirmed an operation: a transport failure,
         # which is worth retrying, as a 429 is. It used to fall through to the base class while the
@@ -265,6 +546,99 @@ class TestClientCore:
         with pytest.raises(OpenWAServiceUnavailableError):
             make_client(backend).sessions.get("s1")
 
+    @pytest.mark.parametrize(
+        ("status", "cls"),
+        [
+            (401, OpenWAAuthError),
+            (403, OpenWAForbiddenError),
+            (404, OpenWANotFoundError),
+            (409, OpenWAConflictError),
+            (429, OpenWARateLimitError),
+            (501, OpenWANotImplementedError),
+            (503, OpenWAServiceUnavailableError),
+            (400, OpenWAApiError),
+            (500, OpenWAApiError),
+            (502, OpenWAApiError),
+        ],
+    )
+    def test_each_status_maps_to_its_own_error_class_with_status_body_and_kind(
+        self, status: int, cls: type[OpenWAApiError]
+    ) -> None:
+        envelope = {"statusCode": status, "message": "x", "error": "E"}
+        backend = MockBackend().on("GET", "/api/sessions", status=status, body=envelope)
+        with pytest.raises(OpenWAApiError) as caught:
+            make_client(backend).sessions.list()
+        err = caught.value
+        # The exact class, not isinstance: every one of them is also an OpenWAApiError.
+        assert type(err) is cls
+        assert err.status == status
+        assert err.body == envelope
+        assert err.error_kind == "E"
+        assert "GET /api/sessions: x" in str(err)
+
+    def test_an_error_body_that_is_not_json_is_kept_as_text(self) -> None:
+        # A proxy in front of the gateway answers 502 with a page of its own.
+        page = "<html>Bad Gateway</html>"
+        transport = httpx.MockTransport(
+            lambda _: httpx.Response(502, content=page.encode(), headers={"content-type": "text/html"})
+        )
+        client = OpenWAClient(base_url="https://x", api_key="k", transport=transport)
+        with pytest.raises(OpenWAApiError) as caught:
+            client.health.live()
+        assert caught.value.status == 502
+        assert caught.value.body == page
+        assert page in str(caught.value)
+
+    def test_a_validation_error_names_every_message(self) -> None:
+        backend = MockBackend().on("POST", "/api/sessions", status=400, body={
+            "statusCode": 400, "message": ["name must be a string", "name should not be empty"], "error": "Bad Request"
+        })
+        with pytest.raises(OpenWAApiError) as caught:
+            make_client(backend).sessions.create({"name": ""})
+        assert "name must be a string, name should not be empty" in str(caught.value)
+
+    @pytest.mark.parametrize(
+        "failure",
+        [httpx.ConnectTimeout("t"), httpx.ReadTimeout("t"), httpx.WriteTimeout("t"), httpx.PoolTimeout("t")],
+    )
+    def test_a_transport_timeout_raises_openwa_timeout_error_with_the_configured_seconds(
+        self, failure: httpx.TimeoutException
+    ) -> None:
+        def stall(_: httpx.Request) -> httpx.Response:
+            raise failure
+
+        for timeout, seconds in (
+            (2.5, 2.5),
+            ((1.0, 2.0, 3.0, 4.0), 4.0),  # the longest operation that has a limit
+            (httpx.Timeout(10.0, connect=2.0), 10.0),
+        ):
+            client = OpenWAClient(base_url="https://x", api_key="k", timeout=timeout, transport=httpx.MockTransport(stall))
+            # Both the JSON path and the binary path map it.
+            for call in (client.sessions.list, lambda: client.messages.media("s", "c", "m")):
+                with pytest.raises(OpenWATimeoutError) as caught:
+                    call()
+                assert caught.value.timeout == seconds
+                assert caught.value.__cause__ is failure
+
+    def test_a_remote_http_base_url_warns_and_a_local_or_https_one_does_not(self) -> None:
+        with pytest.warns(UserWarning, match="insecure http://"):
+            OpenWAClient(base_url="http://gateway.example", api_key="k")
+        # Recorded rather than raised: the check swallows any exception, a warning turned into one included.
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            for url in ("http://localhost:2785", "http://127.0.0.1:2785", "http://[::1]:2785", "https://gateway.example"):
+                OpenWAClient(base_url=url, api_key="k")
+        assert [str(w.message) for w in seen] == []
+
+    def test_the_context_manager_closes_the_client(self) -> None:
+        with OpenWAClient(base_url="https://x", api_key="k") as client:
+            assert not client._http._client.is_closed
+        assert client._http._client.is_closed
+
+        closed = OpenWAClient(base_url="https://x", api_key="k")
+        closed.close()
+        assert closed._http._client.is_closed
+
     def test_exposes_all_resources(self):
         client = make_client(MockBackend())
         for r in ["sessions", "messages", "contacts", "groups", "webhooks", "chats", "status", "health", "search", "profile", "calls"]:
@@ -275,7 +649,7 @@ class TestClientCore:
 
 
 class TestMessages:
-    @pytest.mark.parametrize("key", [None, "!", "a" * 255])
+    @pytest.mark.parametrize("key", [None, "!", "~", "a", "a" * 255])
     def test_send_methods_forward_keys_without_changing_json(self, key: str | None) -> None:
         backend = MockBackend().on("POST", "/messages/", body={"messageId": "m", "timestamp": 1})
         client = make_client(backend)
@@ -287,6 +661,8 @@ class TestMessages:
         template: SendTemplateRequest = {"chatId": "a@c.us", "templateId": "t", "vars": {}}
         poll: SendPollRequest = {"chatId": "a@c.us", "name": "Q", "options": ["A", "B"]}
         reply: ReplyMessageRequest = {"chatId": "a@c.us", "quotedMessageId": "q", "text": "reply"}
+        click: ClickButtonRequest = {"chatId": "a@c.us", "messageId": "p", "buttonId": "yes", "text": "Yes"}
+        album: SendAlbumRequest = {"chatId": "a@c.us", "items": [{"url": "https://media/1"}, {"url": "https://media/2"}]}
         forward: ForwardMessageRequest = {"fromChatId": "a@c.us", "toChatId": "b@c.us", "messageId": "m"}
 
         client.messages.send_text("s", text, idempotency_key=key)
@@ -300,13 +676,15 @@ class TestMessages:
         client.messages.send_template("s", template, idempotency_key=key)
         client.messages.send_poll("s", poll, idempotency_key=key)
         client.messages.reply("s", reply, idempotency_key=key)
+        client.messages.click_button("s", click, idempotency_key=key)
         client.messages.forward("s", forward, idempotency_key=key)
+        client.messages.send_album("s", album, idempotency_key=key)
 
         expected = [
             ("send-text", text), ("send-image", media), ("send-video", media), ("send-audio", audio),
             ("send-document", media), ("send-sticker", media), ("send-location", location),
             ("send-contact", contact), ("send-template", template), ("send-poll", poll),
-            ("reply", reply), ("forward", forward),
+            ("reply", reply), ("click-button", click), ("forward", forward), ("send-album", album),
         ]
         assert len(backend.calls) == len(expected)
         for call, (segment, body) in zip(backend.calls, expected):
@@ -317,6 +695,15 @@ class TestMessages:
                 assert "idempotency-key" not in call.headers
             else:
                 assert call.headers["idempotency-key"] == key
+
+    def test_send_album_returns_the_album(self) -> None:
+        answer = {"albumId": "A1", "messages": [{"messageId": "m1", "timestamp": 1}]}
+        backend = MockBackend().on("POST", "/send-album", body=answer)
+        body: SendAlbumRequest = {"chatId": "a@c.us", "items": [{"url": "u1", "caption": "one"}, {"url": "u2"}]}
+
+        assert make_client(backend).messages.send_album("s", body) == answer
+        assert backend.calls[0].url.endswith("/api/sessions/s/messages/send-album")
+        assert backend.calls[0].body == body
 
     def test_send_keys_stay_local_to_each_request(self) -> None:
         backend = MockBackend().on("POST", "/send-text", body={"messageId": "m", "timestamp": 1})
@@ -343,7 +730,7 @@ class TestMessages:
         assert backend.last_call.headers["idempotency-key"] == "default-key"
         assert defaults == {"iDeMpOtEnCy-KeY": "default-key", "X-Trace": "trace"}
 
-    @pytest.mark.parametrize("key", ["", " ", "contains space", "key\n", "\u00e9", "a" * 256])
+    @pytest.mark.parametrize("key", ["", " ", "contains space", "key\n", "\u00e9", "a\x7fb", "a" * 256])
     def test_invalid_send_keys_are_refused_before_transport(self, key: str) -> None:
         backend = MockBackend()
         client = make_client(backend)
@@ -469,12 +856,15 @@ class TestMessages:
         backend = MockBackend()
         backend.on("GET", "/history", body=[])
         backend.on("GET", "/reactions", body=[])
+        backend.on("GET", "/receipts", body={"delivery": [], "read": [], "played": []})
         client = make_client(backend)
         client.messages.history("s", "a@c.us", {"limit": 5})
         assert "/messages/a@c.us/history" in backend.calls[-1].url
         assert "limit=5" in backend.calls[-1].url
         client.messages.reactions("s", "a@c.us", "m1")
         assert "/messages/a@c.us/m1/reactions" in backend.calls[-1].url
+        client.messages.receipts("s", "a@c.us", "m1")
+        assert "/messages/a@c.us/m1/receipts" in backend.calls[-1].url
 
     def test_history_boolean_query_serializes_lowercase(self):
         # Server reads `includeMedia === 'true'`; Python str(True) == 'True' would be ignored.
@@ -538,7 +928,11 @@ class TestSessions:
         client.sessions.create({"name": "n"})
         assert backend.calls[-1].body == {"name": "n"}
         client.sessions.start("s1")
-        assert "/sessions/s1/start" in backend.calls[-1].url
+        assert backend.calls[-1].url == "http://localhost:2785/api/sessions/s1/start"
+        client.sessions.start("s1", relink=True)
+        assert backend.calls[-1].url == "http://localhost:2785/api/sessions/s1/start?relink=true"
+        client.sessions.start("s1", relink=False)
+        assert backend.calls[-1].url == "http://localhost:2785/api/sessions/s1/start?relink=false"
         # The mock answers any path under the generic /api/sessions prefix, so only the URL proves
         # stop did not land on logout (which unlinks the device).
         client.sessions.stop("s1")
@@ -624,6 +1018,13 @@ class TestGroups:
         client.groups.invite_code("s", "g")
         client.groups.revoke_invite_code("s", "g")
         assert "/revoke" in backend.calls[-1].url
+
+    def test_set_member_label(self):
+        backend = MockBackend().on("PUT", "/member-label", body={"success": True})
+        make_client(backend).groups.set_member_label("s", "g@g.us", "Site A")
+        assert backend.last_call.method == "PUT"
+        assert backend.last_call.url == "http://localhost:2785/api/sessions/s/groups/g@g.us/member-label"
+        assert backend.last_call.body == {"label": "Site A"}
 
 
     def test_join_group(self):
@@ -744,6 +1145,15 @@ class TestContacts:
         client.contacts.profile_picture("s", "a@c.us")
         client.contacts.phone("s", "x@lid")
 
+    def test_lid_gets_the_number_route_and_a_null_lid_comes_through(self):
+        backend = MockBackend().on("GET", "/lid", body={"number": "628123", "lid": None})
+        client = make_client(backend)
+        res = client.contacts.lid("s", "628123")
+        call = backend.calls[-1]
+        assert call.method == "GET"
+        assert "/api/sessions/s/contacts/628123/lid" in call.url
+        assert res["lid"] is None
+
     def test_block_unblock(self):
         backend = MockBackend()
         backend.on("POST", "/block", body={"success": True})
@@ -831,9 +1241,18 @@ class TestWebhooks:
         client = make_client(backend)
         assert client.webhooks.redrive_delivery_failures({"sessionId": "s", "limit": 10}) == result
         assert backend.last_call.method == "POST"
+        # The mock route is a substring match, so the full URL is what pins the path suffix.
+        assert backend.last_call.url == "http://localhost:2785/api/webhooks/delivery-failures/redrive"
         assert backend.last_call.body == {"sessionId": "s", "limit": 10}
         client.webhooks.redrive_delivery_failures()
         assert backend.last_call.body == {}
+
+    def test_redrive_delivery_failures_keeps_an_explicit_empty_ids_list(self):
+        # The gateway reads ids: [] as "replay nothing" and an omitted ids as "replay up to 100 rows".
+        result = {"redriven": 0, "delivered": 0, "enqueued": 0, "failed": 0, "skipped": 0, "remaining": 3}
+        backend = MockBackend().on("POST", "/api/webhooks/delivery-failures/redrive", body=result)
+        make_client(backend).webhooks.redrive_delivery_failures({"ids": []})
+        assert backend.last_call.body == {"ids": []}
 
 
 class TestStatus:
@@ -910,6 +1329,16 @@ class TestChatsAndHealth:
         chats = make_client(backend).chats.list("s")
         assert chats[0]["lastMessageType"] == "image"
         assert "lastMessageType" not in chats[1]
+
+    def test_chats_preserve_optional_phone_of_a_privacy_id_chat(self):
+        backend = MockBackend().on("GET", "/chats", body=[
+            {"id": "262813461250072@lid", "name": "", "phone": "15550006666"},
+            {"id": "15550001111@c.us", "name": "Alice"},
+        ])
+        chats = make_client(backend).chats.list("s")
+        assert chats[0]["phone"] == "15550006666"
+        assert chats[0]["name"] == ""
+        assert "phone" not in chats[1]
 
     def test_chats(self):
         backend = MockBackend()
@@ -1129,6 +1558,7 @@ class TestSearch:
         })
         make_client(backend).search.search({
             "q": "invoice",
+            "match": "contains",
             "sessionId": "s1",
             "chatId": "628123@c.us",
             "direction": "incoming",
@@ -1142,6 +1572,7 @@ class TestSearch:
         url = backend.last_call.url
         assert url.startswith("http://localhost:2785/api/search?")
         assert "q=invoice" in url
+        assert "match=contains" in url
         assert "sessionId=s1" in url
         assert "chatId=628123%40c.us" in url  # @ percent-encoded in query
         assert "direction=incoming" in url
@@ -1219,7 +1650,18 @@ class TestCallLink:
         assert backend.calls[-1].method == "POST"
         assert backend.calls[-1].url.endswith("/sessions/s/calls/link")
         assert backend.calls[-1].body == {"type": "video", "startTime": 1800000000000}
-        assert "call.whatsapp.com" in res["link"]
+        assert res["link"] == "https://call.whatsapp.com/video/AbC"
+
+    def test_a_fractional_start_time_is_a_type_error(self):
+        # The gateway refuses a fraction with 400, so startTime is typed int. mypy reports the float on the
+        # call below and the ignore silences it; warn_unused_ignores fails the run if the type goes back to float.
+        backend = MockBackend()
+        backend.on("POST", "/calls/link", body={"link": "https://call.whatsapp.com/video/AbC"})
+        client = make_client(backend)
+        client.calls.create_link("s", {"type": "video", "startTime": 1800000000000.5})  # type: ignore[typeddict-item]
+        assert backend.calls[-1].body == {"type": "video", "startTime": 1800000000000.5}
+
+
 class TestChannelAdminOwnership:
     def test_demote_and_transfer(self):
         backend = MockBackend()
@@ -1234,3 +1676,99 @@ class TestChannelAdminOwnership:
         client.channels.transfer_ownership("s", "c@newsletter", {"newOwnerId": "b@c.us"})
         assert backend.calls[-1].url.endswith("/channels/c@newsletter/owner/transfer")
         assert backend.calls[-1].body == {"newOwnerId": "b@c.us"}
+
+
+# Twelve routes no other test calls. Each row is written from the contract (openapi.json: verb, path,
+# query and request-body keys), not read off the client, so a changed verb or a renamed body key fails here.
+_BASE = "http://localhost:2785"
+_UNTESTED_ROUTES: list[tuple[str, Callable[[OpenWAClient], object], str, str, object]] = [
+    ("sessions.get_config", lambda c: c.sessions.get_config("s1"), "GET", f"{_BASE}/api/sessions/s1/config", None),
+    (
+        "sessions.update_config",
+        lambda c: c.sessions.update_config(
+            "s1", {"autoRejectCalls": True, "maxReconnectAttempts": None, "reconnectBaseDelay": 2000}
+        ),
+        "PATCH",
+        f"{_BASE}/api/sessions/s1/config",
+        {"autoRejectCalls": True, "maxReconnectAttempts": None, "reconnectBaseDelay": 2000},
+    ),
+    ("sessions.get_proxy", lambda c: c.sessions.get_proxy("s1"), "GET", f"{_BASE}/api/sessions/s1/proxy", None),
+    (
+        "sessions.update_proxy",
+        lambda c: c.sessions.update_proxy("s1", {"proxyUrl": None}),
+        "PATCH",
+        f"{_BASE}/api/sessions/s1/proxy",
+        {"proxyUrl": None},
+    ),
+    (
+        "webhooks.list_all",
+        lambda c: c.webhooks.list_all({"limit": 5, "offset": 10}),
+        "GET",
+        f"{_BASE}/api/webhooks?limit=5&offset=10",
+        None,
+    ),
+    (
+        "webhooks.delivery_failures",
+        lambda c: c.webhooks.delivery_failures({"sessionId": "s1", "limit": 5, "offset": 10}),
+        "GET",
+        f"{_BASE}/api/webhooks/delivery-failures?sessionId=s1&limit=5&offset=10",
+        None,
+    ),
+    (
+        "chats.subscribe_presence",
+        lambda c: c.chats.subscribe_presence("s1", {"chatId": "a@c.us"}),
+        "POST",
+        f"{_BASE}/api/sessions/s1/presence/subscribe",
+        {"chatId": "a@c.us"},
+    ),
+    (
+        "chats.get_presence",
+        lambda c: c.chats.get_presence("s1", "a@c.us"),
+        "GET",
+        f"{_BASE}/api/sessions/s1/presence/a@c.us",
+        None,
+    ),
+    (
+        "status.from_contact",
+        lambda c: c.status.from_contact("s1", "a@c.us"),
+        "GET",
+        f"{_BASE}/api/sessions/s1/status/a@c.us",
+        None,
+    ),
+    ("labels.chats", lambda c: c.labels.chats("s1", "l1"), "GET", f"{_BASE}/api/sessions/s1/labels/l1/chats", None),
+    (
+        "groups.join_info",
+        lambda c: c.groups.join_info("s1", "INVITE"),
+        "GET",
+        f"{_BASE}/api/sessions/s1/groups/join-info?code=INVITE",
+        None,
+    ),
+    (
+        "messages.click_button",
+        lambda c: c.messages.click_button(
+            "s1", {"chatId": "a@c.us", "messageId": "m1", "buttonId": "b1", "text": "Yes"}
+        ),
+        "POST",
+        f"{_BASE}/api/sessions/s1/messages/click-button",
+        {"chatId": "a@c.us", "messageId": "m1", "buttonId": "b1", "text": "Yes"},
+    ),
+]
+
+
+class TestRoutesNoOtherTestCalls:
+    @pytest.mark.parametrize(
+        ("call", "method", "url", "body"),
+        [row[1:] for row in _UNTESTED_ROUTES],
+        ids=[row[0] for row in _UNTESTED_ROUTES],
+    )
+    def test_verb_path_query_and_body(
+        self, call: Callable[[OpenWAClient], object], method: str, url: str, body: object
+    ) -> None:
+        backend = MockBackend(
+            fallback=lambda _: httpx.Response(200, content=b"{}", headers={"content-type": "application/json"})
+        )
+        call(make_client(backend))
+        assert len(backend.calls) == 1
+        assert backend.last_call.method == method
+        assert backend.last_call.url == url
+        assert backend.last_call.body == body

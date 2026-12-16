@@ -5,6 +5,7 @@ import static com.rmyndharis.openwa.http.Http.encodeSegment;
 import com.rmyndharis.openwa.OpenWAClient;
 import com.rmyndharis.openwa.http.BinaryResponse;
 import com.rmyndharis.openwa.http.HttpMethod;
+import com.rmyndharis.openwa.model.AlbumResponse;
 import com.rmyndharis.openwa.model.BatchCancelResponse;
 import com.rmyndharis.openwa.model.BatchStatusResponse;
 import com.rmyndharis.openwa.model.BulkMessageResponse;
@@ -15,12 +16,14 @@ import com.rmyndharis.openwa.model.ForwardMessageRequest;
 import com.rmyndharis.openwa.model.ListMessagesQuery;
 import com.rmyndharis.openwa.model.MessageHistoryQuery;
 import com.rmyndharis.openwa.model.MessageListResponse;
+import com.rmyndharis.openwa.model.MessageReceiptsResponse;
 import com.rmyndharis.openwa.model.MessageResponse;
 import com.rmyndharis.openwa.model.PinMessageRequest;
 import com.rmyndharis.openwa.model.ReactMessageRequest;
 import com.rmyndharis.openwa.model.ReactionRecord;
 import com.rmyndharis.openwa.model.ReplyMessageRequest;
 import com.rmyndharis.openwa.model.ClickButtonRequest;
+import com.rmyndharis.openwa.model.SendAlbumRequest;
 import com.rmyndharis.openwa.model.SendBulkRequest;
 import com.rmyndharis.openwa.model.SendContactRequest;
 import com.rmyndharis.openwa.model.SendLocationRequest;
@@ -79,6 +82,26 @@ public final class MessagesResource {
 
     public MessageResponse sendImage(String sessionId, SendMediaRequest body, String idempotencyKey) {
         return sendMedia(sessionId, "send-image", body, idempotencyKey);
+    }
+
+    /**
+     * Send 2 to 30 photos as one album. Baileys only (whatsapp-web.js answers 501). On a 409 with code
+     * {@code ALBUM_PARTIALLY_SENT} the error's body lists the photos that went out: check the chat rather than
+     * sending the whole album again. An album takes as long as all its uploads, which can pass the default 30 s
+     * timeout: raise it for a long album, and pass an idempotency key so a retry cannot send it twice.
+     */
+    public AlbumResponse sendAlbum(String sessionId, SendAlbumRequest body) {
+        return sendAlbum(sessionId, body, null);
+    }
+
+    public AlbumResponse sendAlbum(String sessionId, SendAlbumRequest body, String idempotencyKey) {
+        return client.request(
+            HttpMethod.POST,
+            "/api/sessions/" + encodeSegment(sessionId) + "/messages/send-album",
+            null,
+            body,
+            AlbumResponse.class,
+            idempotencyKey);
     }
 
     /** Send a video (url or base64). */
@@ -201,12 +224,17 @@ public final class MessagesResource {
      * Sends a structured reply proto quoted to the prompt, not a native UI tap.
      */
     public MessageResponse clickButton(String sessionId, ClickButtonRequest body) {
+        return clickButton(sessionId, body, null);
+    }
+
+    public MessageResponse clickButton(String sessionId, ClickButtonRequest body, String idempotencyKey) {
         return client.request(
             HttpMethod.POST,
             "/api/sessions/" + encodeSegment(sessionId) + "/messages/click-button",
             null,
             body,
-            MessageResponse.class);
+            MessageResponse.class,
+            idempotencyKey);
     }
 
     /** Forward a message to another chat. */
@@ -300,7 +328,10 @@ public final class MessagesResource {
             SuccessResult.class);
     }
 
-    /** Get the message history for a chat (read live from WhatsApp). */
+    /**
+     * Get the message history for a chat (read live from WhatsApp). whatsapp-web.js only; Baileys
+     * answers {@code 501}.
+     */
     public List<ChatHistoryMessage> history(String sessionId, String chatId, MessageHistoryQuery query) {
         return client.requestList(
             HttpMethod.GET,
@@ -313,6 +344,7 @@ public final class MessagesResource {
     /**
      * Fetch a message's stored media bytes: the archived file when one exists, else the inline
      * copy on the message row (covers media sent by this account); 404 when neither holds bytes.
+     * The client timeout bounds the whole download.
      */
     public BinaryResponse media(String sessionId, String chatId, String messageId) {
         return client.requestBytes(
@@ -327,7 +359,7 @@ public final class MessagesResource {
             null);
     }
 
-    /** Get reactions for a specific message. */
+    /** Get reactions for a specific message. whatsapp-web.js only; Baileys answers {@code 501}. */
     public List<ReactionRecord> reactions(String sessionId, String chatId, String messageId) {
         return client.requestList(
             HttpMethod.GET,
@@ -341,6 +373,25 @@ public final class MessagesResource {
             null,
             null,
             ReactionRecord.class);
+    }
+
+    /**
+     * Get who received, read and played a message the account sent. whatsapp-web.js only; Baileys
+     * answers {@code 501}.
+     */
+    public MessageReceiptsResponse receipts(String sessionId, String chatId, String messageId) {
+        return client.request(
+            HttpMethod.GET,
+            "/api/sessions/"
+                + encodeSegment(sessionId)
+                + "/messages/"
+                + encodeSegment(chatId)
+                + "/"
+                + encodeSegment(messageId)
+                + "/receipts",
+            null,
+            null,
+            MessageReceiptsResponse.class);
     }
 
     /**

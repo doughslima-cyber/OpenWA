@@ -64,6 +64,17 @@ export interface MessageRow {
   mediaPath: string | null;
   mediaMimetype: string | null;
   /**
+   * The engine's chat, direction and author of a message a hook filed under others (nullable JSON; added after
+   * mediaMimetype, keep the import list in sync). Dropping it on import would judge such a row by the chat the hook
+   * chose again.
+   */
+  engineRef?: string | Record<string, unknown> | null;
+  /**
+   * The message id of the own-send echo's row an API send's row is still to be merged onto (nullable; added after
+   * engineRef, keep the import list in sync). Dropping it on import would leave the row in its thread twice for good.
+   */
+  echoOf?: string | null;
+  /**
    * Postgres-only STORED generated tsvector (FTS). Present in `SELECT *` rows read from a Postgres
    * source (and in backups made before it was stripped) but never a real payload column: export drops
    * it, and the import's explicit column list ignores it. Declared so both directions type-check.
@@ -85,6 +96,16 @@ export interface MessageBatchRow {
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+}
+
+export interface MessageBatchResultRow {
+  batchDbId: string;
+  itemIndex: number;
+  chatId: string;
+  status: string;
+  messageId: string | null;
+  error: string | null;
+  sentAt: string | null;
 }
 
 // templates + baileys_stored_messages both FK sessions ON DELETE CASCADE, so import's
@@ -109,10 +130,12 @@ export interface BaileysStoredMessageRow {
   createdAt: string;
 }
 
-// The persisted lid->phone resolution cache. Not a FK to sessions (provenance only), so the import's
+// The persisted lid->phone resolution cache. sessionId names the session whose negative may clear the
+// phone; it is not a FK to sessions, so the import's
 // `DELETE FROM sessions` never clears it — it must be exported + re-inserted explicitly or a
 // backup→restore into a fresh DB loses the whole cache (it self-heals via re-lookup, but lossily).
 export interface LidMappingRow {
+  isReported?: boolean | number;
   lid: string;
   phone: string | null;
   sessionId: string | null;
@@ -128,6 +151,11 @@ export interface ChatStateRow {
   pinned: boolean | number;
   // Absent from an archive taken before the column existed; null reads as its set fields observed.
   observed?: string | null;
+  // Epoch ms WhatsApp deleted the chat; absent from an archive taken before the column existed.
+  deletedAt?: number | null;
+  // Epoch ms of a deletion a message has since re-created the chat of; absent from an archive taken before the
+  // column existed.
+  deletionFloor?: number | null;
   updatedAt: string;
 }
 
@@ -203,6 +231,7 @@ export interface WebhookOutboxEventRow {
   attempts: number;
   lastAttemptAt: string | null;
   createdAt: string;
+  engineRef?: string | Record<string, unknown> | null;
 }
 
 export interface IntegrationDeliveryFailureRow {
@@ -283,11 +312,23 @@ export interface MetaCloudAccountRow {
   updatedAt: string;
 }
 
+/**
+ * A pair of chat ids the send-pacing cold-reachout rule reads as one contact. Like automation_rules it FKs sessions
+ * ON DELETE CASCADE, so a restore must carry it or every pairing is lost with the session wipe.
+ */
+export interface PacingChatSpellingRow {
+  sessionId: string;
+  written: string;
+  filed: string;
+  createdAt: string | Date;
+}
+
 export interface MigrationTables {
   sessions: SessionRow[];
   webhooks: WebhookRow[];
   messages: MessageRow[];
   messageBatches: MessageBatchRow[];
+  messageBatchResults: MessageBatchResultRow[];
   templates: TemplateRow[];
   baileysStoredMessages: BaileysStoredMessageRow[];
   lidMappings: LidMappingRow[];
@@ -301,6 +342,7 @@ export interface MigrationTables {
   statusUpdates: StatusUpdateRow[];
   automationRules: AutomationRuleRow[];
   metaCloudAccounts: MetaCloudAccountRow[];
+  pacingChatSpellings: PacingChatSpellingRow[];
 }
 
 export type TableCounts = { [K in keyof MigrationTables]: number };

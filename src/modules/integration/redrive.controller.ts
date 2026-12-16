@@ -1,6 +1,7 @@
 import { ConflictException, Controller, NotFoundException, Param, Post } from '@nestjs/common';
 import { ApiTags, ApiResponse } from '@nestjs/swagger';
-import { CurrentApiKey, RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, CurrentApiKey, RequireRole, RequireUnblockedKey } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { type ApiKey, ApiKeyRole } from '../auth/entities/api-key.entity';
 import { AuditAction } from '../audit/entities/audit-log.entity';
 import { AuditService } from '../audit/audit.service';
@@ -15,6 +16,7 @@ import { RedriveResultDto } from './dto/instance.dto';
 @ApiTags('integration')
 @Controller('integration/instances')
 @RequireRole(ApiKeyRole.ADMIN)
+@RequireUnblockedKey()
 export class RedriveController {
   constructor(
     private readonly redrive: RedriveService,
@@ -22,6 +24,7 @@ export class RedriveController {
     private readonly audit: AuditService,
   ) {}
 
+  @Capability(ApiKeyCapability.INTEGRATIONS_MANAGE)
   @Post(':pluginId/:instanceId/redrive')
   @ApiResponse({
     status: 201,
@@ -59,19 +62,27 @@ export class RedriveController {
         `instance ${instanceId} of plugin ${pluginId} is ${inst ? 'disabled' : 'deleted'}; its dead-lettered deliveries cannot be redriven`,
       );
     }
-    // Thread the authorized binding down as an explicit DLQ provenance filter. A scoped key is
-    // authorized against the instance's CURRENT sessionScope, but retained DLQ rows still carry the
-    // sessionId of whatever binding wrote them; without this filter a rebind sess-old -> sess-current
-    // lets a sess-current key replay historical sess-old rows. The filter is derived from the
-    // PERSISTED current instance (not the request body), and null means an unrestricted caller may
-    // drain every retained row — never undefined, which would silently fail open.
-    const sessionIdFilter = scoped ? inst.sessionScope : null;
-    const result = await this.redrive.redriveInstance(pluginId, instanceId, sessionIdFilter);
-    // A redrive can trigger real downstream sends, so every successful batch is audited with its
-    // outcome counts (no payload content — the DLQ rows themselves hold those).
-    void this.audit.logInfo(AuditAction.INTEGRATION_INSTANCE_REDRIVEN, {
-      metadata: { pluginId, instanceId, redriven: result.redriven, remaining: result.remaining },
-    });
+    // Thread the instance's CURRENT binding down as the DLQ provenance filter, for every key. Retained DLQ
+    // rows still carry the sessionId of whatever binding wrote them; without this filter a rebind
+    // sess-old -> sess-current lets a sess-current key replay historical sess-old rows, and lets an
+    // unrestricted key replay them too, although dispatch refuses a delivery of an earlier binding, so
+    // each would be retired here and dead-lettered again. The binding is read from the PERSISTED instance
+    // (not the request body).
+    // A redrive can trigger real downstream sends, so every batch is audited with its outcome counts (no payload
+    // content, the DLQ rows themselves hold those): one that fails part way with what went out before, and the error.
+    const progress = { redriven: 0 };
+    const result = await this.redrive
+      .redriveInstance(pluginId, instanceId, inst.sessionScope, progress)
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        this.record({ pluginId, instanceId, redriven: progress.redriven, error: message });
+        throw error;
+      });
+    this.record({ pluginId, instanceId, redriven: result.redriven, remaining: result.remaining });
     return result;
+  }
+
+  private record(metadata: Record<string, unknown>): void {
+    void this.audit.logInfo(AuditAction.INTEGRATION_INSTANCE_REDRIVEN, { metadata });
   }
 }

@@ -1,5 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { IsNotEmpty, IsString, Matches, MaxLength } from 'class-validator';
+import { ToStrictString } from '../../../common/utils/strict-boolean';
 
 export class LlmAccountDto {
   @ApiPropertyOptional({ description: 'E-mail of the connected ChatGPT account', nullable: true, type: String })
@@ -94,6 +95,7 @@ export class LlmModelDto {
 
 export class LlmSettingsDto {
   @ApiProperty({ description: 'Model slug, one of GET /llm/models', example: 'gpt-5.6-luna', maxLength: 80 })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(80)
@@ -101,6 +103,7 @@ export class LlmSettingsDto {
   model!: string;
 
   @ApiProperty({ description: "Reasoning effort, one of the model's efforts", example: 'low', maxLength: 40 })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(40)

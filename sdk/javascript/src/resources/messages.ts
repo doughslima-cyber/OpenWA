@@ -10,6 +10,7 @@ import { encodeSegment } from '../http.js';
 import type { BinaryResponse } from '../http.js';
 import type { OpenWAClient } from '../client.js';
 import type {
+  AlbumResponse,
   BatchCancelResponse,
   BatchStatusResponse,
   BulkMessageResponse,
@@ -21,6 +22,7 @@ import type {
   ListMessagesQuery,
   MessageHistoryQuery,
   MessageListResponse,
+  MessageReceiptsResponse,
   MessageResponse,
   PinMessageRequest,
   ReactionRecord,
@@ -29,6 +31,7 @@ import type {
   SendBulkRequest,
   SendContactRequest,
   SendLocationRequest,
+  SendAlbumRequest,
   SendAudioRequest,
   SendMediaRequest,
   StarMessageRequest,
@@ -64,6 +67,20 @@ export class MessagesResource {
   /** Send an image (url or base64). */
   sendImage(sessionId: string, body: SendMediaRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.sendMedia(sessionId, 'send-image', body, idempotencyKey);
+  }
+
+  /**
+   * Send 2 to 30 photos as one album. Baileys only (whatsapp-web.js answers 501). On a 409 with code
+   * `ALBUM_PARTIALLY_SENT` the error's `body` lists the photos that went out: check the chat rather than sending the
+   * whole album again. An album takes as long as all its uploads, which can pass the client's default 30 s
+   * `timeoutMs`: raise it for a long album, and pass an idempotency key so a retry cannot send it twice.
+   */
+  sendAlbum(sessionId: string, body: SendAlbumRequest, idempotencyKey?: string): Promise<AlbumResponse> {
+    return this.client.request<AlbumResponse>({
+      method: 'POST',
+      path: `/api/sessions/${encodeSegment(sessionId)}/messages/send-album`,
+      body,
+    }, idempotencyKey);
   }
 
   /** Send a video (url or base64). */
@@ -138,12 +155,12 @@ export class MessagesResource {
    * Click a button on a WhatsApp Business prompt. Baileys only (whatsapp-web.js returns 501).
    * Sends a structured reply proto quoted to the prompt, not a native UI tap.
    */
-  clickButton(sessionId: string, body: ClickButtonRequest): Promise<MessageResponse> {
+  clickButton(sessionId: string, body: ClickButtonRequest, idempotencyKey?: string): Promise<MessageResponse> {
     return this.client.request<MessageResponse>({
       method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/click-button`,
       body,
-    });
+    }, idempotencyKey);
   }
 
   /** Forward a message to another chat. */
@@ -182,7 +199,7 @@ export class MessagesResource {
     });
   }
 
-  /** Get the message history for a chat (read live from WhatsApp). */
+  /** Get the message history for a chat (read live from WhatsApp). **whatsapp-web.js only**: Baileys answers 501. */
   history(sessionId: string, chatId: string, query?: MessageHistoryQuery): Promise<ChatHistoryMessage[]> {
     return this.client.request<ChatHistoryMessage[]>({
       method: 'GET',
@@ -191,11 +208,22 @@ export class MessagesResource {
     });
   }
 
-  /** Get reactions for a specific message. */
+  /** Get reactions for a specific message. **whatsapp-web.js only**: Baileys answers 501. */
   reactions(sessionId: string, chatId: string, messageId: string): Promise<ReactionRecord[]> {
     return this.client.request<ReactionRecord[]>({
       method: 'GET',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/${encodeSegment(chatId)}/${encodeSegment(messageId)}/reactions`,
+    });
+  }
+
+  /**
+   * Get who received, read and played a message the account sent; `messageId` is the full serialized id.
+   * **whatsapp-web.js only**: Baileys answers 501.
+   */
+  receipts(sessionId: string, chatId: string, messageId: string): Promise<MessageReceiptsResponse> {
+    return this.client.request<MessageReceiptsResponse>({
+      method: 'GET',
+      path: `/api/sessions/${encodeSegment(sessionId)}/messages/${encodeSegment(chatId)}/${encodeSegment(messageId)}/receipts`,
     });
   }
 

@@ -3,13 +3,25 @@ import type { RefObject } from 'react';
 import type { Session } from '../services/api';
 import { useWebSocket } from './useWebSocket';
 import { nextReconnectState } from '../utils/reconnectState';
-import { createSessionFeedState, noteSessionFeedError, subscribeSessionFeed } from '../utils/sessionFeedSubscription';
+import {
+  createSessionFeedState,
+  noteSessionFeedError,
+  noteSessionFeedSubscribed,
+  resetSessionFeedSubscriptions,
+  subscribeSessionFeed,
+} from '../utils/sessionFeedSubscription';
 
 export interface SessionFeed {
   isConnected: boolean;
-  /** The socket is dead until the user retries: attempts exhausted, or the server closed it. */
+  /**
+   * The socket is dead until the user retries: attempts exhausted, or the server closed it. Also true for a key that
+   * blocks events:read, which is never given one.
+   */
   connectionFailed: boolean;
-  /** Drop the dead socket and dial a fresh one. What the page's retry button calls. */
+  /**
+   * Drop the dead socket and dial a fresh one. What the page's retry button calls. With no socket to dial (events:read
+   * blocked) it fires `onReconnect` instead, so the retry still reads the list again.
+   */
   reconnect: () => void;
 }
 
@@ -22,7 +34,9 @@ export interface UseSessionFeedArgs {
   /**
    * Fired once per RECONNECT, never on the first connect unless the feed failed before it: every push
    * that happened while the socket was down is gone, so the caller must re-read the list it holds in
-   * local state.
+   * local state. Also fired when a feed subscribe is joined only on a retry, which missed its pushes
+   * the same way, and on the retry of a feed withheld from the key (events:read blocked), which is
+   * pushed nothing at all.
    */
   onReconnect?: () => void;
 }
@@ -56,18 +70,21 @@ export function useSessionFeed({
     setFeedErrorFrame(frame);
   }, []);
 
-  // The events object must be referentially stable: useWebSocket re-registers its socket handler
-  // on every identity change, so an inline literal would tear down and re-attach per render.
+  const handleSubscribed = useCallback((event: { sessionId: string }) => {
+    noteSessionFeedSubscribed(feedStateRef.current, event.sessionId);
+  }, []);
+
   const wsEvents = useMemo(
     () => ({
       onQRCode,
       onSessionStatus,
       onSessionRestriction,
+      onSubscribed: handleSubscribed,
       onServerError: handleServerError,
     }),
-    [onQRCode, onSessionStatus, onSessionRestriction, handleServerError],
+    [onQRCode, onSessionStatus, onSessionRestriction, handleSubscribed, handleServerError],
   );
-  const { isConnected, connectionFailed, reconnect, subscribe } = useWebSocket(wsEvents);
+  const { isConnected, connectionFailed, reconnect, subscribe, rejoins } = useWebSocket(wsEvents);
 
   // Fold a server error frame into the feed state: a session-scoped key may not join the '*'
   // room — silently fall back to one subscription per listed session (the list endpoint is
@@ -99,7 +116,7 @@ export function useSessionFeed({
   // subscriptions, so the per-session dedup set must be forgotten or the join effect
   // above would skip every already-listed id and no feed frame would arrive again.
   useEffect(() => {
-    if (!isConnected) feedStateRef.current.subscribedIds.clear();
+    if (!isConnected) resetSessionFeedSubscriptions(feedStateRef.current);
   }, [isConnected]);
 
   // Re-subscribing is not enough: the pushes that fired during the gap are gone for good, and the
@@ -112,6 +129,7 @@ export function useSessionFeed({
   // cleared and does not fetch twice.
   const hadConnected = useRef(false);
   const wasDisconnected = useRef(false);
+  const rejoinsSeen = useRef(0);
   useEffect(() => {
     const decision = nextReconnectState({
       isConnected,
@@ -121,8 +139,10 @@ export function useSessionFeed({
     });
     hadConnected.current = decision.hadConnected;
     wasDisconnected.current = decision.wasDisconnected;
-    if (decision.invalidate) onReconnect?.();
-  }, [isConnected, connectionFailed, onReconnect]);
+    const rejoined = rejoins !== rejoinsSeen.current;
+    rejoinsSeen.current = rejoins;
+    if (decision.invalidate || rejoined) onReconnect?.();
+  }, [isConnected, connectionFailed, onReconnect, rejoins]);
 
   // In per-session mode, sessions loaded/created after the fallback still need their rooms.
   useEffect(() => {

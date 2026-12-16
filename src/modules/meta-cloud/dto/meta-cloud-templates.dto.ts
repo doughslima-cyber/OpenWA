@@ -1,5 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNotEmpty, IsOptional, IsString, MaxLength, ValidateBy, ValidationOptions } from 'class-validator';
+import { IsNotEmpty, IsOptional, IsString, Matches, MaxLength, ValidateBy, ValidationOptions } from 'class-validator';
+import { ToStrictString } from '../../../common/utils/strict-boolean';
+import { CHAT_JID_MESSAGE, CHAT_JID_PATTERN } from '../../message/dto/send-message.dto';
 
 /** One message template of the account's WABA, with Meta's `components` unchanged (OpenMsg, docs/32 F3 door 3). */
 export class MetaTemplateDto {
@@ -83,17 +85,21 @@ function IsTemplateParameters(options?: ValidationOptions): PropertyDecorator {
 /** `POST /api/sessions/:sessionId/meta/send-template` (F3 door 2). */
 export class SendMetaTemplateDto {
   @ApiProperty({ example: '5511988887777@c.us' })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
+  @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
   @ApiProperty({ example: 'order_shipped', maxLength: 512 })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(512)
   name!: string;
 
   @ApiProperty({ example: 'pt_BR', maxLength: 32 })
+  @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(32)

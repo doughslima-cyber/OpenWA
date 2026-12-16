@@ -47,6 +47,7 @@ describe('automation rules with AI instructions', () => {
       moduleRef,
       undefined,
       undefined,
+      undefined,
       aiReplies,
     );
   });

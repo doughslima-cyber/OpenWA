@@ -16,7 +16,7 @@ import { SkipThrottle } from '@nestjs/throttler';
 import { ApiOkResponse, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { createLogger } from '../../common/services/logger.service';
-import { safeEqualStr } from '../integration/ingress-signature';
+import { constantTimeEqual } from '../../common/security/constantTimeEqual';
 import { isMetaCloudEnabled } from '../../engine/session-engine';
 import { Public } from '../auth/decorators/auth.decorators';
 import { isValidMetaSignature } from './meta-cloud-webhook-signature';
@@ -25,6 +25,9 @@ import { MetaCloudWebhookRouter } from './meta-cloud-router.service';
 const DISABLED_404 = 'META_CLOUD_ENABLED is not `true`: Cloud API sessions are switched off';
 
 /** Express answers a repeated query parameter with an array; the first value wins. */
+/** Meta's `hub.challenge`: a short token of digits (letters, `_` and `-` allowed too). */
+const CHALLENGE = /^[A-Za-z0-9_-]{1,128}$/;
+
 function first(value: unknown): string {
   if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0] : '';
   return typeof value === 'string' ? value : '';
@@ -62,18 +65,23 @@ export class MetaCloudWebhookController {
   @ApiOkResponse({ description: '`hub.challenge`, as `text/plain`' })
   @ApiResponse({
     status: 403,
-    description: '`hub.mode` is not `subscribe`, the token differs, or META_WEBHOOK_VERIFY_TOKEN is unset',
+    description:
+      '`hub.mode` is not `subscribe`, the token differs, META_WEBHOOK_VERIFY_TOKEN is unset, or `hub.challenge` is not ' +
+      'a token of up to 128 letters, digits, `_` or `-`',
   })
   @ApiResponse({ status: 404, description: DISABLED_404 })
   verify(@Query() query: Record<string, unknown>, @Res() res: Response): void {
     this.assertEnabled();
     const expected = process.env.META_WEBHOOK_VERIFY_TOKEN ?? '';
     const token = first(query['hub.verify_token']);
-    if (first(query['hub.mode']) !== 'subscribe' || !expected || !safeEqualStr(token, expected)) {
+    if (first(query['hub.mode']) !== 'subscribe' || !expected || !constantTimeEqual(token, expected)) {
       throw new ForbiddenException('Webhook verification failed');
     }
-    // The challenge is Meta's string reflected back: text/plain, never the html Express would pick.
-    res.type('text/plain').status(200).send(first(query['hub.challenge']));
+    // The challenge is Meta's string reflected back, so only the short token Meta sends is echoed, and as
+    // text/plain, never the html Express would pick: markup in it is refused like a wrong token.
+    const challenge = first(query['hub.challenge']);
+    if (!CHALLENGE.test(challenge)) throw new ForbiddenException('Webhook verification failed');
+    res.type('text/plain').status(200).send(challenge);
   }
 
   @Post()

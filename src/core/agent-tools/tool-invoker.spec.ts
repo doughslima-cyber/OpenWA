@@ -34,7 +34,24 @@ describe('invokeTool', () => {
     expect(out).toEqual({ got: 5 });
   });
 
-  it('refuses a chat-restricted key (chat-scoped tool arguments are a later slice)', async () => {
+  it('hands the cancellation signal to the handler', async () => {
+    const handler = jest.fn().mockResolvedValue('ok');
+    const tool: ToolDescriptor = { ...readTool, handler };
+    const controller = new AbortController();
+    await invokeTool(
+      tool,
+      { n: 1 },
+      'rawkey',
+      auth() as unknown as AuthService,
+      undefined,
+      undefined,
+      undefined,
+      controller.signal,
+    );
+    expect(handler).toHaveBeenCalledWith({ n: 1 }, expect.objectContaining({ id: 'k1' }), undefined, controller.signal);
+  });
+
+  it('refuses a chat-restricted key on a tool that declares no chat scope', async () => {
     const a = auth({ allowedChats: ['123@g.us'] });
     await expect(invokeTool(readTool, { n: 1 }, 'rawkey', a as unknown as AuthService)).rejects.toBeInstanceOf(
       ForbiddenException,
@@ -205,6 +222,15 @@ describe('invokeTool', () => {
       await expect(invokeTool(readTool, { n: 1 }, undefined, auth() as unknown as AuthService)).rejects.toBeInstanceOf(
         UnauthorizedException,
       );
+    });
+
+    it('rejects a key with blocked capabilities and reports the auth failure', async () => {
+      const onAuthFailure = jest.fn();
+      const restrictedAuth = auth({ deniedPermissions: ['messages:send'] });
+      await expect(
+        invokeTool(readTool, { n: 1 }, 'rawkey', restrictedAuth as unknown as AuthService, undefined, onAuthFailure),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(onAuthFailure).toHaveBeenCalledTimes(1);
     });
   });
 });

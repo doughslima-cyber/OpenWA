@@ -6,6 +6,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { ConfigService } from '@nestjs/config';
+import { ModuleRef } from '@nestjs/core';
+import { LoggerService } from '../../common/services/logger.service';
+import { HookManager } from '../hooks';
+import { PluginLoaderService } from './plugin-loader.service';
 import { PluginStorageService } from './plugin-storage.service';
 import { PluginStatus, PluginType } from './plugin.interfaces';
 
@@ -25,6 +29,7 @@ describe('PluginStorageService sandboxed per-plugin storage containment', () => 
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
@@ -34,6 +39,15 @@ describe('PluginStorageService sandboxed per-plugin storage containment', () => 
       expect(fs.statSync(p).mode & 0o777).toBe(expected);
     }
   };
+
+  // A temp name built by appending to the key's file name ran past the 255-byte name limit first, so a key near the
+  // limit failed, and one a little shorter started failing once the process-wide write counter grew a digit.
+  it('writes and rewrites a key whose file name is at the 255-byte limit', async () => {
+    const key = 'k'.repeat(184); // key- + 246 base64url characters + .json
+    await storage.set(key, { v: 1 });
+    await storage.set(key, { v: 2 });
+    expect(await storage.get(key)).toEqual({ v: 2 });
+  });
 
   it('round-trips a normal key', async () => {
     await storage.set('state', { a: 1 });
@@ -53,13 +67,14 @@ describe('PluginStorageService sandboxed per-plugin storage containment', () => 
 
   it('is atomic: a write that fails mid-way leaves the previous file intact (no partial overwrite)', async () => {
     await storage.set('state', { good: true });
-    // Simulate a crash after the temp file is written but before the rename — the target must keep its
-    // old value, never a truncated/partial one. (A bare writeFileSync would corrupt it here.)
-    const spy = jest.spyOn(fs, 'renameSync').mockImplementationOnce(() => {
-      throw new Error('simulated crash before rename');
-    });
-    await expect(storage.set('state', { bad: true })).rejects.toThrow();
-    spy.mockRestore();
+    // Simulate a crash after the temp file is written but before the rename; the target must keep its
+    // old value, never a truncated/partial one.
+    const spy = jest.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('simulated crash before rename'));
+    try {
+      await expect(storage.set('state', { bad: true })).rejects.toThrow();
+    } finally {
+      spy.mockRestore();
+    }
     expect(await storage.get('state')).toEqual({ good: true });
     // And no temp file is left behind.
     const tmps: string[] = [];
@@ -105,6 +120,27 @@ describe('PluginStorageService sandboxed per-plugin storage containment', () => 
     expect(jsonFiles).toHaveLength(2);
   });
 
+  it("does not let a key spelled like another key's encoded filename read or delete that key", async () => {
+    // 'foo' is stored as key-Zm9v.json. The literal key 'key-Zm9v' has its own encoded file; its legacy
+    // fallback (<key>.json) is that same path, which belongs to 'foo'.
+    await storage.set('foo', { kept: true });
+
+    expect(await storage.get('key-Zm9v')).toBeNull();
+    await storage.delete('key-Zm9v');
+
+    expect(await storage.get('foo')).toEqual({ kept: true });
+    expect(await storage.list()).toEqual(['foo']);
+  });
+
+  it('does not list a canonical encoded filename whose key get and set would refuse', async () => {
+    const pluginDataDir = path.join(dataDir, 'plugins', pluginId);
+    await storage.set('real', { ok: true });
+    const encoded = (key: string): string => `key-${Buffer.from(key).toString('base64url')}.json`;
+    for (const key of ['', '../escape']) fs.writeFileSync(path.join(pluginDataDir, encoded(key)), '{}');
+
+    expect(await storage.list()).toEqual(['real']);
+  });
+
   it('deletes a legacy plain-key file', async () => {
     const pluginDataDir = path.join(dataDir, 'plugins', pluginId);
     fs.writeFileSync(path.join(pluginDataDir, 'legacy.json'), JSON.stringify({ old: true }));
@@ -129,6 +165,87 @@ describe('PluginStorageService sandboxed per-plugin storage containment', () => 
 
     expect(JSON.parse(fs.readFileSync(manifestPath, 'utf8'))).toEqual({ id: pluginId });
     expect(JSON.parse(fs.readFileSync(packagePath, 'utf8'))).toEqual({ name: pluginId });
+  });
+
+  // The legacy file is the key plus ".json" resolved as a path, so the guard asks whether that path names the package
+  // file itself and not how the key is spelled. "./manifest" always does. A case-insensitive filesystem also reaches it
+  // as "Manifest", and APFS as a spelling with a long s (U+017F) or, for package.json, a Kelvin sign (U+212A); on a
+  // case-sensitive one those are files of their own, and legacy keys that read and delete as before. The test asks the
+  // filesystem which it is, so each run covers the branch its filesystem takes.
+  it.each([
+    ['manifest', './manifest'],
+    ['manifest', './/manifest'],
+    ['manifest', 'Manifest'],
+    ['manifest', 'MANIFEST'],
+    ['manifest', 'manife\u017Ft'],
+    ['package', './package'],
+    ['package', './/package'],
+    ['package', 'Package'],
+    ['package', 'pac\u212Aage'],
+  ])('keeps %s.json out of reach of the key %p where the key names that file', async (name, key) => {
+    const pluginDataDir = path.join(dataDir, 'plugins', pluginId);
+    const own = path.join(pluginDataDir, `${name}.json`);
+    fs.writeFileSync(own, JSON.stringify({ code: name }));
+    const target = path.join(pluginDataDir, `${key}.json`);
+    const sameName = fs.existsSync(target) && fs.statSync(target).ino === fs.statSync(own).ino;
+
+    if (sameName) {
+      // The key reaches the package file: it is never a legacy key.
+      expect(await storage.get(key)).toBeNull();
+      await storage.delete(key);
+      expect(JSON.parse(fs.readFileSync(own, 'utf8'))).toEqual({ code: name });
+      // It is still an ordinary storage key: it stores and reads back through its encoded file.
+      await storage.set(key, { state: true });
+      expect(await storage.get(key)).toEqual({ state: true });
+      expect(JSON.parse(fs.readFileSync(own, 'utf8'))).toEqual({ code: name });
+    } else {
+      // A file of its own: a legacy key, read and deleted as before, and the package file is not touched.
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, JSON.stringify({ old: key }));
+      expect(await storage.get(key)).toEqual({ old: key });
+      await storage.delete(key);
+      expect(fs.existsSync(target)).toBe(false);
+      expect(JSON.parse(fs.readFileSync(own, 'utf8'))).toEqual({ code: name });
+    }
+  });
+
+  // A filesystem may report no file id (a zero, as some network and FUSE mounts do), which leaves nothing to compare:
+  // the keys that name the package files exactly are still never legacy keys.
+  it('keeps manifest.json and package.json out of reach of their exact names on a filesystem that reports no file id', async () => {
+    const pluginDataDir = path.join(dataDir, 'plugins', pluginId);
+    const own = {
+      manifest: path.join(pluginDataDir, 'manifest.json'),
+      package: path.join(pluginDataDir, 'package.json'),
+    };
+    fs.writeFileSync(own.manifest, JSON.stringify({ id: pluginId }));
+    fs.writeFileSync(own.package, JSON.stringify({ name: pluginId }));
+    const real = fs.promises.stat.bind(fs.promises);
+    const spy = jest.spyOn(fs.promises, 'stat').mockImplementation(async (target, options) => {
+      const stat = (await real(target, options)) as unknown as fs.BigIntStats;
+      return options && 'bigint' in options && options.bigint ? Object.assign(stat, { ino: 0n }) : stat;
+    });
+
+    try {
+      for (const key of ['manifest', 'package', './manifest', './/package']) {
+        expect(await storage.get(key)).toBeNull();
+        await storage.delete(key);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(JSON.parse(fs.readFileSync(own.manifest, 'utf8'))).toEqual({ id: pluginId });
+    expect(JSON.parse(fs.readFileSync(own.package, 'utf8'))).toEqual({ name: pluginId });
+  });
+
+  it('still reads and deletes a legacy key that only resembles a package file', async () => {
+    const pluginDataDir = path.join(dataDir, 'plugins', pluginId);
+    for (const key of ['manifests', 'manifest-old', 'package-lock']) {
+      fs.writeFileSync(path.join(pluginDataDir, `${key}.json`), JSON.stringify({ old: key }));
+      expect(await storage.get(key)).toEqual({ old: key });
+      await storage.delete(key);
+      expect(fs.existsSync(path.join(pluginDataDir, `${key}.json`))).toBe(false);
+    }
   });
 
   it('lists no package file as a key when storage shares the package directory', async () => {
@@ -197,6 +314,7 @@ describe('PluginStorageService.deletePluginData (uninstall storage cleanup)', ()
   });
 
   afterEach(() => {
+    jest.restoreAllMocks();
     fs.rmSync(dataDir, { recursive: true, force: true });
   });
 
@@ -204,24 +322,38 @@ describe('PluginStorageService.deletePluginData (uninstall storage cleanup)', ()
     await service.createPluginStorage('gone-plg').set('token', { secret: 'abc' });
     await service.createPluginStorage('keep-plg').set('token', { secret: 'xyz' });
 
-    service.deletePluginData('gone-plg');
+    await service.deletePluginData('gone-plg');
 
     expect(fs.existsSync(path.join(dataDir, 'plugins', 'gone-plg'))).toBe(false);
     expect(fs.existsSync(path.join(dataDir, 'plugins', 'keep-plg'))).toBe(true);
     expect(await service.createPluginStorage('keep-plg').get('token')).toEqual({ secret: 'xyz' });
   });
 
-  it('is a no-op for a plugin with no storage dir', () => {
-    expect(() => service.deletePluginData('never-stored')).not.toThrow();
+  it('is a no-op for a plugin with no storage dir', async () => {
+    await expect(service.deletePluginData('never-stored')).resolves.toBeUndefined();
   });
 
-  it('refuses a traversal id that resolves outside the storage root', () => {
-    // A real directory the escaping id would resolve to — it must survive the call.
+  it('throws when the storage dir cannot be removed, so the caller does not report it gone', async () => {
+    await service.createPluginStorage('stuck-plg').set('token', { secret: 'abc' });
+    const rm = jest
+      .spyOn(fs.promises, 'rm')
+      .mockRejectedValueOnce(Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' }));
+
+    try {
+      await expect(service.deletePluginData('stuck-plg')).rejects.toThrow('EBUSY');
+    } finally {
+      rm.mockRestore();
+    }
+    expect(fs.existsSync(path.join(dataDir, 'plugins', 'stuck-plg'))).toBe(true);
+  });
+
+  it('refuses a traversal id that resolves outside the storage root', async () => {
+    // A real directory the escaping id would resolve to; it must survive the call.
     const outside = path.join(dataDir, 'not-plugin-storage');
     fs.mkdirSync(outside, { recursive: true });
     fs.writeFileSync(path.join(outside, 'keep.txt'), 'keep');
 
-    service.deletePluginData('../not-plugin-storage');
+    await service.deletePluginData('../not-plugin-storage');
 
     expect(fs.existsSync(path.join(outside, 'keep.txt'))).toBe(true);
   });
@@ -283,6 +415,99 @@ describe('PluginStorageService per-plugin storage quota', () => {
       /storage quota exceeded.*max 52428800\)/,
     );
   });
+
+  describe('running total', () => {
+    const pluginDir = (id = 'quota-plugin'): string => path.join(dataDir, 'plugins', id);
+
+    it('reads the directory once, not on every write', async () => {
+      const storage = makeStorage(10 * 1024 * 1024);
+      const readdir = jest.spyOn(fs.promises, 'readdir');
+      try {
+        for (let i = 0; i < 50; i++) await storage.set(`key-${i}`, 'x'.repeat(100));
+        expect(readdir.mock.calls.filter(([dir]) => String(dir) === pluginDir())).toHaveLength(1);
+      } finally {
+        readdir.mockRestore();
+      }
+    });
+
+    it('frees a deleted key and counts a replaced key at its new size', async () => {
+      const storage = makeStorage(1024);
+      await storage.set('a', 'x'.repeat(500)); // 502 bytes
+      await storage.set('b', 'y'.repeat(400)); // 402 bytes
+      await expect(storage.set('c', 'z'.repeat(300))).rejects.toThrow(/storage quota exceeded/);
+
+      await storage.delete('a');
+      await expect(storage.set('c', 'z'.repeat(300))).resolves.toBeUndefined(); // 402 + 302
+
+      await storage.set('b', 'y'.repeat(10)); // 402 -> 12 bytes
+      await expect(storage.set('d', 'w'.repeat(600))).resolves.toBeUndefined(); // 302 + 12 + 602
+      await expect(storage.set('e', 'v'.repeat(300))).rejects.toThrow(/storage quota exceeded/);
+    });
+
+    it('recounts from the directory before refusing, so files removed behind its back do not block writes', async () => {
+      const storage = makeStorage(1024);
+      await storage.set('a', 'x'.repeat(900)); // 902 bytes
+
+      for (const file of fs.readdirSync(pluginDir())) fs.unlinkSync(path.join(pluginDir(), file));
+
+      await expect(storage.set('b', 'y'.repeat(900))).resolves.toBeUndefined();
+      // The recount did not forget the new key: a third write that cannot fit is still refused.
+      await expect(storage.set('c', 'z'.repeat(300))).rejects.toThrow(/storage quota exceeded/);
+    });
+
+    it('starts again from zero once the plugin data is deleted', async () => {
+      const configService = {
+        get: (k: string) => (k === 'dataDir' ? dataDir : k === 'plugins.storageMaxBytes' ? 1024 : undefined),
+      } as unknown as ConfigService;
+      const service = new PluginStorageService(configService);
+      const first = service.createPluginStorage('reinstalled');
+      await first.set('state', 'x'.repeat(900));
+
+      await service.deletePluginData('reinstalled');
+      const second = service.createPluginStorage('reinstalled');
+
+      await expect(second.set('state', 'y'.repeat(900))).resolves.toBeUndefined();
+    });
+
+    // The recount before a refusal puts a stale total right, so a write that ends up accepted cannot tell
+    // one from a correct total. What a stale total costs is an extra directory read.
+    it('takes a deleted key out of the total, so a write that then fits does not read the directory', async () => {
+      const storage = makeStorage(1024);
+      await storage.set('a', 'x'.repeat(500)); // 502 bytes
+      await storage.set('b', 'y'.repeat(400)); // 402 bytes
+      await storage.delete('a');
+
+      const readdir = jest.spyOn(fs.promises, 'readdir');
+      try {
+        // 402 + 302 fits the quota only once the 502 bytes of 'a' are out of the total.
+        await storage.set('c', 'z'.repeat(300));
+        expect(readdir.mock.calls.filter(([dir]) => String(dir) === pluginDir())).toHaveLength(0);
+      } finally {
+        readdir.mockRestore();
+      }
+    });
+
+    it('seeds the total again, once, after the plugin data is deleted', async () => {
+      const configService = {
+        get: (k: string) => (k === 'dataDir' ? dataDir : k === 'plugins.storageMaxBytes' ? 1024 : undefined),
+      } as unknown as ConfigService;
+      const service = new PluginStorageService(configService);
+      await service.createPluginStorage('reinstalled').set('state', 'x'.repeat(100));
+
+      await service.deletePluginData('reinstalled');
+      const second = service.createPluginStorage('reinstalled');
+
+      const readdir = jest.spyOn(fs.promises, 'readdir');
+      try {
+        // Small writes, so a total carried over from before the delete would still look right.
+        await second.set('a', 'y'.repeat(100));
+        await second.set('b', 'z'.repeat(100));
+        expect(readdir.mock.calls.filter(([dir]) => String(dir) === pluginDir('reinstalled'))).toHaveLength(1);
+      } finally {
+        readdir.mockRestore();
+      }
+    });
+  });
 });
 
 describe('PluginStorageService unreadable registry', () => {
@@ -323,5 +548,532 @@ describe('PluginStorageService unreadable registry', () => {
     const aside = fs.readdirSync(path.join(dataDir, 'plugins')).filter(f => f.startsWith('registry.json.corrupt-'));
     expect(aside).toHaveLength(1);
     expect(fs.readFileSync(path.join(dataDir, 'plugins', aside[0]), 'utf-8')).toBe(content);
+  });
+
+  it('rejects undefined values cleanly instead of throwing a TypeError in Buffer.byteLength', async () => {
+    const svc = new PluginStorageService(configService);
+    const kv = svc.createPluginStorage('p-undef');
+    await expect(kv.set('bad', undefined)).rejects.toThrow('Plugin storage value is not JSON-serializable');
+  });
+});
+
+describe('PluginStorageService async concurrency, serialization, and flush', () => {
+  let dataDir: string;
+
+  beforeEach(() => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-pluginasync-'));
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const makeService = (maxBytes?: number): PluginStorageService =>
+    new PluginStorageService({
+      get: (k: string) => (k === 'dataDir' ? dataDir : k === 'plugins.storageMaxBytes' ? maxBytes : undefined),
+    } as unknown as ConfigService);
+
+  it('prevents concurrent set() calls from bypassing maxPluginStorageBytes or drifting storageUsage', async () => {
+    const service = makeService(1024);
+    const pluginId = 'quota-race';
+    const storage = service.createPluginStorage(pluginId);
+    const realRename = fs.promises.rename.bind(fs.promises);
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementation(async (oldPath, newPath) => {
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return realRename(oldPath, newPath);
+    });
+
+    try {
+      const results = await Promise.allSettled([
+        storage.set('k1', 'a'.repeat(400)),
+        storage.set('k2', 'b'.repeat(400)),
+        storage.set('k3', 'c'.repeat(400)),
+        storage.set('k4', 'd'.repeat(400)),
+        storage.set('k5', 'e'.repeat(400)),
+      ]);
+
+      const fulfilled = results.filter(r => r.status === 'fulfilled');
+      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(2);
+      expect(rejected).toHaveLength(3);
+      for (const failure of rejected) {
+        expect(String(failure.reason)).toMatch(/storage quota exceeded/);
+      }
+    } finally {
+      renameSpy.mockRestore();
+    }
+
+    const pluginDir = path.join(dataDir, 'plugins', pluginId);
+    const diskBytes = fs
+      .readdirSync(pluginDir)
+      .filter(f => f.startsWith('key-') && f.endsWith('.json'))
+      .reduce((sum, f) => sum + fs.statSync(path.join(pluginDir, f)).size, 0);
+    expect(diskBytes).toBe(804);
+
+    // Running total stayed exact: a write that fits needs no directory recount, and one over quota fails.
+    const readdirSpy = jest.spyOn(fs.promises, 'readdir');
+    try {
+      await expect(storage.set('small', 's'.repeat(150))).resolves.toBeUndefined(); // 804 + 152 = 956
+      expect(readdirSpy.mock.calls.filter(([dir]) => String(dir) === pluginDir)).toHaveLength(0);
+      await expect(storage.set('overflow', 'o'.repeat(100))).rejects.toThrow(/storage quota exceeded/);
+    } finally {
+      readdirSpy.mockRestore();
+    }
+  });
+
+  it('serializes concurrent set() and delete() on the same key deterministically', async () => {
+    const service = makeService(1024);
+    const pluginId = 'set-delete-race';
+    const storage = service.createPluginStorage(pluginId);
+
+    // Case 1: set() in flight followed by delete() must leave the key deleted.
+    let releaseRename!: () => void;
+    let renameEntered!: () => void;
+    const renameReady = new Promise<void>(resolve => (renameEntered = resolve));
+    const renameGate = new Promise<void>(resolve => (releaseRename = resolve));
+    const realRename = fs.promises.rename.bind(fs.promises);
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (oldPath, newPath) => {
+      renameEntered();
+      await renameGate;
+      return realRename(oldPath, newPath);
+    });
+
+    const pSet1 = storage.set('shared', { version: 1 });
+    await renameReady;
+    const pDel1 = storage.delete('shared');
+    releaseRename();
+    await Promise.all([pSet1, pDel1]);
+    renameSpy.mockRestore();
+
+    expect(await storage.get('shared')).toBeNull();
+    expect(await storage.list()).toEqual([]);
+
+    // Case 2: delete() in flight followed by set() must preserve the new value.
+    await storage.set('shared', { version: 2 });
+    let releaseUnlink!: () => void;
+    let unlinkEntered!: () => void;
+    const unlinkReady = new Promise<void>(resolve => (unlinkEntered = resolve));
+    const unlinkGate = new Promise<void>(resolve => (releaseUnlink = resolve));
+    const realUnlink = fs.promises.unlink.bind(fs.promises);
+    const unlinkSpy = jest.spyOn(fs.promises, 'unlink').mockImplementationOnce(async target => {
+      unlinkEntered();
+      await unlinkGate;
+      return realUnlink(target);
+    });
+
+    const pDel2 = storage.delete('shared');
+    await unlinkReady;
+    const pSet2 = storage.set('shared', { version: 3 });
+    releaseUnlink();
+    await Promise.all([pDel2, pSet2]);
+    unlinkSpy.mockRestore();
+
+    expect(await storage.get('shared')).toEqual({ version: 3 });
+  });
+
+  it('flushPluginStorage waits for in-flight and chained async writes before resolving', async () => {
+    const service = makeService();
+    const pluginId = 'flush-plg';
+    const storage = service.createPluginStorage(pluginId);
+
+    let releaseRename!: () => void;
+    let renameEntered!: () => void;
+    const renameReady = new Promise<void>(resolve => (renameEntered = resolve));
+    const renameGate = new Promise<void>(resolve => (releaseRename = resolve));
+    const realRename = fs.promises.rename.bind(fs.promises);
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (oldPath, newPath) => {
+      renameEntered();
+      await renameGate;
+      return realRename(oldPath, newPath);
+    });
+
+    const write1 = storage.set('first', { ok: 1 });
+    await renameReady;
+
+    let flushed = false;
+    const flushPromise = service.flushPluginStorage(pluginId).then(() => {
+      flushed = true;
+    });
+    // Queue a second write while flush is already waiting on the first.
+    const write2 = storage.set('second', { ok: 2 });
+
+    await new Promise(resolve => setImmediate(resolve));
+    expect(flushed).toBe(false);
+
+    releaseRename();
+    await Promise.all([flushPromise, write1, write2]);
+    renameSpy.mockRestore();
+
+    expect(flushed).toBe(true);
+    expect(await storage.get('first')).toEqual({ ok: 1 });
+    expect(await storage.get('second')).toEqual({ ok: 2 });
+    const files = fs.readdirSync(path.join(dataDir, 'plugins', pluginId));
+    expect(files.filter(f => f.includes('.tmp'))).toEqual([]);
+    const queues = (service as unknown as { storageQueues: Map<string, Promise<void>> }).storageQueues;
+    expect(queues.size).toBe(0);
+  });
+
+  it('deletePluginData waits for in-flight writes before removing storage files', async () => {
+    const service = makeService();
+    const pluginId = 'delete-waits-plg';
+    const storage = service.createPluginStorage(pluginId);
+
+    const events: string[] = [];
+    let releaseRename!: () => void;
+    let renameEntered!: () => void;
+    const renameReady = new Promise<void>(resolve => (renameEntered = resolve));
+    const renameGate = new Promise<void>(resolve => (releaseRename = resolve));
+    const realRename = fs.promises.rename.bind(fs.promises);
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (oldPath, newPath) => {
+      renameEntered();
+      await renameGate;
+      await realRename(oldPath, newPath);
+      events.push('rename_done');
+    });
+    const realRm = fs.promises.rm.bind(fs.promises);
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockImplementation(async (target, opts) => {
+      events.push('rm_start');
+      return realRm(target, opts);
+    });
+
+    const writePromise = storage.set('token', { secret: 'pending' });
+    await renameReady;
+
+    const deletePromise = service.deletePluginData(pluginId);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(rmSpy).not.toHaveBeenCalled();
+
+    releaseRename();
+    await Promise.all([writePromise, deletePromise]);
+    renameSpy.mockRestore();
+    rmSpy.mockRestore();
+
+    expect(events).toEqual(['rename_done', 'rm_start']);
+    expect(fs.existsSync(path.join(dataDir, 'plugins', pluginId))).toBe(false);
+  });
+
+  it('cleans up per-plugin queue state on idle even after a rejected write', async () => {
+    const service = makeService(64);
+    const pluginId = 'cleanup-plg';
+    const storage = service.createPluginStorage(pluginId);
+
+    await expect(storage.set('too-big', 'x'.repeat(200))).rejects.toThrow(/storage quota exceeded/);
+    await new Promise(resolve => setImmediate(resolve));
+
+    const queues = (service as unknown as { storageQueues: Map<string, Promise<void>> }).storageQueues;
+    expect(queues.size).toBe(0);
+
+    await expect(storage.set('fits', 'ok')).resolves.toBeUndefined();
+    expect(await storage.get('fits')).toBe('ok');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(queues.size).toBe(0);
+  });
+
+  it('ignores temp files in list() and handles concurrent ENOENT cleanly on get()', async () => {
+    const service = makeService();
+    const pluginId = 'concurrent-read';
+    const storage = service.createPluginStorage(pluginId);
+    const pluginDir = path.join(dataDir, 'plugins', pluginId);
+
+    await storage.set('live', { v: 1 });
+    fs.writeFileSync(path.join(pluginDir, '.deadbeef.123.tmp'), 'partial');
+    fs.writeFileSync(path.join(pluginDir, 'key-abc.json.tmp.123'), 'partial');
+
+    expect(await storage.list()).toEqual(['live']);
+
+    const enoent = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    const readSpy = jest.spyOn(fs.promises, 'readFile').mockRejectedValueOnce(enoent);
+    try {
+      expect(await storage.get('live')).toBeNull();
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+
+  it('handles ENOENT per entry in scanStorageBytes when a file vanishes between readdir and stat', async () => {
+    const service = makeService(1024);
+    const pluginId = 'vanish-scan';
+    const storage = service.createPluginStorage(pluginId);
+    const pluginDir = path.join(dataDir, 'plugins', pluginId);
+    const ghostFile = `key-${Buffer.from('ghost').toString('base64url')}.json`;
+
+    const realReaddir = fs.promises.readdir.bind(fs.promises);
+    const readdirSpy = jest.spyOn(fs.promises, 'readdir').mockImplementationOnce((async (
+      target: fs.PathLike,
+      options?: unknown,
+    ) => {
+      const entries = await realReaddir(target, options as never);
+      if (String(target) === pluginDir) {
+        return [...entries, ghostFile];
+      }
+      return entries;
+    }) as typeof fs.promises.readdir);
+
+    try {
+      await expect(storage.set('real', { ok: true })).resolves.toBeUndefined();
+      expect(await storage.get('real')).toEqual({ ok: true });
+    } finally {
+      readdirSpy.mockRestore();
+    }
+  });
+
+  it('PluginLoaderService.disablePlugin awaits flushPluginStorage before resolving', async () => {
+    const config = {
+      get: (k: string) => (k === 'dataDir' ? dataDir : k === 'plugins.dir' ? path.join(dataDir, 'plugins') : undefined),
+    } as unknown as ConfigService;
+    const service = new PluginStorageService(config);
+    const loader = new PluginLoaderService(config, new HookManager(), service, {} as unknown as ModuleRef);
+
+    let releaseRename!: () => void;
+    let renameEntered!: () => void;
+    const renameReady = new Promise<void>(resolve => (renameEntered = resolve));
+    const renameGate = new Promise<void>(resolve => (releaseRename = resolve));
+    const realRename = fs.promises.rename.bind(fs.promises);
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (oldPath, newPath) => {
+      renameEntered();
+      await renameGate;
+      return realRename(oldPath, newPath);
+    });
+
+    let disableWrite: Promise<void> | undefined;
+    loader.registerBuiltInPlugin(
+      {
+        id: 'flush-on-disable',
+        name: 'Flush On Disable',
+        version: '1.0.0',
+        type: PluginType.EXTENSION,
+        main: 'index.js',
+        permissions: ['storage:use'],
+      },
+      {
+        onDisable: ctx => {
+          // Deliberately kick off a storage write without awaiting it in onDisable.
+          disableWrite = ctx.storage.set('disabled-state', { clean: true });
+          return Promise.resolve();
+        },
+      },
+    );
+    await loader.enablePlugin('flush-on-disable');
+
+    let disabled = false;
+    const disablePromise = loader.disablePlugin('flush-on-disable').then(() => {
+      disabled = true;
+    });
+    await renameReady;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(disabled).toBe(false);
+
+    releaseRename();
+    await disablePromise;
+    await disableWrite;
+    renameSpy.mockRestore();
+
+    expect(disabled).toBe(true);
+    expect(await service.createPluginStorage('flush-on-disable').get('disabled-state')).toEqual({ clean: true });
+  });
+
+  it('PluginLoaderService.unloadPlugin awaits flushPluginStorage before resolving', async () => {
+    const config = {
+      get: (k: string) => (k === 'dataDir' ? dataDir : k === 'plugins.dir' ? path.join(dataDir, 'plugins') : undefined),
+    } as unknown as ConfigService;
+    const service = new PluginStorageService(config);
+    const loader = new PluginLoaderService(config, new HookManager(), service, {} as unknown as ModuleRef);
+
+    let releaseRename!: () => void;
+    let renameEntered!: () => void;
+    const renameReady = new Promise<void>(resolve => (renameEntered = resolve));
+    const renameGate = new Promise<void>(resolve => (releaseRename = resolve));
+    const realRename = fs.promises.rename.bind(fs.promises);
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (oldPath, newPath) => {
+      renameEntered();
+      await renameGate;
+      return realRename(oldPath, newPath);
+    });
+
+    let unloadWrite: Promise<void> | undefined;
+    loader.registerBuiltInPlugin(
+      {
+        id: 'flush-on-unload',
+        name: 'Flush On Unload',
+        version: '1.0.0',
+        type: PluginType.EXTENSION,
+        main: 'index.js',
+        permissions: ['storage:use'],
+      },
+      {
+        onUnload: ctx => {
+          // Deliberately kick off a storage write without awaiting it in onUnload.
+          unloadWrite = ctx.storage.set('final', { saved: true });
+          return Promise.resolve();
+        },
+      },
+    );
+
+    let unloaded = false;
+    const unloadPromise = loader.unloadPlugin('flush-on-unload').then(() => {
+      unloaded = true;
+    });
+    await renameReady;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(unloaded).toBe(false);
+
+    releaseRename();
+    await unloadPromise;
+    await unloadWrite;
+    renameSpy.mockRestore();
+
+    expect(unloaded).toBe(true);
+    expect(await service.createPluginStorage('flush-on-unload').get('final')).toEqual({ saved: true });
+  });
+});
+
+describe('PluginStorageService filesystem symlink containment', () => {
+  let dataDir: string;
+  let service: PluginStorageService;
+
+  beforeEach(() => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-plg-symlink-'));
+    const config = {
+      get: (k: string) => (k === 'dataDir' ? dataDir : undefined),
+    } as unknown as ConfigService;
+    service = new PluginStorageService(config);
+    service.setPluginEntry({
+      id: 'escape-test',
+      type: PluginType.EXTENSION,
+      name: 'Escape Test',
+      version: '1.0.0',
+      status: PluginStatus.INSTALLED,
+      config: { secret: 'do-not-leak' },
+      builtIn: false,
+      installedAt: new Date(),
+      updatedAt: new Date(),
+    });
+  });
+
+  afterEach(() => {
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('refuses a symlinked pluginDataDir root before chmodSync', () => {
+    const outsideDir = path.join(dataDir, 'outside-target');
+    fs.mkdirSync(outsideDir, { mode: 0o755 });
+    const symlinkRoot = path.join(dataDir, 'plugins', 'symlinked-plugin');
+    fs.symlinkSync(outsideDir, symlinkRoot);
+
+    expect(() => service.createPluginStorage('symlinked-plugin')).toThrow(/symlink/i);
+    // Outside target permissions must stay untouched.
+    expect(fs.statSync(outsideDir).mode & 0o777).toBe(0o755);
+  });
+
+  it('rejects symlinks planted inside pluginDataDir pointing to ../registry.json on get, set, delete, and list', async () => {
+    const storage = service.createPluginStorage('escape-test');
+    const pluginDataDir = path.join(dataDir, 'plugins', 'escape-test');
+    const registryFile = path.join(dataDir, 'plugins', 'registry.json');
+    expect(fs.existsSync(registryFile)).toBe(true);
+
+    // Plant both a legacy-named symlink and an encoded-key symlink pointing to ../registry.json.
+    const legacyLink = path.join(pluginDataDir, 'leak.json');
+    const encodedName = `key-${Buffer.from('encoded-leak', 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')}.json`;
+    const encodedLink = path.join(pluginDataDir, encodedName);
+    fs.symlinkSync(registryFile, legacyLink);
+    fs.symlinkSync(registryFile, encodedLink);
+
+    expect(await storage.get('leak')).toBeNull();
+    expect(await storage.get('encoded-leak')).toBeNull();
+    await expect(storage.set('encoded-leak', { overwrite: true })).rejects.toThrow(/unsafe/i);
+    await expect(storage.delete('leak')).rejects.toThrow(/unsafe/i);
+    await expect(storage.delete('encoded-leak')).rejects.toThrow(/unsafe/i);
+    expect(await storage.list()).toEqual([]);
+
+    // registry.json must remain completely intact.
+    expect(fs.existsSync(registryFile)).toBe(true);
+    expect(JSON.parse(fs.readFileSync(registryFile, 'utf8'))).toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: 'escape-test' })]),
+    );
+  });
+});
+
+describe('PluginStorageService pre-stringify size and binary guards', () => {
+  let dataDir: string;
+
+  beforeEach(() => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-pluginguard-'));
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const makeStorage = (maxBytes?: number) => {
+    const configService = {
+      get: (k: string) => (k === 'dataDir' ? dataDir : k === 'plugins.storageMaxBytes' ? maxBytes : undefined),
+    } as unknown as ConfigService;
+    return new PluginStorageService(configService).createPluginStorage('guard-plugin');
+  };
+
+  it('rejects a 20 MB Uint8Array in under 50 ms without blocking the event loop', async () => {
+    const storage = makeStorage();
+    const bigBytes = new Uint8Array(20_000_000);
+    const stringifySpy = jest.spyOn(JSON, 'stringify');
+
+    const start = performance.now();
+    await expect(storage.set('k', bigBytes)).rejects.toThrow(/binary|typed array|not supported/i);
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs).toBeLessThan(50);
+    expect(stringifySpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects a 20M-element sparse array quickly with bounded stack memory and permits exact-quota custom toJSON items', async () => {
+    const errorSpy = jest.spyOn(LoggerService.prototype, 'error').mockImplementation(() => undefined);
+    try {
+      const storage = makeStorage();
+      const sparse = new Array(20_000_000);
+      const stringifySpy = jest.spyOn(JSON, 'stringify');
+
+      const start = performance.now();
+      await expect(storage.set('sparse', sparse)).rejects.toThrow(/storage quota exceeded/);
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(500);
+      expect(stringifySpy).not.toHaveBeenCalled();
+      stringifySpy.mockRestore();
+
+      // Exact 3-byte boundary: [{ toJSON: () => 0 }] serializes to "[0]" (3 bytes).
+      const tight = makeStorage(3);
+      await expect(tight.set('exact', [{ toJSON: () => 0 }])).resolves.toBeUndefined();
+      expect(await tight.get('exact')).toEqual([0]);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('rejects nested typed arrays, Buffer, ArrayBuffer, and DataView before JSON.stringify', async () => {
+    const storage = makeStorage();
+    const stringifySpy = jest.spyOn(JSON, 'stringify');
+
+    await expect(storage.set('nested', { buf: new Uint8Array(1024) })).rejects.toThrow(/binary|typed array/i);
+    await expect(storage.set('node-buf', Buffer.alloc(64))).rejects.toThrow(/binary|typed array/i);
+    await expect(storage.set('ab', new ArrayBuffer(64))).rejects.toThrow(/binary|typed array/i);
+    await expect(storage.set('dv', new DataView(new ArrayBuffer(64)))).rejects.toThrow(/binary|typed array/i);
+    expect(stringifySpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects oversized strings and arrays before JSON.stringify and writes compact JSON for valid objects', async () => {
+    const storage = makeStorage(1024);
+    const stringifySpy = jest.spyOn(JSON, 'stringify');
+
+    await expect(storage.set('big-str', 'x'.repeat(2000))).rejects.toThrow(/storage quota exceeded/);
+    await expect(storage.set('big-arr', new Array(1000).fill(1))).rejects.toThrow(/storage quota exceeded/);
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    stringifySpy.mockRestore();
+    await storage.set('compact', { a: 1, b: [2, 3] });
+    const dir = path.join(dataDir, 'plugins', 'guard-plugin');
+    const files = fs.readdirSync(dir).filter(f => f.startsWith('key-') && f.endsWith('.json'));
+    expect(files).toHaveLength(1);
+    expect(fs.readFileSync(path.join(dir, files[0]), 'utf8')).toBe('{"a":1,"b":[2,3]}');
   });
 });

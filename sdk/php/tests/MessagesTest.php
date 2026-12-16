@@ -77,6 +77,25 @@ class MessagesTest extends TestCase
         $this->assertSame(2, $page['unknownTimestampTotal']);
     }
 
+    public function testSendAlbumPostsThePhotosAsAJsonList(): void
+    {
+        $backend = (new MockBackend())->on(201, ['albumId' => 'A1', 'messages' => []]);
+        // A filtered array keeps its original keys, which would reach the gateway as a JSON object.
+        $items = array_filter([['url' => 'http://one'], null, ['url' => 'http://two', 'caption' => 'two']]);
+
+        $result = $backend->makeClient()->messages->sendAlbum('s', ['chatId' => 'a@c.us', 'items' => $items], 'album-key');
+
+        $this->assertSame('A1', $result['albumId']);
+        $call = $backend->lastCall();
+        $this->assertStringContainsString('/api/sessions/s/messages/send-album', $call['path']);
+        $this->assertStringContainsString('"items":[', $backend->rawBody(0));
+        $this->assertSame(
+            ['chatId' => 'a@c.us', 'items' => [['url' => 'http://one'], ['url' => 'http://two', 'caption' => 'two']]],
+            $call['body'],
+        );
+        $this->assertSame('album-key', $call['headers']['idempotency-key']);
+    }
+
     public static function mediaSegments(): array
     {
         return [
@@ -189,12 +208,15 @@ class MessagesTest extends TestCase
         $backend = new MockBackend();
         $backend->on(200, []);
         $backend->on(200, []);
+        $backend->on(200, ['delivery' => [], 'read' => [], 'played' => []]);
         $client = $backend->makeClient();
         $client->messages->history('s', 'a@c.us', ['limit' => 5]);
         $this->assertStringContainsString('/messages/a@c.us/history', $backend->calls()[0]['url']);
         $this->assertStringContainsString('limit=5', $backend->calls()[0]['url']);
         $client->messages->reactions('s', 'a@c.us', 'm1');
         $this->assertStringContainsString('/messages/a@c.us/m1/reactions', $backend->calls()[1]['url']);
+        $client->messages->receipts('s', 'a@c.us', 'm1');
+        $this->assertStringContainsString('/messages/a@c.us/m1/receipts', $backend->calls()[2]['url']);
     }
 
     public function testSendBulkBatchStatusCancelBatch(): void

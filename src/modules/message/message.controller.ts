@@ -1,6 +1,19 @@
-import { Controller, Post, Get, Param, Body, Query, Res, HttpCode, HttpStatus, StreamableFile } from '@nestjs/common';
+import {
+  BadRequestException,
+  Controller,
+  Post,
+  Get,
+  Param,
+  Body,
+  Query,
+  Res,
+  HttpCode,
+  HttpStatus,
+  StreamableFile,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery, ApiBody } from '@nestjs/swagger';
 import type { Response } from 'express';
+import { retryAfterWhenBusy, storedFileAttachment } from '../../common/storage/storage-transfer';
 import { MessageService } from './message.service';
 import { BulkMessageService } from './bulk-message.service';
 import {
@@ -17,6 +30,9 @@ import {
   SEND_LOCATION_BODY_EXAMPLES,
   SEND_CONTACT_BODY_EXAMPLES,
   SEND_POLL_BODY_EXAMPLES,
+  SendAlbumMessageDto,
+  AlbumResponseDto,
+  SEND_ALBUM_BODY_EXAMPLES,
 } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import {
@@ -30,6 +46,7 @@ import {
   MessageListResponseDto,
   ChatHistoryMessageDto,
   MessageReactionDto,
+  MessageReceiptsResponseDto,
 } from './dto/message-responses.dto';
 import {
   SendLocationDto,
@@ -46,7 +63,14 @@ import {
   ClickButtonDto,
   UnpinMessageDto,
 } from './dto/message-actions.dto';
-import { ChatQuotedAllowed, ChatScoped, CurrentApiKey, RequireRole } from '../auth/decorators/auth.decorators';
+import {
+  Capability,
+  ChatQuotedAllowed,
+  ChatScoped,
+  CurrentApiKey,
+  RequireRole,
+} from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { type ApiKey, ApiKeyRole } from '../auth/entities/api-key.entity';
 import { ChatScopeService } from '../auth/chat-scope.service';
 import { parseMessageWindow } from './message-window';
@@ -56,11 +80,18 @@ import {
   ENGINE_NOT_READY_409,
   ENGINE_NOT_SUPPORTED_501,
   MEDIA_TOO_LARGE_413,
+  ALBUM_TOO_LARGE_413,
+  ALBUM_PARTIALLY_SENT_409,
   BULK_MEDIA_TOO_LARGE_413,
   MEDIA_URL_PROXY_503,
   MESSAGE_NOT_FOUND_404,
+  PREVIEW_IMAGE_PROXY_503,
+  PREVIEW_IMAGE_TOO_LARGE_413,
+  QUOTED_MESSAGE_NOT_FOUND_404,
   RECIPIENT_UNREACHABLE_400,
-  RECIPIENT_LOOKUP_503,
+  SEND_503,
+  CHANNEL_CHANGE_503,
+  CHANNEL_DELETE_503,
 } from '../../common/openapi/engine-status-responses';
 import { IdempotentSend } from './idempotency/idempotent-send.decorator';
 
@@ -70,6 +101,13 @@ import { IdempotentSend } from './idempotency/idempotent-send.decorator';
 const CHANNEL_OR_BROADCAST = 'a channel (`<id>@newsletter`) or a status or broadcast list (`@broadcast`)';
 const QUOTED_SEND_501 = `whatsapp-web.js also refuses a send with \`quotedMessageId\` to ${CHANNEL_OR_BROADCAST}; nothing is sent.`;
 const wwebjsRefuses501 = (what: string): string => `whatsapp-web.js cannot send ${what}; nothing is sent.`;
+
+// whatsapp-web.js converts a video sticker with the ffmpeg of the host before it calls the page, so a failed conversion
+// sends nothing and never counts toward the send breaker.
+const WWJS_STICKER_CONVERSION_400 =
+  'On whatsapp-web.js, also a video that ffmpeg refused (its reason is included): nothing was sent.';
+const WWJS_STICKER_CONVERSION_503 =
+  'On whatsapp-web.js, also when the ffmpeg of the host is missing or cannot run the video conversion: nothing was sent.';
 
 @ApiTags('messages')
 @Controller('sessions/:sessionId/messages')
@@ -85,25 +123,29 @@ export class MessageController {
   @ApiQuery({
     name: 'messageId',
     required: false,
+    type: String,
     description: 'Exact WhatsApp message reference; remains scoped to the session and chat.',
   })
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get()
   @ApiOperation({ summary: 'Get message history for a session' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiQuery({
     name: 'chatId',
     required: false,
+    type: String,
     description: 'Filter by chat ID. Required for an API key restricted to selected chats.',
   })
   @ApiQuery({
     name: 'from',
     required: false,
+    type: String,
     description:
       'Filter by sender. A phone also matches group messages via the author field and any lid that resolves to it.',
   })
-  @ApiQuery({ name: 'limit', required: false, type: Number, description: 'Max messages to return (default 50)' })
-  @ApiQuery({ name: 'offset', required: false, type: Number, description: 'Offset for pagination' })
+  @ApiQuery({ name: 'limit', required: false, type: 'integer', description: 'Max messages to return (default 50)' })
+  @ApiQuery({ name: 'offset', required: false, type: 'integer', description: 'Offset for pagination' })
   @ApiQuery({
     name: 'inlineMedia',
     required: false,
@@ -116,6 +158,7 @@ export class MessageController {
   @ApiQuery({
     name: 'after',
     required: false,
+    type: String,
     description:
       'Keyset cursor: the id of the last message of the previous page. Anchors the window to a row ' +
       'rather than a count, so a message arriving mid-walk cannot shift it. Takes precedence over offset.',
@@ -165,11 +208,11 @@ export class MessageController {
   })
   async getMessages(
     @Param('sessionId') sessionId: string,
-    @Query('chatId') chatId?: string,
-    @Query('from') from?: string,
+    @Query('chatId') chatId?: string | string[],
+    @Query('from') from?: string | string[],
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
-    @Query('after') after?: string,
+    @Query('after') after?: string | string[],
     @Query('inlineMedia') inlineMedia?: string,
     @CurrentApiKey() apiKey?: ApiKey,
     @Query('since') since?: string,
@@ -177,8 +220,17 @@ export class MessageController {
     @Query('direction') direction?: string,
     @Query('orderBy') orderBy?: string,
     @Query('type') type?: string,
-    @Query('messageId') messageId?: string,
+    @Query('messageId') messageId?: string | string[],
   ) {
+    if (chatId !== undefined && (typeof chatId !== 'string' || chatId.includes('\0'))) {
+      throw new BadRequestException('chatId must be a single string without NUL bytes');
+    }
+    if (from !== undefined && (typeof from !== 'string' || from.includes('\0'))) {
+      throw new BadRequestException('from must be a single string without NUL bytes');
+    }
+    if (after !== undefined && (typeof after !== 'string' || after.includes('\0'))) {
+      throw new BadRequestException('after must be a single string without NUL bytes');
+    }
     this.chatScope.requireChat(apiKey, chatId);
     return this.messageService.getMessages(sessionId, {
       ...parseMessageWindow({ since, until, direction, orderBy, type, messageId }),
@@ -198,6 +250,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-text')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -216,13 +269,16 @@ export class MessageController {
     description: 'Session not active or invalid request',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: `${CUSTOM_LINK_PREVIEW_501} ${QUOTED_SEND_501}` })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 413, description: PREVIEW_IMAGE_TOO_LARGE_413 })
+  @ApiResponse({ status: 503, description: `${PREVIEW_IMAGE_PROXY_503} ${SEND_503}` })
   async sendText(@Param('sessionId') sessionId: string, @Body() dto: SendTextMessageDto): Promise<MessageResponseDto> {
     return this.messageService.sendText(sessionId, dto);
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-template')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -239,7 +295,7 @@ export class MessageController {
   })
   @ApiResponse({ status: 404, description: 'Template not found' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 503, description: SEND_503 })
   async sendTemplate(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendTemplateMessageDto,
@@ -248,6 +304,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-image')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -266,9 +323,10 @@ export class MessageController {
     description: 'Session not active, invalid request, or a url that answers non-2xx, times out or cannot be reached',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: `${CHANNEL_MEDIA_501} ${QUOTED_SEND_501}` })
   @ApiResponse({ status: 413, description: MEDIA_TOO_LARGE_413 })
-  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${RECIPIENT_LOOKUP_503}` })
+  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${SEND_503}` })
   async sendImage(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendMediaMessageDto,
@@ -277,6 +335,37 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
+  @Post('send-album')
+  @IdempotentSend()
+  @RequireRole(ApiKeyRole.OPERATOR)
+  @ApiOperation({
+    summary: 'Send photos as one album',
+    description:
+      'Baileys only, to a contact or a group. Every photo is paced and passes the message:sending hook as a single image send would, and is ' +
+      'fetched and checked, before anything goes out. Each photo is its own message, with `album.id` and `album.index`.',
+  })
+  @ApiParam({ name: 'sessionId', description: 'Session ID' })
+  @ApiBody({ type: SendAlbumMessageDto, examples: SEND_ALBUM_BODY_EXAMPLES })
+  @ApiResponse({ status: 201, description: 'Album sent', type: AlbumResponseDto })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Session not active or invalid request: fewer than 2 or more than 30 photos, a channel, status or broadcast list, ' +
+      'a photo that is not a readable ' +
+      'image, a plugin veto, or a url that answers non-2xx, times out or cannot be reached. Nothing was sent.',
+  })
+  @ApiResponse({ status: 409, description: `${ENGINE_NOT_READY_409} ${ALBUM_PARTIALLY_SENT_409}` })
+  @ApiResponse({ status: 413, description: ALBUM_TOO_LARGE_413 })
+  @ApiResponse({ status: 429, description: 'Send pacing refused one of the photos; nothing was sent.' })
+  @ApiResponse({ status: 501, description: 'The whatsapp-web.js engine cannot send an album.' })
+  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${SEND_503}` })
+  async sendAlbum(@Param('sessionId') sessionId: string, @Body() dto: SendAlbumMessageDto): Promise<AlbumResponseDto> {
+    return this.messageService.sendAlbum(sessionId, dto);
+  }
+
+  @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-video')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -293,9 +382,10 @@ export class MessageController {
     description: 'Session not active, invalid request, or a url that answers non-2xx, times out or cannot be reached',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: `${CHANNEL_MEDIA_501} ${QUOTED_SEND_501}` })
   @ApiResponse({ status: 413, description: MEDIA_TOO_LARGE_413 })
-  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${RECIPIENT_LOOKUP_503}` })
+  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${SEND_503}` })
   async sendVideo(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendMediaMessageDto,
@@ -304,6 +394,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-audio')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -320,9 +411,10 @@ export class MessageController {
     description: 'Session not active, invalid request, or a url that answers non-2xx, times out or cannot be reached',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: `${CHANNEL_MEDIA_501} ${QUOTED_SEND_501}` })
   @ApiResponse({ status: 413, description: MEDIA_TOO_LARGE_413 })
-  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${RECIPIENT_LOOKUP_503}` })
+  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${SEND_503}` })
   async sendAudio(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendAudioMessageDto,
@@ -331,6 +423,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-document')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -347,9 +440,10 @@ export class MessageController {
     description: 'Session not active, invalid request, or a url that answers non-2xx, times out or cannot be reached',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: `${CHANNEL_MEDIA_501} ${QUOTED_SEND_501}` })
   @ApiResponse({ status: 413, description: MEDIA_TOO_LARGE_413 })
-  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${RECIPIENT_LOOKUP_503}` })
+  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${SEND_503}` })
   async sendDocument(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendMediaMessageDto,
@@ -360,6 +454,7 @@ export class MessageController {
   // ========== Phase 3: Extended Messaging ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-location')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -372,14 +467,16 @@ export class MessageController {
     type: MessageResponseDto,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
   @ApiResponse({ status: 501, description: wwebjsRefuses501(`a location to ${CHANNEL_OR_BROADCAST}`) })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 503, description: SEND_503 })
   async sendLocation(@Param('sessionId') sessionId: string, @Body() dto: SendLocationDto): Promise<MessageResponseDto> {
     return this.messageService.sendLocation(sessionId, dto);
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-contact')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -392,14 +489,16 @@ export class MessageController {
     type: MessageResponseDto,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
   @ApiResponse({ status: 501, description: wwebjsRefuses501(`a contact card to ${CHANNEL_OR_BROADCAST}`) })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 503, description: SEND_503 })
   async sendContact(@Param('sessionId') sessionId: string, @Body() dto: SendContactDto): Promise<MessageResponseDto> {
     return this.messageService.sendContact(sessionId, dto);
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-sticker')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -412,13 +511,17 @@ export class MessageController {
     type: MessageResponseDto,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
-  @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
+  @ApiResponse({ status: 400, description: `${RECIPIENT_UNREACHABLE_400} ${WWJS_STICKER_CONVERSION_400}` })
   @ApiResponse({
     status: 501,
     description: `${CHANNEL_MEDIA_501} ${wwebjsRefuses501('a sticker to a status or broadcast list (`@broadcast`) either')}`,
   })
   @ApiResponse({ status: 413, description: MEDIA_TOO_LARGE_413 })
-  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${RECIPIENT_LOOKUP_503}` })
+  @ApiResponse({
+    status: 503,
+    description: `${MEDIA_URL_PROXY_503} ${SEND_503} ${WWJS_STICKER_CONVERSION_503}`,
+  })
   async sendSticker(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendMediaMessageDto,
@@ -427,6 +530,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-poll')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -439,6 +543,7 @@ export class MessageController {
     type: MessageResponseDto,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
   @ApiResponse({
     status: 501,
@@ -446,13 +551,14 @@ export class MessageController {
       'a poll to a status or broadcast list (`@broadcast`), nor one with `quotedMessageId` to a channel (`<id>@newsletter`)',
     ),
   })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 503, description: SEND_503 })
   async sendPoll(@Param('sessionId') sessionId: string, @Body() dto: SendPollDto): Promise<MessageResponseDto> {
     return this.messageService.sendPoll(sessionId, dto);
   }
 
   @ChatQuotedAllowed()
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('reply')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -467,13 +573,15 @@ export class MessageController {
   @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: wwebjsRefuses501(`a reply to ${CHANNEL_OR_BROADCAST}`) })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 503, description: SEND_503 })
   async reply(@Param('sessionId') sessionId: string, @Body() dto: ReplyMessageDto): Promise<MessageResponseDto> {
     return this.messageService.reply(sessionId, dto);
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('click-button')
+  @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({
     summary: 'Click a button on a WhatsApp Business prompt (Baileys only)',
@@ -499,12 +607,13 @@ export class MessageController {
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: ENGINE_NOT_SUPPORTED_501 })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 503, description: SEND_503 })
   async clickButton(@Param('sessionId') sessionId: string, @Body() dto: ClickButtonDto): Promise<MessageResponseDto> {
     return this.messageService.clickButton(sessionId, dto);
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND, ApiKeyCapability.MESSAGES_READ)
   @Post('forward')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -512,13 +621,15 @@ export class MessageController {
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiResponse({
     status: 201,
-    description: 'Message forwarded',
+    description:
+      "Message forwarded. `messageId` is the forwarded copy's id, or an empty string when the engine could not " +
+      'read it back.',
     type: MessageResponseDto,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
-  @ApiResponse({ status: 503, description: RECIPIENT_LOOKUP_503 })
+  @ApiResponse({ status: 503, description: SEND_503 })
   async forward(@Param('sessionId') sessionId: string, @Body() dto: ForwardMessageDto): Promise<MessageResponseDto> {
     return this.messageService.forward(sessionId, dto);
   }
@@ -526,6 +637,7 @@ export class MessageController {
   // ========== Phase 3: Reactions ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('react')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -538,16 +650,17 @@ export class MessageController {
   })
   @ApiResponse({
     status: 400,
-    description: 'Session not active or message not found',
+    description: 'Session not active or invalid request',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({
     status: 503,
     description:
-      RECIPIENT_LOOKUP_503 +
+      SEND_503 +
       ' ' +
-      'The whatsapp-web.js page connection died mid-request. The change may or may not have been applied; ' +
+      'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
+      'request budget. The change may or may not have been applied; ' +
       'repeating the request is safe, since it converges on the same state.',
   })
   async react(@Param('sessionId') sessionId: string, @Body() dto: ReactMessageDto): Promise<{ success: boolean }> {
@@ -557,6 +670,7 @@ export class MessageController {
 
   // Declared before ':chatId/history': Express takes the first matching route, so a batch whose
   // caller-supplied id is 'history' would otherwise be read as the chat history of chat 'batch'.
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get('batch/:batchId')
   @ApiOperation({ summary: 'Get batch processing status' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -589,6 +703,7 @@ export class MessageController {
     };
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('batch/:batchId/cancel')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -624,6 +739,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/history')
   @ApiOperation({
     summary: 'Fetch chat history live from WhatsApp',
@@ -633,7 +749,7 @@ export class MessageController {
   })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiParam({ name: 'chatId', description: 'Chat ID (e.g. 1234567890@c.us or groupId@g.us)' })
-  @ApiQuery({ name: 'limit', required: false, type: Number, description: 'Max messages to return (default 50)' })
+  @ApiQuery({ name: 'limit', required: false, type: 'integer', description: 'Max messages to return (default 50)' })
   @ApiQuery({
     name: 'includeMedia',
     required: false,
@@ -660,8 +776,8 @@ export class MessageController {
   @ApiResponse({
     status: 503,
     description:
-      'The whatsapp-web.js page connection died mid-read, so nothing could be read. Retry once the ' +
-      'session is ready again.',
+      'The whatsapp-web.js page connection died mid-read, or WhatsApp Web did not answer within the ' +
+      'protocol timeout, so nothing could be read. Retry shortly.',
   })
   async getChatHistory(
     @Param('sessionId') sessionId: string,
@@ -690,6 +806,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/:messageId/reactions')
   @ApiOperation({ summary: 'Get reactions for a specific message' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -707,8 +824,8 @@ export class MessageController {
   @ApiResponse({
     status: 503,
     description:
-      'The whatsapp-web.js page connection died mid-read, so nothing could be read. Retry once the ' +
-      'session is ready again.',
+      'The whatsapp-web.js page connection died mid-read, or WhatsApp Web did not answer within the ' +
+      'protocol timeout, so nothing could be read. Retry shortly.',
   })
   async getReactions(
     @Param('sessionId') sessionId: string,
@@ -718,9 +835,54 @@ export class MessageController {
     return this.messageService.getMessageReactions(sessionId, chatId, messageId);
   }
 
+  @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
+  @Get(':chatId/:messageId/receipts')
+  @ApiOperation({ summary: 'Get delivery and read receipts for a specific message' })
+  @ApiParam({ name: 'sessionId', description: 'Session ID' })
+  @ApiParam({ name: 'chatId', description: 'Chat ID containing the message' })
+  @ApiParam({
+    name: 'messageId',
+    description: 'Full serialized ID of a message this account sent, as the send routes return it',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Message delivery and read receipts with timestamps',
+    type: MessageReceiptsResponseDto,
+  })
+  @ApiResponse({ status: 400, description: 'Session not active' })
+  @ApiResponse({
+    status: 403,
+    description:
+      'The message was received, not sent by this account (only its own messages carry receipts), or the ' +
+      "API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
+  })
+  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({
+    status: 404,
+    description:
+      'No such message in this chat: the id is not a full serialized message id, WhatsApp Web no longer ' +
+      'holds the message, or the message belongs to another chat.',
+  })
+  @ApiResponse({ status: 501, description: ENGINE_NOT_SUPPORTED_501 })
+  @ApiResponse({
+    status: 503,
+    description:
+      'The whatsapp-web.js page connection died mid-read, or WhatsApp Web did not answer within the ' +
+      'protocol timeout, so nothing could be read. Retry shortly.',
+  })
+  async getReceipts(
+    @Param('sessionId') sessionId: string,
+    @Param('chatId') chatId: string,
+    @Param('messageId') messageId: string,
+  ) {
+    return this.messageService.getMessageReceipts(sessionId, chatId, messageId);
+  }
+
   // Three path segments, so it never collides with `:chatId/history` (two) regardless of
   // declaration order — Nest/Express match on segment count first.
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/:messageId/media')
   @ApiOperation({ summary: 'Download a message’s stored media' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -738,7 +900,14 @@ export class MessageController {
     description:
       'No stored media for this message — it carries no media, media download was disabled or the ' +
       'payload was over the cap when it was stored (size-only marker), it was a URL-based API send ' +
-      '(those bytes are never stored), or the message is not in this gateway’s history.',
+      '(the gateway stores none of those bytes, though on whatsapp-web.js the own-send echo may), or ' +
+      'the message is not in this gateway’s history.',
+  })
+  @ApiResponse({
+    status: 503,
+    description:
+      'On S3 storage, the gateway already has 50 media downloads open across the status and chat media ' +
+      'routes. Retry once the Retry-After header (1 second) has passed.',
   })
   async getChatMedia(
     @Param('sessionId') sessionId: string,
@@ -746,21 +915,19 @@ export class MessageController {
     @Param('messageId') messageId: string,
     @Res({ passthrough: true }) res: Response,
   ): Promise<StreamableFile> {
-    const { buffer, mimetype } = await this.messageService.getChatMedia(sessionId, chatId, messageId);
+    const { mimetype, ...source } = await this.messageService
+      .getChatMedia(sessionId, chatId, messageId)
+      .catch(retryAfterWhenBusy(res));
     // attachment + nosniff together: the mimetype is already reduced to an inert set, and forcing a
     // download means even a mistake there cannot render as active content on the API origin. The
     // dashboard renders chat media from the inline copy, so nothing depends on inline display here.
-    res.set({
-      'Content-Type': mimetype,
-      'X-Content-Type-Options': 'nosniff',
-      'Content-Disposition': 'attachment',
-    });
-    return new StreamableFile(buffer);
+    return storedFileAttachment(res, source, mimetype);
   }
 
   // ========== Delete Message ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_DELETE)
   @Post('delete')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -773,15 +940,21 @@ export class MessageController {
   })
   @ApiResponse({
     status: 400,
-    description: 'Session not active or message not found',
+    description: 'Session not active or invalid request',
+  })
+  @ApiResponse({
+    status: 403,
+    description:
+      "On Baileys, WhatsApp refused the deletion of a channel message, which waits for WhatsApp's acknowledgement.",
   })
   @ApiResponse({
     status: 503,
     description:
-      RECIPIENT_LOOKUP_503 +
+      SEND_503 +
       ' ' +
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
-      'the gateway stopped waiting for a confirmation that never came.',
+      'the gateway stopped waiting for a confirmation that never came. ' +
+      CHANNEL_DELETE_503,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
@@ -794,6 +967,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('vote-poll')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -812,7 +986,8 @@ export class MessageController {
   @ApiResponse({
     status: 503,
     description:
-      'The whatsapp-web.js page connection died mid-request. The change may or may not have been applied; ' +
+      'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
+      'request budget. The change may or may not have been applied; ' +
       'repeating the request is safe, since it converges on the same state.',
   })
   async votePoll(@Param('sessionId') sessionId: string, @Body() dto: VotePollDto): Promise<{ success: boolean }> {
@@ -822,6 +997,7 @@ export class MessageController {
   // ========== Pin / Unpin ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('pin')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -835,24 +1011,35 @@ export class MessageController {
   @ApiResponse({
     status: 403,
     description:
-      'The whatsapp-web.js engine refused the pin (in a group only admins may pin). The Baileys ' +
-      'engine has no acceptance signal and answers 200.',
+      'The whatsapp-web.js engine refused the pin (in a group only admins may pin, or the chat is with a contact ' +
+      'the account blocked). Also answered when WhatsApp Web reports the send as failed, which its sender says no more ' +
+      'about, so a rate limit of the send reads the same. The Baileys engine has no acceptance signal and answers 200.',
   })
   @ApiResponse({ status: 404, description: 'Message not found in the chat' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
+    status: 501,
+    description:
+      'On whatsapp-web.js, answered when the WhatsApp Web build the session runs has no pin sender this gateway can ' +
+      'call. Nothing was sent: the message is not pinned.',
+  })
+  @ApiResponse({
     status: 503,
     description:
-      RECIPIENT_LOOKUP_503 +
+      SEND_503 +
       ' ' +
-      'The whatsapp-web.js page connection died mid-request. The pin may or may not have been applied; a ' +
-      'retry is safe, but it restarts the pin duration from the moment it succeeds.',
+      'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
+      'request budget. The pin may or may not have been applied; a ' +
+      'retry is safe, but it restarts the pin duration from the moment it succeeds. Also answered on whatsapp-web.js ' +
+      'when WhatsApp answers the read of the group in front of the send with a rate limit, a timeout or a server error ' +
+      '(408, 423, 429 or 5xx): nothing was sent.',
   })
   async pinMessage(@Param('sessionId') sessionId: string, @Body() dto: PinMessageDto): Promise<{ success: boolean }> {
     return this.messageService.pinMessage(sessionId, dto);
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('unpin')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -863,18 +1050,28 @@ export class MessageController {
   @ApiResponse({
     status: 403,
     description:
-      'The whatsapp-web.js engine refused the unpin (in a group only admins may unpin). The Baileys ' +
-      'engine has no acceptance signal and answers 200.',
+      'The whatsapp-web.js engine refused the unpin (in a group only admins may unpin, or the chat is with a contact ' +
+      'the account blocked). Also answered when WhatsApp Web reports the send as failed, which its sender says no more ' +
+      'about, so a rate limit of the send reads the same. The Baileys engine has no acceptance signal and answers 200.',
   })
   @ApiResponse({ status: 404, description: 'Message not found in the chat' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
+    status: 501,
+    description:
+      'On whatsapp-web.js, answered when the WhatsApp Web build the session runs has no pin sender this gateway can ' +
+      'call. Nothing was sent: the pin is unchanged.',
+  })
+  @ApiResponse({
     status: 503,
     description:
-      RECIPIENT_LOOKUP_503 +
+      SEND_503 +
       ' ' +
-      'The whatsapp-web.js page connection died mid-request. The change may or may not have been applied; ' +
-      'repeating the request is safe, since it converges on the same state.',
+      'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
+      'request budget. The change may or may not have been applied; ' +
+      'repeating the request is safe, since it converges on the same state. Also answered on whatsapp-web.js ' +
+      'when WhatsApp answers the read of the group in front of the send with a rate limit, a timeout or a server error ' +
+      '(408, 423, 429 or 5xx): nothing was sent.',
   })
   async unpinMessage(
     @Param('sessionId') sessionId: string,
@@ -884,6 +1081,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('star')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -912,6 +1110,7 @@ export class MessageController {
   // ========== Edit Message ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_EDIT)
   @Post('edit')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -919,7 +1118,9 @@ export class MessageController {
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiResponse({
     status: 200,
-    description: 'Message edited',
+    description:
+      'Message edited. Both fields describe the edited message, not the edit: `messageId` is its id and ' +
+      '`timestamp` the time it was originally sent.',
     type: MessageResponseDto,
   })
   @ApiResponse({
@@ -929,19 +1130,23 @@ export class MessageController {
   @ApiResponse({
     status: 403,
     description:
-      'The engine refused the edit. The Baileys adapter refuses a message the account did not send; ' +
-      'whatsapp-web.js reads the refusal from the page, which also covers a message that is not text. ' +
-      'Past its own guard the Baileys engine has no acceptance signal and answers 200.',
+      'The engine refused the edit. Both engines refuse a message the account did not send and one with no ' +
+      'text or caption to edit (a location, sticker, poll, contact card or audio); whatsapp-web.js reads the ' +
+      'refusal from the page. Past its own guards the Baileys engine has no acceptance signal for a chat ' +
+      "message and answers 200, while it waits for WhatsApp's acknowledgement of a channel message edit and " +
+      'answers 403 when WhatsApp refuses it.',
   })
   @ApiResponse({ status: 404, description: 'Message not found' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
     status: 503,
     description:
-      RECIPIENT_LOOKUP_503 +
+      SEND_503 +
       ' ' +
-      'The whatsapp-web.js page connection died mid-request. The change may or may not have been applied; ' +
-      'repeating the request is safe, since it converges on the same state.',
+      'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
+      'request budget. The change may or may not have been applied; ' +
+      'repeating the request is safe, since it converges on the same state. ' +
+      CHANNEL_CHANGE_503,
   })
   async edit(@Param('sessionId') sessionId: string, @Body() dto: EditMessageDto): Promise<MessageResponseDto> {
     return this.messageService.editMessage(sessionId, dto);
@@ -950,6 +1155,7 @@ export class MessageController {
   // ========== Bulk Messaging ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-bulk')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.ACCEPTED)
@@ -965,13 +1171,15 @@ export class MessageController {
   // GET /messages/batch/{batchId}, never as a status on this route. An absent engine is the 400 above.
   @ApiResponse({
     status: 400,
-    description: 'Session not active or invalid request',
+    description:
+      'Session not active or invalid request, including a media item whose `url` is not an absolute http(s) URL or carries a user name or password',
   })
   @ApiResponse({ status: 413, description: BULK_MEDIA_TOO_LARGE_413 })
   @ApiResponse({
     status: 429,
     description: 'Too many bulk batches in progress on this node (BULK_MAX_CONCURRENT_BATCHES); retry shortly',
   })
+  @ApiResponse({ status: 503, description: 'The server is shutting down; retry the batch shortly' })
   async sendBulk(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendBulkMessageDto,
