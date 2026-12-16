@@ -98,6 +98,20 @@ describe('AiAssistService', () => {
       expect(user.content).not.toContain('outro chat');
     });
 
+    it('dates lines by the WhatsApp send time, not when a late message was stored', async () => {
+      // 2023-11-14 22:00 and 22:05 UTC, both stored now (createdAt) as after a reconnect.
+      await store(MessageDirection.INCOMING, 'Pago amanhã', { timestamp: 1_700_000_000 - 800 });
+      await store(MessageDirection.OUTGOING, 'Combinado', { timestamp: 1_700_000_000 - 500 });
+
+      const result = await service.summarizeChat({ sessionId: 's1', chatId: '5511999@c.us' });
+
+      expect(result.firstMessageAt.toISOString()).toBe('2023-11-14T22:00:00.000Z');
+      expect(result.lastMessageAt.toISOString()).toBe('2023-11-14T22:05:00.000Z');
+      const user = generate.mock.calls[0][0][1].content;
+      expect(user).toContain('[2023-11-14 22:00 UTC] Customer: Pago amanhã');
+      expect(user).toContain('[2023-11-14 22:05 UTC] Business: Combinado');
+    });
+
     it('reads only the latest `messages` messages', async () => {
       for (let i = 1; i <= 5; i += 1) await store(MessageDirection.INCOMING, `msg ${i}`);
       const result = await service.summarizeChat({ sessionId: 's1', chatId: '5511999@c.us', messages: 2 });

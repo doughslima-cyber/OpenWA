@@ -118,7 +118,10 @@ export class AiAssistService {
         const content = messageContent(row.body, row.type);
         if (!content) return null;
         const who = row.direction === MessageDirection.INCOMING ? 'Customer' : 'Business';
-        return { at: row.createdAt, line: `[${minute(row.createdAt)}] ${who}: ${content}` };
+        // createdAt is when the row was stored; a message that arrives late (after a reconnect) keeps
+        // its WhatsApp send time in timestamp (seconds), which is also what the query orders by.
+        const at = row.timestamp ? new Date(row.timestamp * 1000) : row.createdAt;
+        return { at, line: `[${minute(at)}] ${who}: ${content}` };
       })
       .filter((line): line is { at: Date; line: string } => line !== null);
 
