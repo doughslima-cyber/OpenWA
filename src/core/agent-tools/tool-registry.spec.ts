@@ -99,12 +99,21 @@ describe('v1 tool surface snapshot', () => {
       'TemplateCreate',
       'TemplateUpdate',
       'TemplateDelete',
+      // OpenMsg: campaigns and the AI tools on the codex-gateway.
+      'CampaignFindAll',
+      'CampaignFindOne',
+      'CampaignListRecipients',
+      'CampaignCreate',
+      'CampaignCancel',
+      'AiStatus',
+      'AiSummarizeChat',
+      'AiDraftReply',
     ].sort();
 
     const actualNames = [...allAgentTools({} as never)].map(t => t.name).sort();
 
     expect(actualNames).toEqual(expected);
-    expect(expected).toHaveLength(58);
+    expect(expected).toHaveLength(66);
   });
 
   it('places GroupGetInviteCode in the write tier so read-only mounts exclude it', () => {

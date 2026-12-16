@@ -19,6 +19,10 @@ import { LabelService } from '../../modules/label/label.service';
 import { AutomationRulesService } from '../../modules/automation/automation-rules.service';
 import { TemplateService } from '../../modules/template/template.service';
 import { SearchService } from '../../modules/search/search.service';
+import { CampaignModule } from '../../modules/campaign/campaign.module';
+import { CampaignsService } from '../../modules/campaign/campaigns.service';
+import { LlmModule } from '../../modules/llm/llm.module';
+import { AiAssistService } from '../../modules/llm/ai-assist.service';
 import { allAgentTools } from './tools';
 
 @Global()
@@ -32,6 +36,9 @@ import { allAgentTools } from './tools';
     LabelModule,
     AutomationModule,
     TemplateModule,
+    // OpenMsg
+    CampaignModule,
+    LlmModule,
   ],
   providers: [
     {
@@ -49,6 +56,9 @@ import { allAgentTools } from './tools';
         // Optional: SEARCH_ENABLED=false leaves SearchModule (global, so no import here) out of the app.
         { token: SearchService, optional: true },
         ConfigService,
+        // OpenMsg
+        CampaignsService,
+        AiAssistService,
       ],
       useFactory: (
         session: SessionService,
@@ -62,6 +72,8 @@ import { allAgentTools } from './tools';
         idempotency: SendIdempotencyService,
         search: SearchService | undefined,
         config: ConfigService,
+        campaigns: CampaignsService,
+        ai: AiAssistService,
       ) =>
         new ToolRegistryService(
           allAgentTools({
@@ -76,6 +88,8 @@ import { allAgentTools } from './tools';
             idempotency,
             search,
             searchContainsEnabled: config.get<boolean>('search.containsEnabled') === true,
+            campaigns,
+            ai,
           }),
         ),
     },

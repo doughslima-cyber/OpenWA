@@ -8,6 +8,8 @@ import type { LabelService } from '../../../modules/label/label.service';
 import type { AutomationRulesService } from '../../../modules/automation/automation-rules.service';
 import type { TemplateService } from '../../../modules/template/template.service';
 import type { SearchService } from '../../../modules/search/search.service';
+import type { CampaignsService } from '../../../modules/campaign/campaigns.service';
+import type { AiAssistService } from '../../../modules/llm/ai-assist.service';
 import type { AnyToolDescriptor } from '../tool-descriptor';
 import { sessionTools } from './session.tools';
 import { messageTools } from './message.tools';
@@ -18,6 +20,9 @@ import { labelTools } from './label.tools';
 import { automationTools } from './automation.tools';
 import { templateTools } from './template.tools';
 import { searchTools } from './search.tools';
+// OpenMsg tool families live in their own modules.
+import { campaignTools } from '../../../modules/campaign/campaign.tools';
+import { aiTools } from '../../../modules/llm/ai.tools';
 
 /** The services each tool family needs. Stubs suffice where a spec only inspects declarations. */
 export interface AgentToolDeps {
@@ -35,6 +40,10 @@ export interface AgentToolDeps {
   search?: SearchService;
   /** SEARCH_CONTAINS_ENABLED: MessageSearch defaults to match=contains only when it is on. */
   searchContainsEnabled?: boolean;
+  /** OpenMsg: campaigns. */
+  campaigns?: CampaignsService;
+  /** OpenMsg: AI tools on the codex-gateway. */
+  ai?: AiAssistService;
 }
 
 /**
@@ -56,5 +65,8 @@ export function allAgentTools(deps: AgentToolDeps): AnyToolDescriptor[] {
     ...automationTools(deps.automation),
     ...templateTools(deps.templates),
     ...searchTools(deps.search, deps.searchContainsEnabled),
+    // OpenMsg
+    ...campaignTools(deps.campaigns),
+    ...aiTools(deps.ai, deps.automation),
   ];
 }
