@@ -1,3 +1,5 @@
+import * as path from 'path';
+import { isDeepStrictEqual } from 'util';
 import { ConfigService } from '@nestjs/config';
 import { createLogger } from '../../common/services/logger.service';
 import { HookManager } from '../hooks';
@@ -11,6 +13,7 @@ import {
 } from './plugin.interfaces';
 import {
   applyPluginSessionsDelta,
+  normalizeForJsonComparison,
   PluginStorageService,
   type PluginSessionsDelta,
   type RegistryWriteOptions,
@@ -454,7 +457,19 @@ export class PluginLifecycle {
         sandboxHost.sendConfigChange(plugin.config);
       } else if (plugin.instance?.onConfigChange) {
         const context = this.capabilities.createPluginContext(plugin);
-        void plugin.instance.onConfigChange(context, plugin.config);
+        const nextConfig = plugin.config;
+        void Promise.resolve()
+          .then(() => plugin.instance?.onConfigChange?.(context, nextConfig))
+          .catch((error: unknown) => {
+            this.logger.error(
+              `Plugin ${pluginId} onConfigChange failed`,
+              error instanceof Error ? (error.stack ?? error.message) : String(error),
+              {
+                pluginId,
+                action: 'plugin_config_change_failed',
+              },
+            );
+          });
       }
     }
   }
@@ -580,6 +595,8 @@ export class PluginLifecycle {
                 config: liveEffective,
                 sessionConfig: dbEntry.sessionConfig,
               };
+              const builtInBase = this.builtInBase.get(pluginId);
+              if (builtInBase) builtInBaseByPlugin.set(livePlugin, builtInBase);
               const livePlan = this.planConfigUpdateForStored(
                 livePlugin,
                 pluginId,
@@ -862,17 +879,70 @@ export class PluginLifecycle {
         throw new Error(`Plugin ${pluginId} is global (not session-scoped) and has no per-session config`);
       }
 
-      const resolved = typeof config === 'function' ? config(plugin) : config;
-      const entryValue = resolved && Object.keys(resolved).length > 0 ? resolved : undefined;
-      if (this.pluginStorage.updatePluginSessionConfigEntryDurable) {
-        const persisted = await this.pluginStorage.updatePluginSessionConfigEntryDurable(
+      if (this.pluginStorage.isPostgresBacked?.() && this.pluginStorage.patchPluginSessionConfigEntryDurable) {
+        let appliedEntryValue: Record<string, unknown> | undefined;
+        let hasAppliedEntry = false;
+        const persisted = await this.pluginStorage.patchPluginSessionConfigEntryDurable(
           pluginId,
           sessionId,
-          entryValue,
+          dbEntry => {
+            const dbStored = dbEntry.config ?? {};
+            const liveEffective = this.effectiveConfigForStored(plugin, pluginId, dbStored);
+            const livePlugin: PluginInstance = {
+              ...plugin,
+              config: liveEffective,
+              sessionConfig: dbEntry.sessionConfig,
+            };
+            const builtInBase = this.builtInBase.get(pluginId);
+            if (builtInBase) builtInBaseByPlugin.set(livePlugin, builtInBase);
+            const resolved = typeof config === 'function' ? config(livePlugin, dbStored) : config;
+            appliedEntryValue = resolved && Object.keys(resolved).length > 0 ? resolved : undefined;
+            hasAppliedEntry = true;
+            return appliedEntryValue;
+          },
           opts,
         );
         if (persisted) {
+          const nextEffective = this.effectiveConfigForStored(plugin, pluginId, persisted.config ?? {});
+          const configChanged = !isDeepStrictEqual(
+            normalizeForJsonComparison(plugin.config),
+            normalizeForJsonComparison(nextEffective),
+          );
+          plugin.config = nextEffective;
           plugin.sessionConfig = persisted.sessionConfig ?? {};
+          if (configChanged) {
+            this.notifyConfigChange(plugin, pluginId);
+          }
+        } else if (hasAppliedEntry) {
+          const next = { ...(plugin.sessionConfig ?? {}) };
+          if (appliedEntryValue) {
+            next[sessionId] = appliedEntryValue;
+          } else {
+            delete next[sessionId];
+          }
+          plugin.sessionConfig = next;
+        }
+      } else {
+        const resolved = typeof config === 'function' ? config(plugin) : config;
+        const entryValue = resolved && Object.keys(resolved).length > 0 ? resolved : undefined;
+        if (this.pluginStorage.updatePluginSessionConfigEntryDurable) {
+          const persisted = await this.pluginStorage.updatePluginSessionConfigEntryDurable(
+            pluginId,
+            sessionId,
+            entryValue,
+            opts,
+          );
+          if (persisted) {
+            plugin.sessionConfig = persisted.sessionConfig ?? {};
+          } else {
+            const next = { ...(plugin.sessionConfig ?? {}) };
+            if (entryValue) {
+              next[sessionId] = entryValue;
+            } else {
+              delete next[sessionId];
+            }
+            plugin.sessionConfig = next;
+          }
         } else {
           const next = { ...(plugin.sessionConfig ?? {}) };
           if (entryValue) {
@@ -880,21 +950,13 @@ export class PluginLifecycle {
           } else {
             delete next[sessionId];
           }
+          if (this.pluginStorage.setPluginSessionConfigDurable) {
+            await this.pluginStorage.setPluginSessionConfigDurable(pluginId, next, opts);
+          } else {
+            this.pluginStorage.setPluginSessionConfig(pluginId, next, opts);
+          }
           plugin.sessionConfig = next;
         }
-      } else {
-        const next = { ...(plugin.sessionConfig ?? {}) };
-        if (entryValue) {
-          next[sessionId] = entryValue;
-        } else {
-          delete next[sessionId];
-        }
-        if (this.pluginStorage.setPluginSessionConfigDurable) {
-          await this.pluginStorage.setPluginSessionConfigDurable(pluginId, next, opts);
-        } else {
-          this.pluginStorage.setPluginSessionConfig(pluginId, next, opts);
-        }
-        plugin.sessionConfig = next;
       }
 
       this.logger.debug(`Plugin session config updated: ${pluginId}`, {
@@ -924,7 +986,10 @@ export class PluginLifecycle {
       const nextConfig = base
         ? deepMerge(restorableConfig(base, stored, plugin.manifest) ?? {}, stored)
         : seedConfigDefaults(plugin.manifest.configSchema, { ...stored });
-      const configChanged = JSON.stringify(plugin.config) !== JSON.stringify(nextConfig);
+      const configChanged = !isDeepStrictEqual(
+        normalizeForJsonComparison(plugin.config),
+        normalizeForJsonComparison(nextConfig),
+      );
 
       if (configChanged) {
         plugin.config = nextConfig;
@@ -949,7 +1014,12 @@ export class PluginLifecycle {
       // The configured root, not the package dir: this tier runs only for built-ins
       // (enablePlugin routes `builtIn === false` to the sandbox), and a built-in is registered
       // programmatically with no on-disk package, so the two resolve identically here.
-      const mainPath = resolvePluginMainPath(this.pluginsDir, pluginId, plugin.manifest.main);
+      const pluginsRoot = path.resolve(this.pluginsDir);
+      const pluginsRootPrefix = pluginsRoot.endsWith(path.sep) ? pluginsRoot : pluginsRoot + path.sep;
+      const mainPath = resolvePluginMainPath(pluginsRoot, plugin.manifest.id, plugin.manifest.main);
+      if (mainPath === pluginsRoot || !mainPath.startsWith(pluginsRootPrefix)) {
+        throw new Error(`Plugin ${plugin.manifest.id} main path escapes the plugins directory`);
+      }
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const pluginModule = require(mainPath) as { default?: new () => IPlugin };
       if (pluginModule.default) {

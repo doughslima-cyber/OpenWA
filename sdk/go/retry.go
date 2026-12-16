@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"math/rand/v2"
 	"net/http"
@@ -198,7 +197,7 @@ const maxRetryAfter = time.Duration(1<<63 - 1)
 // retryAfterHeader reads Retry-After as whole seconds or an HTTP date. A count of seconds that does
 // not fit a Duration is reported as maxRetryAfter, not wrapped around to a short or negative wait.
 func retryAfterHeader(h http.Header) (time.Duration, bool) {
-	v := h.Get("Retry-After")
+	v := strings.TrimSpace(h.Get("Retry-After"))
 	if v == "" {
 		return 0, false
 	}
@@ -280,7 +279,7 @@ func retryMiddlewareWithSleep(p RetryPolicy, log Logger, sleepFn func(context.Co
 				case err != nil:
 					// Never retry a context cancellation/deadline; the
 					// caller has already stopped waiting.
-					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					if errorMatchesTarget(err, context.Canceled) || errorMatchesTarget(err, context.DeadlineExceeded) {
 						return resp, err
 					}
 					// Network error: only retry idempotent methods, since we

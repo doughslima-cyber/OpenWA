@@ -23,7 +23,9 @@ import { type EvaluatablePage, reportMissingCallHook } from './wwebjs-call-hook-
 import { reportRunningWebBuild } from './wwebjs-running-build';
 import { type WhatsAppWebJsConfig } from './whatsapp-web-js.adapter';
 import { AUTH_FAILURE_REASON, STALE_PROFILE_ADVICE } from '../terminal-engine-failure';
-import { wwjsAuthDir } from '../auth-dir-paths';
+import { OPENWA_WWEBJS_PAIRED_MARKER, OPENWA_WWEBJS_UNPAIRED_MARKER, wwjsAuthDir } from '../auth-dir-paths';
+import { parseWaId } from '../identity/wa-id';
+import { readWid } from '../types/whatsapp-web-js.types';
 
 /**
  * Runs in the page on every new document, before WhatsApp Web loads. whatsapp-web.js answers each unread-count
@@ -754,6 +756,7 @@ export class WwebjsLifecycle {
     // browser exists, so it cannot pull the files out from under a running Chromium.
     await removeStaleSingletonFiles(this.host.config.sessionId, this.host.config.sessionDataPath, this.host.logger);
     if (this.tearingDown) return;
+    this.markProfileUnpairedIfFresh();
     this.launching = client;
     const injects = this.followInjects(client);
     try {
@@ -909,6 +912,7 @@ export class WwebjsLifecycle {
       // 'authenticated' guard below; the normal first QR is unaffected (initialize() moves the status to
       // INITIALIZING before any client exists, so the latch is still clear).
       if (!canPublishQr()) return;
+      this.markProfileUnpairedOnUnlink();
       this.qrShown = true;
       // qrcode.toDataURL() is an awaited macrotask: a 'disconnected' (or a teardown nulling this.client)
       // that lands during the encode leaves the pre-await guard stale. Encode to a LOCAL so the stored
@@ -947,6 +951,7 @@ export class WwebjsLifecycle {
       ) {
         return;
       }
+      this.markProfilePaired();
       this.setStatus(EngineStatus.AUTHENTICATING);
       this.qrCode = null;
       this.host.scheduleReadyReconcile();
@@ -1021,9 +1026,12 @@ export class WwebjsLifecycle {
       // makes that reachable, so the guard has to be its own one-shot rather than that latch.
       if (reason === 'LOGOUT' && !this.logoutInitiated && !this.credentialTeardownStarted) {
         this.credentialTeardownStarted = true;
+        this.markProfileUnpairedOnUnlink();
         // Idempotent stand-in for the library's own rm, which we cannot get a handle on:
         // `fs.rm(force: true)` races it safely and gives the lifecycle something to await.
         this.host.getCallbacks().onCredentialTeardownStarted?.(this.host.clearLocalAuth());
+      } else if (reason === WAState.UNPAIRED || reason === WAState.UNPAIRED_IDLE) {
+        this.markProfileUnpairedOnUnlink();
       }
       // A deliberate teardown (logout/disconnect/destroy/forceDestroy via beginClientTeardown) also
       // raises this event: client.logout() triggers the in-page Cmd 'logout' → framenavigated →
@@ -1068,6 +1076,7 @@ export class WwebjsLifecycle {
       ) {
         return;
       }
+      this.markProfileUnpairedOnUnlink();
       this.host.clearReadyReconcile();
       this.setStatus(EngineStatus.FAILED);
       // Authentication failure is terminal: the stored credentials are invalid and
@@ -1310,9 +1319,14 @@ export class WwebjsLifecycle {
     )
       return;
     this.host.clearReadyReconcile();
+    this.markProfilePaired();
     try {
       const info = this.client?.info;
-      this.phoneNumber = info?.wid?.user || null;
+      const wid = info?.wid as { _serialized?: string; $1?: string; user?: string; server?: string } | undefined;
+      const widServer = wid?.server?.toLowerCase();
+      const isLidWid =
+        parseWaId(readWid(wid) ?? '').kind === 'lid' || widServer === 'lid' || widServer === 'hosted.lid';
+      this.phoneNumber = !isLidWid && wid?.user ? wid.user : null;
       this.pushName = info?.pushname || null;
       this.setStatus(EngineStatus.READY);
       this.host.getCallbacks().onReady?.(this.phoneNumber || '', this.pushName || '');
@@ -1428,7 +1442,7 @@ export class WwebjsLifecycle {
     }
   }
 
-  async logout(): Promise<void> {
+  async logout(options: { refusedLink?: boolean } = {}): Promise<void> {
     // Mark the credential removal as caller-owned before anything can emit 'disconnected'. The
     // lifecycle tracks this call's removal from the outside — SessionService passes the session name
     // to teardownEngineSafely, which registers the whole engine.logout() promise (a superset of the
@@ -1445,6 +1459,14 @@ export class WwebjsLifecycle {
     // session-level "is it started?" check cannot catch this: an engine stays registered while its
     // client is gone (a stuck-auth recovery nulls it, then waits out the reconnect backoff).
     if (!client) {
+      if (options.refusedLink) {
+        this.markProfileUnpairedOnUnlink();
+        await this.host.clearLocalAuth().catch((removal: unknown) =>
+          this.host.logger.warn('Failed to remove the credentials of a refused link', {
+            error: removal instanceof Error ? removal.message : String(removal),
+          }),
+        );
+      }
       throw new Error('No live WhatsApp Web client — the unlink was not sent');
     }
 
@@ -1453,8 +1475,12 @@ export class WwebjsLifecycle {
       // dir. The lifecycle already tracks that removal through this method's own promise (see the
       // note above logoutInitiated), so nothing is registered here.
       await client.logout();
+      this.markProfileUnpairedOnUnlink();
     } catch (error) {
       this.host.logger.warn('Logout failed:', { error: String(error) });
+      if (options.refusedLink) {
+        this.markProfileUnpairedOnUnlink();
+      }
       // Fall back to destroy so the session still dies locally — but rethrow so the caller
       // learns the unlink never reached WhatsApp: the device may still be listed under the
       // account holder's Linked Devices, and reporting success would write a false audit row.
@@ -1462,6 +1488,13 @@ export class WwebjsLifecycle {
         await client.destroy();
       } catch (destroyError) {
         this.host.logger.warn('Client destroy also failed during logout fallback', { error: String(destroyError) });
+      }
+      if (options.refusedLink) {
+        await this.host.clearLocalAuth().catch((removal: unknown) =>
+          this.host.logger.warn('Failed to remove the credentials of a refused link', {
+            error: removal instanceof Error ? removal.message : String(removal),
+          }),
+        );
       }
       throw error;
     } finally {
@@ -1519,6 +1552,65 @@ export class WwebjsLifecycle {
       proc?.kill?.('SIGKILL');
     } catch (err) {
       this.host.logger.warn('Failed to kill the browser process', { error: String(err) });
+    }
+  }
+
+  private markProfileUnpairedIfFresh(): void {
+    const dir = wwjsAuthDir(this.host.config.sessionDataPath, this.host.config.sessionId);
+    try {
+      if (fs.readdirSync(dir).length > 0) return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
+      try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      } catch {
+        return;
+      }
+    }
+    try {
+      fs.writeFileSync(path.join(dir, OPENWA_WWEBJS_UNPAIRED_MARKER), '', { flag: 'wx', mode: 0o600 });
+    } catch {
+      // Best-effort: already marked or directory unavailable.
+    }
+  }
+
+  private markProfilePaired(): void {
+    const dir = wwjsAuthDir(this.host.config.sessionDataPath, this.host.config.sessionId);
+    try {
+      if (!fs.statSync(dir).isDirectory()) return;
+    } catch {
+      return;
+    }
+    try {
+      fs.writeFileSync(path.join(dir, OPENWA_WWEBJS_PAIRED_MARKER), '', { mode: 0o600 });
+    } catch {
+      // Best-effort: profile directory may be unavailable or already being removed.
+    }
+    try {
+      fs.rmSync(path.join(dir, OPENWA_WWEBJS_UNPAIRED_MARKER), { force: true });
+    } catch {
+      // Best-effort.
+    }
+  }
+
+  private markProfileUnpairedOnUnlink(): void {
+    const dir = wwjsAuthDir(this.host.config.sessionDataPath, this.host.config.sessionId);
+    try {
+      if (!fs.statSync(dir).isDirectory()) return;
+    } catch {
+      return;
+    }
+    try {
+      // Write the unpaired marker before removing the paired marker so there is no window
+      // where a populated Chromium profile carries neither marker and reads as legacy-paired.
+      fs.writeFileSync(path.join(dir, OPENWA_WWEBJS_UNPAIRED_MARKER), '', { mode: 0o600 });
+    } catch {
+      // Best-effort.
+    }
+    try {
+      fs.rmSync(path.join(dir, OPENWA_WWEBJS_PAIRED_MARKER), { force: true });
+    } catch {
+      // Best-effort.
     }
   }
 

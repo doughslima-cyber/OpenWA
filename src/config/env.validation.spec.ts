@@ -810,6 +810,7 @@ describe('validateEnv', () => {
     ['PLUGIN_DOWNLOAD_MAX_BYTES', '5mb'],
     ['PLUGIN_STORAGE_MAX_BYTES', '50mb'],
     ['PLUGIN_CAP_TIMEOUT_MS', '30s'],
+    ['PLUGIN_REGISTRY_RESYNC_INTERVAL_MS', '15s'],
     ['TEMPLATE_RENDER_MAX_CHARS', '64k'],
     ['STORAGE_IMPORT_MAX_BYTES', '200mb'],
     ['STORAGE_IMPORT_MAX_ENTRIES', '1e5'],
@@ -868,6 +869,7 @@ describe('validateEnv', () => {
     'RATE_LIMIT_MEDIUM_TTL',
     'RATE_LIMIT_LONG_TTL',
     'INGRESS_INSTANCE_TTL',
+    'PLUGIN_REGISTRY_RESYNC_INTERVAL_MS',
   ])('rejects a %s above the Node timer ceiling', key => {
     expect(() => validateEnv({ [key]: '2147483648' })).toThrow(new RegExp(`${key} must not exceed 2147483647 ms`));
     expect(() => validateEnv({ [key]: '2147483647' })).not.toThrow();
@@ -1270,5 +1272,45 @@ describe('validateEnv pre-egress hook and browser session knobs', () => {
       bothBundledMsg = err instanceof Error ? err.message : String(err);
     }
     expect(bothBundledMsg.match(/DATABASE_SSL=true cannot reach the built-in PostgreSQL container/g)).toHaveLength(1);
+  });
+
+  it('rejects integers outside Number.MAX_SAFE_INTEGER across positive, non-negative, signed, and version checks', () => {
+    expect(() => validateEnv({ WEBHOOK_MAX_PAYLOAD_BYTES: '9007199254740992' })).toThrow(
+      /WEBHOOK_MAX_PAYLOAD_BYTES must be a positive integer/,
+    );
+    expect(() => validateEnv({ DATABASE_POOL_SIZE: '9007199254740992' })).toThrow(
+      /DATABASE_POOL_SIZE must be a non-negative integer/,
+    );
+    expect(() => validateEnv({ AUDIT_RETENTION_DAYS: '-9007199254740992' })).toThrow(
+      /AUDIT_RETENTION_DAYS must be an integer/,
+    );
+    expect(() => validateEnv({ BAILEYS_WA_VERSION: '2.3000.9007199254740992' })).toThrow(
+      /BAILEYS_WA_VERSION must be a valid WhatsApp Web version/,
+    );
+  });
+
+  it('rejects SESSION_LEASE_TTL_MS past 36500 days and avoids duplicate secondary range errors on non-decimal inputs', () => {
+    expect(() => validateEnv({ SESSION_LEASE_TTL_MS: String(36500 * 86_400_000 + 1) })).toThrow(
+      /SESSION_LEASE_TTL_MS must be at most 3153600000000 ms, 36500 days/,
+    );
+    expect(() => validateEnv({ SESSION_LEASE_TTL_MS: String(36500 * 86_400_000) })).not.toThrow();
+
+    let nonDecimalLeaseMsg = '';
+    try {
+      validateEnv({ SESSION_LEASE_TTL_MS: '1e3' });
+    } catch (err) {
+      nonDecimalLeaseMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(nonDecimalLeaseMsg).toMatch(/SESSION_LEASE_TTL_MS must be a positive integer/);
+    expect(nonDecimalLeaseMsg).not.toMatch(/less than half/);
+
+    let nonDecimalAuditMsg = '';
+    try {
+      validateEnv({ AUDIT_RETENTION_DAYS: '1e9' });
+    } catch (err) {
+      nonDecimalAuditMsg = err instanceof Error ? err.message : String(err);
+    }
+    expect(nonDecimalAuditMsg).toMatch(/AUDIT_RETENTION_DAYS must be an integer/);
+    expect(nonDecimalAuditMsg).not.toMatch(/must be at most 36500/);
   });
 });

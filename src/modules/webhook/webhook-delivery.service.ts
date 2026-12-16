@@ -51,7 +51,7 @@ import { WILDCARD_EXCLUDED_EVENTS, subscriptionCoversEvent } from '../../common/
 import { RecoveryQueue, recoveryQueueOptions, type RecoveryLoss } from '../../common/utils/recovery-queue';
 import { RecoveryJournal } from '../../common/utils/recovery-journal';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
-import { resolveNonNegativeIntEnv } from '../../config/configuration';
+import { MAX_RETENTION_MS, resolveNonNegativeIntEnv } from '../../config/configuration';
 import { warmQuery } from '../../database/off-thread-reads';
 import { isRestoreRunning } from '../../database/postgres-restore-lock';
 import { ParkedDispatch, type ParkedDispatchSteps } from './parked-dispatch';
@@ -405,7 +405,7 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
       ...recoveryQueueOptions(
         postgres,
         // The sweep's grace (WebhookReconcilerService), which the waits on PostgreSQL stay under.
-        resolveNonNegativeIntEnv(process.env.WEBHOOK_RECONCILE_GRACE_MS, 60_000),
+        Math.min(resolveNonNegativeIntEnv(process.env.WEBHOOK_RECONCILE_GRACE_MS, 60_000), MAX_RETENTION_MS),
       ),
       journal,
       // The rows every kept write lands in are in the data database, where a restore takes its lock.
@@ -1880,9 +1880,11 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
     return 'delivered';
   }
 
-  /** True while a dispatch on this node still owns the outbox row for this key. */
-  isLocallyPending(idempotencyKey: string): boolean {
-    return this.locallyPending.has(idempotencyKey);
+  /** True while a dispatch on this node still owns the outbox row for this key (and event, when given). */
+  isLocallyPending(idempotencyKey: string, event?: string): boolean {
+    return event === undefined
+      ? this.locallyPending.has(idempotencyKey)
+      : (this.locallyPending.get(idempotencyKey)?.has(event) ?? false);
   }
 
   /** See WebhookOutboxService.holdMessage. */
@@ -2181,21 +2183,52 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
 
   /** Finish a spent outbox replay budget only after its failure record is durable. */
   async recordReplayExhaustion(row: ReplayableDelivery, url: string): Promise<boolean> {
+    const heldDelivery = { sessionId: row.sessionId, event: row.event, data: row.payload };
+    if (this.isMessageHeld(row.idempotencyKey, row.webhookId, heldDelivery)) {
+      return false;
+    }
+    const changed = await this.messageChange(row.webhookId, row.idempotencyKey, {
+      sessionId: row.sessionId,
+      event: row.event,
+      baseData: row.payload,
+    });
+    if (this.isMessageHeld(row.idempotencyKey, row.webhookId, heldDelivery) || changed === 'unread') {
+      return false;
+    }
+    if (changed === null) {
+      return true;
+    }
+    let replayPayload: Record<string, unknown> | undefined = this.keepsFailurePayload() ? row.payload : undefined;
+    if (replayPayload) {
+      if (changed === 'lost') {
+        if (this.outbox.unwrittenCopy(row.webhookId, row.idempotencyKey, row.event) === null) {
+          replayPayload = undefined;
+        }
+      } else if (changed !== undefined) {
+        replayPayload = changed;
+      }
+    }
     const existing = await this.failureRepository.count({
-      where: { webhookId: row.webhookId, idempotencyKey: row.idempotencyKey, attempts: MoreThan(0) },
+      where: {
+        webhookId: row.webhookId,
+        idempotencyKey: row.idempotencyKey,
+        event: row.event,
+        attempts: MoreThan(0),
+      },
     });
     if (existing > 0) {
-      if (this.keepsFailurePayload()) {
+      if (replayPayload) {
         try {
           await this.failureRepository.update(
             {
               webhookId: row.webhookId,
               idempotencyKey: row.idempotencyKey,
+              event: row.event,
               attempts: MoreThan(0),
               payload: IsNull(),
               createdAt: MoreThan(new Date(Date.now() - this.payloadRetentionHours() * 60 * 60 * 1000)),
             },
-            { payload: row.payload } as QueryDeepPartialEntity<WebhookDeliveryFailure>,
+            { payload: replayPayload } as QueryDeepPartialEntity<WebhookDeliveryFailure>,
           );
         } catch (error) {
           this.logger.error(
@@ -2210,7 +2243,7 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
     // A delivery that was shed or refused before sending was recorded with its reason as an attempts-0 row,
     // which the terminal row below replaces; keep that reason on it.
     const unsent = await this.failureRepository.findOne({
-      where: { webhookId: row.webhookId, idempotencyKey: row.idempotencyKey, attempts: 0 },
+      where: { webhookId: row.webhookId, idempotencyKey: row.idempotencyKey, event: row.event, attempts: 0 },
       select: { id: true, lastError: true },
     });
     const recorded = await recordWebhookDeliveryFailure(this.failureRepository, this.logger, {
@@ -2223,9 +2256,7 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
       lastError: unsent?.lastError
         ? `Webhook replay budget exhausted; last error: ${unsent.lastError}`
         : 'Webhook replay budget exhausted',
-      ...(this.keepsFailurePayload()
-        ? { payload: row.payload, payloadRetentionHours: this.payloadRetentionHours() }
-        : {}),
+      ...(replayPayload ? { payload: replayPayload, payloadRetentionHours: this.payloadRetentionHours() } : {}),
     });
     if (recorded === true) incrementWebhookDeliveryFailures();
     return recorded !== null;
@@ -2249,7 +2280,7 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
       yieldSlot: ctx.yieldSlot,
       baseData: ctx.fromKeptCopy ? undefined : ctx.baseData,
       storedHash: ctx.storedHash,
-      replayData: this.keepsFailurePayload() ? ctx.baseData : undefined,
+      replayData: !ctx.fromKeptCopy && this.keepsFailurePayload() ? ctx.baseData : undefined,
       singleAttempt: ctx.singleAttempt || ctx.oneDirectAttempt,
       signal: ctx.signal,
       copyLost: ctx.copyLost,
@@ -2420,7 +2451,13 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
         }
         // A delivered event must not stay listed as lost: a replay of a shed, refused or failed
         // dispatch, or a re-emitted event, reuses the key an earlier failure row was filed under.
-        await clearDeliveryFailureRows(this.failureRepository, this.logger, webhook.id, payload.idempotencyKey);
+        await clearDeliveryFailureRows(
+          this.failureRepository,
+          this.logger,
+          webhook.id,
+          payload.idempotencyKey,
+          payload.event,
+        );
 
         this.logger.debug(`Webhook delivered to ${webhook.id}`, {
           webhookId: webhook.id,
@@ -2458,11 +2495,20 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
             baseData,
             storedHash,
           });
-          if (changed === 'lost') {
+          if (
+            this.isMessageHeld(payload.idempotencyKey, webhook.id, {
+              sessionId: payload.sessionId,
+              event: payload.event,
+              data: baseData,
+            }) ||
+            changed === 'unread'
+          ) {
+            replayData = undefined;
+          } else if (changed === 'lost') {
             if (this.outbox.unwrittenCopy(webhook.id, payload.idempotencyKey, payload.event) === null) {
               replayData = undefined;
             }
-          } else if (changed !== undefined && changed !== 'unread') replayData = changed ?? undefined;
+          } else if (changed !== undefined) replayData = changed ?? undefined;
         }
         const recorded = await recordTerminalFailure(this.failureRepository, this.logger, {
           webhookId: webhook.id,
@@ -2495,7 +2541,14 @@ export class WebhookDeliveryService implements OnModuleInit, OnModuleDestroy {
     replayData?: Record<string, unknown>,
   ): Promise<Error> {
     const error = new Error(LOST_COPY_ERROR);
-    const kept = replayData && this.outbox.unwrittenCopy(webhook.id, payload.idempotencyKey, payload.event) !== null;
+    const kept =
+      replayData &&
+      this.outbox.unwrittenCopy(webhook.id, payload.idempotencyKey, payload.event) !== null &&
+      !this.isMessageHeld(payload.idempotencyKey, webhook.id, {
+        sessionId: payload.sessionId,
+        event: payload.event,
+        data: replayData,
+      });
     const recorded = await recordTerminalFailure(this.failureRepository, this.logger, {
       webhookId: webhook.id,
       sessionId: payload.sessionId,

@@ -149,6 +149,8 @@ async function bootstrap() {
     );
   }
 
+  const nonBlank = (value?: string): string | undefined => (value?.trim() ? value : undefined);
+
   // Fail fast: never start production with default/placeholder secrets.
   assertNoDefaultSecretsInProduction({
     nodeEnv: process.env.NODE_ENV,
@@ -164,8 +166,8 @@ async function bootstrap() {
     s3Endpoint: process.env.S3_ENDPOINT,
     // Mirror storage.service's canonical-with-legacy fallback so the guard inspects the var the app
     // actually uses (it reads S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY first).
-    s3AccessKey: process.env.S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY,
-    s3SecretKey: process.env.S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_KEY,
+    s3AccessKey: nonBlank(process.env.S3_ACCESS_KEY_ID) || nonBlank(process.env.S3_ACCESS_KEY),
+    s3SecretKey: nonBlank(process.env.S3_SECRET_ACCESS_KEY) || nonBlank(process.env.S3_SECRET_KEY),
     apiMasterKey: process.env.API_MASTER_KEY,
     allowDevApiKey: process.env.ALLOW_DEV_API_KEY,
     redisPassword: process.env.REDIS_PASSWORD,
@@ -328,7 +330,7 @@ async function bootstrap() {
   // Advertise the configured public URL, matching the AuthService banner (auth.service.ts). A bare
   // `localhost` literal here contradicted that banner and read as "the UI is pinned to localhost",
   // sending #731 chasing BASE_URL/BIND_HOST/API_PORT instead of the real cause.
-  const publicUrl = process.env.BASE_URL || `http://localhost:${port}`;
+  const publicUrl = process.env.BASE_URL?.trim() || `http://localhost:${port}`;
 
   bootstrapLogger.log(`OpenWA is running on: ${publicUrl}`);
   if (swaggerEnabled) {

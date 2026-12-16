@@ -32,7 +32,12 @@ interface StoredMessageSecret {
 
 interface PendingFlusher {
   folder: string;
-  flush: () => Promise<void>;
+  flush: () => Promise<boolean>;
+}
+
+interface OpenAuthStore {
+  folder: string;
+  discard: () => void;
 }
 
 /**
@@ -41,6 +46,7 @@ interface PendingFlusher {
  */
 const fileChains = new Map<string, Promise<unknown>>();
 const pendingFlushers = new Set<PendingFlusher>();
+const openStores = new Set<OpenAuthStore>();
 
 function isInsideFolder(file: string, folder: string): boolean {
   const rel = path.relative(path.resolve(folder), path.resolve(file));
@@ -62,10 +68,20 @@ function serialized<T>(file: string, task: () => Promise<T>): Promise<T> {
   return run;
 }
 
-async function flushPendingSecretsInFolder(folder: string): Promise<boolean> {
+async function flushPendingSecretsInFolder(folder: string, visited: Set<PendingFlusher>): Promise<boolean> {
   const flushes: Promise<unknown>[] = [];
   for (const flusher of [...pendingFlushers]) {
-    if (isInsideFolder(flusher.folder, folder)) flushes.push(flusher.flush());
+    if (visited.has(flusher) || !isInsideFolder(flusher.folder, folder)) continue;
+    flushes.push(
+      flusher.flush().then(
+        ok => {
+          if (!ok) visited.add(flusher);
+        },
+        () => {
+          visited.add(flusher);
+        },
+      ),
+    );
   }
   if (flushes.length === 0) return false;
   await Promise.allSettled(flushes);
@@ -78,8 +94,9 @@ async function flushPendingSecretsInFolder(folder: string): Promise<boolean> {
  * either new debounced flushers or file-chain operations remain.
  */
 export async function drainAuthFolder(folder: string): Promise<void> {
+  const visited = new Set<PendingFlusher>();
   for (;;) {
-    const flushed = await flushPendingSecretsInFolder(folder);
+    const flushed = await flushPendingSecretsInFolder(folder, visited);
     const pending: Promise<unknown>[] = [];
     for (const [file, chain] of fileChains) {
       if (isInsideFolder(file, folder)) pending.push(chain);
@@ -108,7 +125,7 @@ async function writeFileAtomic(file: string, data: string): Promise<void> {
     }
     await fsp.rename(tmp, file);
   } catch (err) {
-    await fsp.rm(tmp, { force: true });
+    await fsp.rm(tmp, { force: true }).catch(() => undefined);
     throw err;
   }
 }
@@ -174,6 +191,7 @@ export async function useAtomicMultiFileAuthState(
   // A backslash separates path parts on Windows, as a slash does everywhere.
   const filePath = (file: string): string => path.join(folder, fixFileName(file));
   let closed = false;
+  let discarded = false;
   const inFlight = new Set<Promise<unknown>>();
   const track = <T>(work: Promise<T>): Promise<T> => {
     const settled = work.then(
@@ -256,31 +274,37 @@ export async function useAtomicMultiFileAuthState(
 
   const flusher: PendingFlusher = {
     folder,
-    flush: () => (secretsDirty ? flushSecrets(false) : Promise.resolve()),
+    flush: () => (secretsDirty ? flushSecrets(false) : Promise.resolve(true)),
   };
 
-  const flushSecrets = (allowWhileClosing = false): Promise<void> => {
+  const flushSecrets = (allowWhileClosing = false): Promise<boolean> => {
     clearSecretsTimer();
     pendingFlushers.delete(flusher);
-    if (!secretsDirty) return Promise.resolve();
-    if (closed && !allowWhileClosing) return Promise.resolve();
+    if (!secretsDirty) return Promise.resolve(true);
+    if (closed && !allowWhileClosing) return Promise.resolve(true);
     secretsDirty = false;
     const empty = secrets.size === 0;
     const json = empty ? '' : serializeSecrets();
     return track(
       serialized(secretsFile, async () => {
+        if (discarded) return true;
         try {
           if (empty) {
             await fsp.rm(secretsFile, { force: true });
           } else {
             await writeFileAtomic(secretsFile, json);
           }
+          return true;
         } catch (err) {
-          if (!closed) secretsDirty = true;
+          if (!closed) {
+            secretsDirty = true;
+            pendingFlushers.add(flusher);
+          }
           logger.warn('Failed to persist Baileys message secrets', {
             file: secretsFile,
             error: err instanceof Error ? err.message : String(err),
           });
+          return false;
         }
       }),
     );
@@ -298,9 +322,28 @@ export async function useAtomicMultiFileAuthState(
     secretsFlushTimer.unref();
   };
 
+  const discard = (): void => {
+    closed = true;
+    discarded = true;
+    secretsDirty = false;
+    clearSecretsTimer();
+    pendingFlushers.delete(flusher);
+    secrets.clear();
+    openStores.delete(storeHandle);
+  };
+
+  const storeHandle: OpenAuthStore = {
+    folder,
+    discard,
+  };
+
   const close = async (): Promise<void> => {
     if (closed) {
-      await Promise.allSettled([...inFlight]);
+      try {
+        await Promise.allSettled([...inFlight]);
+      } finally {
+        openStores.delete(storeHandle);
+      }
       await drainAuthFolder(folder);
       return;
     }
@@ -310,7 +353,11 @@ export async function useAtomicMultiFileAuthState(
     if (secretsDirty) {
       void flushSecrets(true);
     }
-    await Promise.allSettled([...inFlight]);
+    try {
+      await Promise.allSettled([...inFlight]);
+    } finally {
+      openStores.delete(storeHandle);
+    }
     await drainAuthFolder(folder);
   };
 
@@ -321,6 +368,12 @@ export async function useAtomicMultiFileAuthState(
     );
   }
   if (!folderInfo) await fsp.mkdir(folder, { recursive: true });
+
+  const discardOpenStoresInFolder = (): void => {
+    for (const store of [...openStores]) {
+      if (isInsideFolder(store.folder, folder)) store.discard();
+    }
+  };
 
   const credsFile = filePath('creds.json');
   let credsQuarantined = false;
@@ -338,13 +391,31 @@ export async function useAtomicMultiFileAuthState(
     } catch {
       parsed = undefined;
     }
-    // Baileys dereferences creds unconditionally, so `null` or a bare value is as unusable as bad JSON.
-    if (parsed && typeof parsed === 'object') return parsed as AuthenticationCreds;
+    // Baileys dereferences creds unconditionally, so `null`, an array, or a bare value is as unusable as bad JSON.
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as AuthenticationCreds;
+    // Discard prior open stores and drain non-creds file chains before moving files aside so in-flight Signal key
+    // writes settle and are quarantined with the corrupt identity.
+    const credsKey = path.resolve(credsFile);
+    for (;;) {
+      discardOpenStoresInFolder();
+      const pending: Promise<unknown>[] = [];
+      for (const [file, chain] of fileChains) {
+        if (file !== credsKey && isInsideFolder(file, folder)) pending.push(chain);
+      }
+      if (pending.length === 0) break;
+      await Promise.allSettled(pending);
+    }
     // Move the key files aside too: a new identity must not reuse the old one's Signal sessions and pre-keys.
     const quarantined = await fsp.mkdtemp(path.join(folder, `corrupt-${Date.now()}-`));
     for (const entry of await fsp.readdir(folder)) {
       const from = path.join(folder, entry);
-      if (!entry.startsWith('corrupt-') && from !== credsFile) await fsp.rename(from, path.join(quarantined, entry));
+      if (!entry.startsWith('corrupt-') && from !== credsFile) {
+        try {
+          await fsp.rename(from, path.join(quarantined, entry));
+        } catch (err) {
+          if (!isMissing(err)) throw err;
+        }
+      }
     }
     // creds.json goes last: an interrupted move keeps the trigger in place, so the next connect quarantines again.
     await fsp.rename(credsFile, path.join(quarantined, 'creds.json'));
@@ -356,10 +427,20 @@ export async function useAtomicMultiFileAuthState(
   });
 
   // Flush any prior open instance's pending debounced message-secret writes for this folder before reading
-  // message-secrets.json (reconnect opens the next auth state before closing the previous one).
+  // message-secrets.json (reconnect opens the next auth state before closing the previous one). When creds.json
+  // was just quarantined, prior open instances and non-creds chains were already discarded and drained while
+  // holding credsFile, so skip flushing to avoid touching a store opened right behind this one.
   if (!credsQuarantined) {
-    while (await flushPendingSecretsInFolder(folder)) {
-      // Drain until no debounced flusher remains queued for this folder.
+    const visited = new Set<PendingFlusher>();
+    const secretsKey = path.resolve(secretsFile);
+    for (;;) {
+      const flushed = await flushPendingSecretsInFolder(folder, visited);
+      const inFlightSecrets = fileChains.get(secretsKey);
+      if (inFlightSecrets) {
+        await inFlightSecrets.catch(() => undefined);
+        continue;
+      }
+      if (!flushed) break;
     }
   }
 
@@ -492,6 +573,8 @@ export async function useAtomicMultiFileAuthState(
       yield { id: decodeIdForType(String(type), encodedId), filename };
     }
   }
+
+  openStores.add(storeHandle);
 
   return {
     state: {

@@ -19,6 +19,7 @@ import {
 } from './baileys-message-mapper';
 import { BAILEYS_QUERY_BUDGET_MS, withQueryDeadline } from './baileys-query-deadline';
 import { isDroppedEphemeral } from './inbound-media-cap';
+import { parseBaileysNumber } from './baileys-number';
 import { type createLogger } from '../../common/services/logger.service';
 
 /**
@@ -65,7 +66,7 @@ export interface BaileysHistoryHost {
   getStoredWriteGeneration?(): number;
 }
 
-const TWO_PWR_32 = 0x100000000;
+export { parseBaileysNumber };
 
 /**
  * Timestamp shapes produced by Baileys protobuf messages and JSON/BufferJSON round-trips:
@@ -84,31 +85,9 @@ export type BaileysTimestamp =
  * absent or unusable value falls back to `fallback` when provided, or current unix seconds otherwise.
  */
 export function toUnixSeconds(ts: BaileysTimestamp, fallback?: number): number {
-  const defaultValue = (): number => (fallback !== undefined ? fallback : Math.floor(Date.now() / 1000));
-  if (ts == null) {
-    return defaultValue();
-  }
-  if (typeof ts === 'number') {
-    return Number.isFinite(ts) ? ts : defaultValue();
-  }
-  if (typeof ts === 'string') {
-    if (ts.trim() === '') return defaultValue();
-    const parsed = Number(ts);
-    return Number.isFinite(parsed) ? parsed : defaultValue();
-  }
-  if (typeof ts === 'object') {
-    if ('toNumber' in ts && typeof ts.toNumber === 'function') {
-      const converted = ts.toNumber();
-      return Number.isFinite(converted) ? converted : defaultValue();
-    }
-    if ('low' in ts && 'high' in ts && typeof ts.low === 'number' && typeof ts.high === 'number') {
-      if (!Number.isFinite(ts.low) || !Number.isFinite(ts.high)) return defaultValue();
-      const high = ts.unsigned ? ts.high >>> 0 : ts.high | 0;
-      const converted = high * TWO_PWR_32 + (ts.low >>> 0);
-      return Number.isFinite(converted) ? converted : defaultValue();
-    }
-  }
-  return defaultValue();
+  const parsed = parseBaileysNumber(ts);
+  if (parsed !== undefined) return parsed;
+  return fallback !== undefined ? fallback : Math.floor(Date.now() / 1000);
 }
 
 /**

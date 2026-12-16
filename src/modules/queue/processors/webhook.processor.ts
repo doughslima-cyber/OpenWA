@@ -378,7 +378,7 @@ export class WebhookProcessor extends WorkerHost {
     // A delivered event must not stay listed as lost. A failure row exists for it only when an
     // earlier dispatch of the same delivery was shed, refused or failed before this job ran. An
     // indexed delete that usually matches nothing.
-    await clearDeliveryFailureRows(this.failureRepository, this.logger, webhookId, payload.idempotencyKey);
+    await clearDeliveryFailureRows(this.failureRepository, this.logger, webhookId, payload.idempotencyKey, event);
 
     // Execute hook after successful delivery
     await this.hookManager.execute(
@@ -625,7 +625,7 @@ export class WebhookProcessor extends WorkerHost {
 
   /**
    * The pre-hook event data a terminal row keeps for a redrive: a message delivery's as a change rewrote its outbox row,
-   * none once the message was taken back, and the job's own copy otherwise (or when the row cannot be read).
+   * none once the message was taken back or when the row cannot be read, and the job's own copy otherwise.
    */
   private async replayCopy(
     job: Job<WebhookJobData>,
@@ -640,7 +640,7 @@ export class WebhookProcessor extends WorkerHost {
       held = await this.outbox.currentMessagePayload(webhookId, payload.idempotencyKey, event);
     } catch (error) {
       if (throwOnTransient && isTransient(error)) throw error;
-      held = undefined;
+      return undefined;
     }
     if (held === null) return undefined;
     const named =

@@ -4,7 +4,8 @@ import type { WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
 import type { EventResponseEvent, PollVoteEvent } from '../interfaces/whatsapp-engine.interface';
 import { extractBaileysRawPoll, keyParticipant, mapBaileysEventResponseType } from './baileys-message-mapper';
 import { boundPollOptions, boundPollText } from './message-mapper';
-import { toUnixSeconds } from './baileys-history';
+import { toUnixSeconds, type BaileysTimestamp } from './baileys-history';
+import { parseBaileysNumber } from './baileys-number';
 import { bytesOf, hasSecretPayloadBounds, messageSecretOf } from './baileys-secret-payload';
 import { chatKind } from '../identity/wa-id';
 import {
@@ -378,6 +379,7 @@ export class BaileysPollEventResponses {
     const envelope = rsvp.eventResponseMessageKey;
     if (!callback || !eventKey?.id || !eventKey.remoteJid || !envelope?.id) return;
     const generation = redelivered?.generation ?? this.guard.getStoredWriteGeneration();
+    if (generation !== this.guard.getStoredWriteGeneration()) return;
     // Learned before any id below is canonicalized, as an inbound message does, so a guest answering
     // for the first time is not reported by lid once and by phone number afterwards.
     this.host.recordKeyLidMappings(envelope);
@@ -487,20 +489,11 @@ export class BaileysPollEventResponses {
   }
 
   private toPollVoteTimestampMs(
-    senderTimestampMs: number | string | { toNumber?: () => number } | null | undefined,
-    fallbackSeconds: number | string | { toNumber(): number } | null | undefined,
+    senderTimestampMs: BaileysTimestamp | { toNumber?: () => number } | bigint,
+    fallbackSeconds: BaileysTimestamp,
   ): number {
-    if (senderTimestampMs != null) {
-      const ms =
-        typeof senderTimestampMs === 'number'
-          ? senderTimestampMs
-          : typeof senderTimestampMs === 'object'
-            ? typeof senderTimestampMs.toNumber === 'function'
-              ? senderTimestampMs.toNumber()
-              : Number.NaN
-            : Number(senderTimestampMs);
-      if (Number.isFinite(ms) && ms > 0) return Math.floor(ms);
-    }
+    const ms = parseBaileysNumber(senderTimestampMs);
+    if (ms !== undefined && ms > 0) return Math.floor(ms);
     const msgSeconds = toUnixSeconds(fallbackSeconds);
     return msgSeconds > 0 ? msgSeconds * 1000 : Date.now();
   }

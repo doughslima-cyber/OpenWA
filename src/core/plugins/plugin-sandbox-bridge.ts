@@ -432,13 +432,27 @@ export class PluginSandboxBridge {
       void host.terminate().catch(() => undefined);
     };
 
-    const host: PluginWorkerHost = this.createHost(
-      (verb, args, dispatchContext, signal) =>
+    const capDispatcher: CapabilityDispatcher = Object.assign(
+      (
+        verb: string,
+        args: unknown[],
+        dispatchContext?: { sessionId?: string; instanceId?: string },
+        signal?: AbortSignal,
+      ) =>
         dispatchContext
           ? this.capabilities.runWithDispatchContext(dispatchContext, () =>
               dispatchCapabilityVerb(context, verb, args, signal),
             )
           : dispatchCapabilityVerb(context, verb, args, signal),
+      {
+        assertAuthorized: (verb: string): void => {
+          this.capabilities.assertVerbPermission(plugin.manifest, verb);
+        },
+      },
+    );
+
+    const host: PluginWorkerHost = this.createHost(
+      capDispatcher,
       onHookSubscribe,
       onWebhookSubscribe,
       onLog,
@@ -534,12 +548,18 @@ export class PluginSandboxBridge {
     const subscribedEvents = new Map<HookEvent, { hookId: string; priority: number }>();
     let unknownEventWarned = false;
     return (event: string, rawPriority?: number): void => {
-      if (!isKnownHookEvent(event)) {
+      if (typeof event !== 'string' || !isKnownHookEvent(event)) {
         if (!unknownEventWarned) {
           unknownEventWarned = true; // warn at most once per plugin so a flood isn't a log-flood vector
+          const safeEvent =
+            typeof event !== 'string'
+              ? '[non-string hook event]'
+              : event.length > SANDBOX_LOG_MAX_MESSAGE_LENGTH
+                ? `${event.slice(0, SANDBOX_LOG_MAX_MESSAGE_LENGTH)}...[truncated]`
+                : event;
           this.logger.warn(`Sandboxed plugin ${pluginId} subscribed to an unknown hook event; ignoring`, {
             pluginId,
-            event,
+            event: safeEvent,
             action: 'sandbox_unknown_hook_event',
           });
         }

@@ -80,7 +80,7 @@
 #       around the workspace, the data dir or the home directory, before it replaces anything (the
 #       data-dir safety snapshot is taken first; the / cases are skipped where a user can write /); on a
 #       filesystem that ignores case or Unicode form, the workspace's parent typed in another spelling
-#   (ao) restore refuses an archive member named ../x, a/../x, a/.. or /x before it extracts anything
+#   (ao) restore refuses an archive member named .., ../x, a/../x, a/.. or /x before it extracts anything
 #   (ap) a restore over files other users can read leaves the databases, the admin key and
 #       .env.generated at mode 600
 #   (aq) a restore removes the -wal, -shm and -journal of every database it replaces, beside the file a
@@ -131,6 +131,12 @@
 #       (skipped without sqlite3)
 #   (bf) restore.sh stages SQLite replacements through .restore-tmp + atomic mv and prints the safety snapshot path
 #       from its ERR trap when apply fails mid-way
+#   (bg) restore.sh refuses directory targets for database.sql and .env.generated in preflight, stages
+#       .api-key, .env.generated, and database.sql through mode-0600 sibling .restore-tmp.$$ files before
+#       atomic mv, and cleans up temp files on mid-copy failure
+#   (bh) restore.sh snapshots external symlink targets for .env.generated and database.sql, refuses
+#       dangling symlinks in preflight without replacing them or taking snapshots, and cleans up
+#       PID-suffixed .restore-tmp.$$ files on chmod/mv failures
 #
 # Usage: ./scripts/smoke-test-backup-restore.sh
 # Requires: bash, tar, node (restore.sh path resolution). sqlite3 is optional (see (c) and (k)).
@@ -2641,11 +2647,18 @@ AO_LISTING="$(tar -tzf "$AO/dotdot-end.tar.gz" 2>/dev/null)" || fail "(ao) could
 if ! grep -qx 'a/\.\.' <<<"$AO_LISTING"; then
   fail "(ao) could not build an archive with a member named a/.."
 fi
+tar -czPf "$AO/dotdot-bare.tar.gz" -C "$AO/stage" --transform 's,^b\.txt$,..,' b.txt 2>/dev/null ||
+  tar -czPf "$AO/dotdot-bare.tar.gz" -C "$AO/stage" -s ',^b\.txt$,..,' b.txt
+AO_BARE_LISTING="$(tar -tzf "$AO/dotdot-bare.tar.gz" 2>/dev/null)" || fail "(ao) could not list the bare .. archive"
+if ! grep -qx '\.\.' <<<"$AO_BARE_LISTING"; then
+  fail "(ao) could not build an archive with a member named .."
+fi
+refused_restore "$AO" "ao: .." 'unsafe path in backup archive: ..' "$AO/work" "$AO/dotdot-bare.tar.gz"
 refused_restore "$AO" "ao: ../x" 'unsafe path in backup archive: ../escape.txt' "$AO/work" "$AO/dotdot.tar.gz"
 refused_restore "$AO" "ao: a/../x" 'unsafe path in backup archive: a/../b.txt' "$AO/work" "$AO/inner.tar.gz"
 refused_restore "$AO" "ao: a/.." 'unsafe path in backup archive: a/..' "$AO/work" "$AO/dotdot-end.tar.gz"
 refused_restore "$AO" "ao: /x" "unsafe path in backup archive: $AO/abs/member.txt" "$AO/work" "$AO/abs.tar.gz"
-pass "(ao) an archive member named ../x, a/../x, a/.. or /x is refused from the listing"
+pass "(ao) an archive member named .., ../x, a/../x, a/.. or /x is refused from the listing"
 
 echo ""
 echo "==> (ap) a restore over files other users can read leaves them at mode 600"
@@ -2683,7 +2696,24 @@ for f in main.sqlite openwa.sqlite .api-key .env.generated; do
     fail "(ap) the restored $f is not mode 600"
   fi
 done
-pass "(ap) the databases, the admin key and .env.generated come back at mode 600 over looser files"
+mkdir -p "$AP/pg-src" "$AP/pg-live/data"
+make_fixture "$AP/pg-src/main.sqlite" "ap-pg-main"
+printf -- '-- archive dump\n' >"$AP/pg-src/database.sql"
+tar -czf "$AP/pg.tar.gz" -C "$AP/pg-src" .
+printf -- '-- old dump\n' >"$AP/pg-live/data/database.sql"
+chmod 644 "$AP/pg-live/data/database.sql"
+(
+  cd "$AP/pg-live"
+  umask 0022
+  "$RESTORE" "$AP/pg.tar.gz" --force >/dev/null
+)
+if [ "$(cat "$AP/pg-live/data/database.sql")" != "-- archive dump" ]; then
+  fail "(ap) the restore did not replace database.sql"
+fi
+if [ -z "$(find "$AP/pg-live/data/database.sql" -maxdepth 0 -perm 600)" ]; then
+  fail "(ap) the restored database.sql is not mode 600"
+fi
+pass "(ap) the databases, the admin key, .env.generated and database.sql come back at mode 600 over looser files"
 
 echo ""
 echo "==> (aq) every sidecar of a replaced database goes, and an external database's are snapshotted"
@@ -3828,7 +3858,7 @@ cat >"$BF/bin/cp" <<EOF
 #!/bin/sh
 for arg in "\$@"; do
   case "\$arg" in
-    *openwa.sqlite.restore-tmp)
+    *openwa.sqlite.restore-tmp.*)
       echo "simulated disk full on openwa.sqlite.restore-tmp" >&2
       exit 1
       ;;
@@ -3847,7 +3877,7 @@ fi
 if ! grep -qF 'pre-restore data dir snapshot is preserved at:' <<<"$OUT_BF"; then
   fail "(bf) restore ERR trap did not print the safety snapshot path on mid-apply failure: $OUT_BF"
 fi
-if [ -e "$BF/dst/data/openwa.sqlite.restore-tmp" ] || [ -e "$BF/dst/data/main.sqlite.restore-tmp" ]; then
+if [ -n "$(ls "$BF/dst/data"/*.restore-tmp* 2>/dev/null || true)" ]; then
   fail "(bf) leftover .restore-tmp file was not cleaned up"
 fi
 if [ "$(db_fingerprint "$BF/dst/data/openwa.sqlite")" != "bf-live-data" ]; then
@@ -3861,6 +3891,255 @@ if ! grep -qF "$SAFETY_BF" <<<"$OUT_BF" && ! grep -qF "$(basename "$SAFETY_BF")"
   fail "(bf) ERR trap output did not name the safety snapshot ($SAFETY_BF): $OUT_BF"
 fi
 pass "(bf) restore.sh uses atomic .restore-tmp + mv and reports the safety snapshot path on apply failure"
+
+echo ""
+echo "==> (bg) restore.sh refuses directory targets for database.sql/.env.generated and stages private files at 0600"
+BG="$WORK/bg"
+mkdir -p "$BG/src" "$BG/dir-env/data/.env.generated" "$BG/dir-sql/data/database.sql" "$BG/atomic/data" "$BG/fail/data" "$BG/bin" "$BG/bin-fail"
+make_fixture "$BG/src/main.sqlite" "bg-archive-main"
+printf 'bg-archive-key\n' >"$BG/src/.api-key"
+printf 'LOG_LEVEL=info\n' >"$BG/src/.env.generated"
+printf -- '-- bg archive dump\n' >"$BG/src/database.sql"
+tar -czf "$BG/archive.tar.gz" -C "$BG/src" .
+
+# Preflight refuses when .env.generated or database.sql is a directory, before taking any snapshot.
+printf 'keep\n' >"$BG/dir-env/data/.env.generated/keep"
+set +e
+OUT_BG_ENV="$(cd "$BG/dir-env" && "$RESTORE" "$BG/archive.tar.gz" --force 2>&1)"
+RC_BG_ENV=$?
+set -e
+if [ "$RC_BG_ENV" -eq 0 ] ||
+  ! grep -qF 'refusing to replace dashboard-generated configuration target that is a directory' <<<"$OUT_BG_ENV" ||
+  [ -n "$(ls -d "$BG/dir-env"/data.pre-restore-* 2>/dev/null || true)" ] ||
+  [ ! -f "$BG/dir-env/data/.env.generated/keep" ]; then
+  fail "(bg) restore did not refuse directory .env.generated cleanly in preflight (rc $RC_BG_ENV): $OUT_BG_ENV"
+fi
+
+printf 'keep\n' >"$BG/dir-sql/data/database.sql/keep"
+set +e
+OUT_BG_SQL="$(cd "$BG/dir-sql" && "$RESTORE" "$BG/archive.tar.gz" --force 2>&1)"
+RC_BG_SQL=$?
+set -e
+if [ "$RC_BG_SQL" -eq 0 ] ||
+  ! grep -qF 'refusing to replace PostgreSQL dump target that is a directory' <<<"$OUT_BG_SQL" ||
+  [ -n "$(ls -d "$BG/dir-sql"/data.pre-restore-* 2>/dev/null || true)" ] ||
+  [ ! -f "$BG/dir-sql/data/database.sql/keep" ]; then
+  fail "(bg) restore did not refuse directory database.sql cleanly in preflight (rc $RC_BG_SQL): $OUT_BG_SQL"
+fi
+
+# Overwriting 0644 files stages via mode-0600 sibling .restore-tmp.$$ BEFORE cp runs (zero 0644 window).
+printf 'bg-old-key\n' >"$BG/atomic/data/.api-key"
+printf 'LOG_LEVEL=debug\n' >"$BG/atomic/data/.env.generated"
+printf -- '-- bg old dump\n' >"$BG/atomic/data/database.sql"
+chmod 644 "$BG/atomic/data/.api-key" "$BG/atomic/data/.env.generated" "$BG/atomic/data/database.sql"
+BG_CP_LOG="$BG/cp-trace.log"
+cat >"$BG/bin/cp" <<EOF
+#!/bin/sh
+last=""
+for arg in "\$@"; do
+  last="\$arg"
+done
+case "\$last" in
+  */.api-key|*/.env.generated|*/database.sql)
+    echo "DIRECT_WRITE:\$last" >>"$BG_CP_LOG"
+    ;;
+  */.api-key.restore-tmp.*|*/.env.generated.restore-tmp.*|*/database.sql.restore-tmp.*)
+    if [ -n "\$(find "\$last" -maxdepth 0 -perm 600 2>/dev/null)" ]; then
+      echo "TEMP_0600:\$(basename "\$last")" >>"$BG_CP_LOG"
+    else
+      echo "TEMP_BAD_MODE:\$(basename "\$last")" >>"$BG_CP_LOG"
+    fi
+    ;;
+esac
+exec "$REAL_CP" "\$@"
+EOF
+chmod +x "$BG/bin/cp"
+(
+  cd "$BG/atomic"
+  umask 0022
+  PATH="$BG/bin:$PATH" "$RESTORE" "$BG/archive.tar.gz" --force >/dev/null
+)
+if grep -qF 'DIRECT_WRITE:' "$BG_CP_LOG" || grep -qF 'TEMP_BAD_MODE:' "$BG_CP_LOG"; then
+  fail "(bg) private file write bypassed 0600 temp staging: $(cat "$BG_CP_LOG")"
+fi
+for f in .api-key .env.generated database.sql; do
+  if ! grep -qF "TEMP_0600:$f.restore-tmp." "$BG_CP_LOG"; then
+    fail "(bg) $f was not staged into a pre-0600 sibling temp file: $(cat "$BG_CP_LOG")"
+  fi
+  if [ -z "$(find "$BG/atomic/data/$f" -maxdepth 0 -perm 600)" ]; then
+    fail "(bg) restored $f is not mode 600"
+  fi
+done
+if [ "$(cat "$BG/atomic/data/.api-key")" != "bg-archive-key" ] ||
+  [ "$(cat "$BG/atomic/data/.env.generated")" != "LOG_LEVEL=info" ] ||
+  [ "$(cat "$BG/atomic/data/database.sql")" != "-- bg archive dump" ]; then
+  fail "(bg) atomic private file contents were not restored"
+fi
+
+# Mid-copy failure removes the temp file and leaves the pre-existing target file untouched.
+printf -- '-- bg intact dump\n' >"$BG/fail/data/database.sql"
+chmod 644 "$BG/fail/data/database.sql"
+cat >"$BG/bin-fail/cp" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    *database.sql.restore-tmp.*)
+      echo "simulated disk full on database.sql temp" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$REAL_CP" "\$@"
+EOF
+chmod +x "$BG/bin-fail/cp"
+set +e
+OUT_BG_FAIL="$(cd "$BG/fail" && PATH="$BG/bin-fail:$PATH" "$RESTORE" "$BG/archive.tar.gz" --force 2>&1)"
+RC_BG_FAIL=$?
+set -e
+if [ "$RC_BG_FAIL" -eq 0 ]; then
+  fail "(bg) restore succeeded despite simulated failure writing database.sql temp: $OUT_BG_FAIL"
+fi
+if [ -n "$(ls "$BG/fail/data"/database.sql.restore-tmp.* 2>/dev/null || true)" ]; then
+  fail "(bg) leftover database.sql temp file was not cleaned up"
+fi
+if [ "$(cat "$BG/fail/data/database.sql")" != "-- bg intact dump" ]; then
+  fail "(bg) database.sql was modified despite failed temp copy"
+fi
+pass "(bg) restore.sh refuses directory targets for .env.generated/database.sql and atomically stages private files at 0600"
+
+echo ""
+echo "==> (bh) external symlink snapshots for .env.generated/database.sql, dangling symlink refusal, and chmod/mv temp cleanup"
+BH="$WORK/bh"
+mkdir -p "$BH/src/sessions/s1" "$BH/ext" "$BH/snap-dst/data" "$BH/snaps" "$BH/dangling" "$BH/mv-fail/data" "$BH/chmod-fail/data" "$BH/db-mv-fail/data" "$BH/bin-mv" "$BH/bin-chmod" "$BH/bin-db-mv"
+make_fixture "$BH/src/main.sqlite" "bh-archive-main"
+make_fixture "$BH/src/openwa.sqlite" "bh-archive-data"
+printf 'bh-archive-session\n' >"$BH/src/sessions/s1/marker"
+printf 'bh-archive-key\n' >"$BH/src/.api-key"
+printf 'LOG_LEVEL=warn\n' >"$BH/src/.env.generated"
+printf -- '-- bh archive dump\n' >"$BH/src/database.sql"
+tar -czf "$BH/archive.tar.gz" -C "$BH/src" .
+
+# 1. External symlinks for .env.generated and database.sql are snapshotted as real copies before overwrite.
+printf 'LOG_LEVEL=debug\n' >"$BH/ext/.env.generated"
+printf -- '-- bh pre-restore dump\n' >"$BH/ext/database.sql"
+ln -s "$BH/ext/.env.generated" "$BH/snap-dst/data/.env.generated"
+ln -s "$BH/ext/database.sql" "$BH/snap-dst/data/database.sql"
+(
+  cd "$BH/snap-dst"
+  OPENWA_RESTORE_SNAPSHOT_DIR="$BH/snaps" "$RESTORE" "$BH/archive.tar.gz" --force >/dev/null
+)
+SNAP_BH_ENV="$(find "$BH/snaps" -maxdepth 1 -name '.env.generated.pre-restore-*' | head -n 1 || true)"
+SNAP_BH_SQL="$(find "$BH/snaps" -maxdepth 1 -name 'database.sql.pre-restore-*' | head -n 1 || true)"
+if [ -z "$SNAP_BH_ENV" ] || [ -L "$SNAP_BH_ENV" ] || [ "$(cat "$SNAP_BH_ENV")" != "LOG_LEVEL=debug" ]; then
+  fail "(bh) external symlink target for .env.generated was not snapshotted as a real pre-restore copy"
+fi
+if [ -z "$SNAP_BH_SQL" ] || [ -L "$SNAP_BH_SQL" ] || [ "$(cat "$SNAP_BH_SQL")" != "-- bh pre-restore dump" ]; then
+  fail "(bh) external symlink target for database.sql was not snapshotted as a real pre-restore copy"
+fi
+if [ ! -L "$BH/snap-dst/data/.env.generated" ] || [ ! -L "$BH/snap-dst/data/database.sql" ]; then
+  fail "(bh) restore replaced external symlinks for .env.generated or database.sql with plain files"
+fi
+if [ "$(cat "$BH/ext/.env.generated")" != "LOG_LEVEL=warn" ] ||
+  [ "$(cat "$BH/ext/database.sql")" != "-- bh archive dump" ]; then
+  fail "(bh) restore did not update the external symlink targets for .env.generated and database.sql"
+fi
+
+# 2. Dangling symlinks in $DATA_DIR are refused in preflight without snapshots or replacing the links.
+for target_name in .api-key main.sqlite .env.generated database.sql sessions; do
+  case_dir="$BH/dangling/$target_name"
+  mkdir -p "$case_dir/data"
+  printf 'bh-keep\n' >"$case_dir/data/keep.txt"
+  ln -s "$case_dir/missing/$target_name" "$case_dir/data/$target_name"
+  set +e
+  OUT_BH_DANG="$(cd "$case_dir" && "$RESTORE" "$BH/archive.tar.gz" --force 2>&1)"
+  RC_BH_DANG=$?
+  set -e
+  if [ "$RC_BH_DANG" -eq 0 ] ||
+    ! grep -qF 'through a dangling symlink' <<<"$OUT_BH_DANG" ||
+    [ -n "$(ls -d "$case_dir"/data.pre-restore-* 2>/dev/null || true)" ] ||
+    [ ! -L "$case_dir/data/$target_name" ] ||
+    [ -e "$case_dir/data/$target_name" ] ||
+    [ -e "$case_dir/missing" ]; then
+    fail "(bh) dangling symlink $target_name was not refused cleanly in preflight (rc $RC_BH_DANG): $OUT_BH_DANG"
+  fi
+done
+
+# 3. Temp files from install_private_file and restore_db are cleaned up on mv and chmod failures.
+REAL_MV="$(command -v mv)"
+REAL_CHMOD="$(command -v chmod)"
+
+printf -- '-- bh mv-fail intact\n' >"$BH/mv-fail/data/database.sql"
+cat >"$BH/bin-mv/mv" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    *database.sql.restore-tmp.*)
+      echo "simulated mv failure on database.sql temp" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$REAL_MV" "\$@"
+EOF
+chmod +x "$BH/bin-mv/mv"
+set +e
+OUT_BH_MV="$(cd "$BH/mv-fail" && PATH="$BH/bin-mv:$PATH" "$RESTORE" "$BH/archive.tar.gz" --force 2>&1)"
+RC_BH_MV=$?
+set -e
+if [ "$RC_BH_MV" -eq 0 ] ||
+  [ -n "$(ls "$BH/mv-fail/data"/*.restore-tmp* 2>/dev/null || true)" ] ||
+  [ "$(cat "$BH/mv-fail/data/database.sql")" != "-- bh mv-fail intact" ]; then
+  fail "(bh) mv failure in install_private_file leaked temp file or altered target (rc $RC_BH_MV): $OUT_BH_MV"
+fi
+
+printf 'bh-chmod-fail-intact\n' >"$BH/chmod-fail/data/.api-key"
+cat >"$BH/bin-chmod/chmod" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    *.api-key.restore-tmp.*)
+      echo "simulated chmod failure on .api-key temp" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$REAL_CHMOD" "\$@"
+EOF
+chmod +x "$BH/bin-chmod/chmod"
+set +e
+OUT_BH_CHMOD="$(cd "$BH/chmod-fail" && PATH="$BH/bin-chmod:$PATH" "$RESTORE" "$BH/archive.tar.gz" --force 2>&1)"
+RC_BH_CHMOD=$?
+set -e
+if [ "$RC_BH_CHMOD" -eq 0 ] ||
+  [ -n "$(ls "$BH/chmod-fail/data"/.*.restore-tmp* "$BH/chmod-fail/data"/*.restore-tmp* 2>/dev/null || true)" ] ||
+  [ "$(cat "$BH/chmod-fail/data/.api-key")" != "bh-chmod-fail-intact" ]; then
+  fail "(bh) chmod failure in install_private_file leaked temp file or altered target (rc $RC_BH_CHMOD): $OUT_BH_CHMOD"
+fi
+
+make_fixture "$BH/db-mv-fail/data/openwa.sqlite" "bh-db-mv-intact"
+cat >"$BH/bin-db-mv/mv" <<EOF
+#!/bin/sh
+for arg in "\$@"; do
+  case "\$arg" in
+    *openwa.sqlite.restore-tmp.*)
+      echo "simulated mv failure on openwa.sqlite temp" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$REAL_MV" "\$@"
+EOF
+chmod +x "$BH/bin-db-mv/mv"
+set +e
+OUT_BH_DB_MV="$(cd "$BH/db-mv-fail" && PATH="$BH/bin-db-mv:$PATH" "$RESTORE" "$BH/archive.tar.gz" --force 2>&1)"
+RC_BH_DB_MV=$?
+set -e
+if [ "$RC_BH_DB_MV" -eq 0 ] ||
+  [ -n "$(ls "$BH/db-mv-fail/data"/*.restore-tmp* 2>/dev/null || true)" ] ||
+  [ "$(db_fingerprint "$BH/db-mv-fail/data/openwa.sqlite")" != "bh-db-mv-intact" ]; then
+  fail "(bh) mv failure in restore_db leaked temp file or altered target (rc $RC_BH_DB_MV): $OUT_BH_DB_MV"
+fi
+pass "(bh) external symlink snapshots, dangling symlink refusal, and temp file cleanup on chmod/mv failures verified"
 
 echo ""
 echo "All smoke tests passed!"

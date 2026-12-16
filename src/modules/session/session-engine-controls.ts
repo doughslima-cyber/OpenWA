@@ -7,7 +7,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { EntityTarget, EntityManager, In, IsNull, Raw, Repository, DataSource } from 'typeorm';
+import { EntityTarget, EntityManager, FindOptionsWhere, In, IsNull, Not, Raw, Repository, DataSource } from 'typeorm';
 import { Session, SessionStatus } from './entities/session.entity';
 import { Message } from '../message/entities/message.entity';
 import { MessageBatch, TERMINAL_BATCH_STATUSES } from '../message/entities/message-batch.entity';
@@ -30,7 +30,7 @@ import { closeSessionWrites } from '../../common/utils/session-write-scope';
 import { awaitNoOpenTransaction } from '../../common/utils/shared-connection';
 import { EngineFactory } from '../../engine/engine.factory';
 import { EngineRegistry } from '../../engine/engine-registry.service';
-import { IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
+import { EngineStatus, IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { SessionErrorStore } from './session-error-store.service';
 import { SessionRestrictionStore } from './session-restriction-store.service';
@@ -324,13 +324,11 @@ export interface SessionEngineControlsHost {
   /** Where a session row write the database refused is kept until it answers. */
   rows?: SessionRows;
   cancelReconnect(id: string): void;
+  /** Whether `engine` has ever reached READY in this process (monotonic across transient disconnects). */
+  hasEngineBeenReady?(engine: IWhatsAppEngine): boolean;
   initializeEngine(id: string, session: Session): Promise<void>;
   isSessionRetired(id: string): Promise<boolean>;
-  prepareStart(
-    id: string,
-    desiredState: Session['desiredState'],
-    options?: { clearPairedNode?: boolean },
-  ): Promise<boolean>;
+  prepareStart(id: string, desiredState: Session['desiredState']): Promise<boolean>;
   purgeAuthDirsIfDeleted(id: string): Promise<void>;
   updateStatus(id: string, status: SessionStatus, options?: { allowUnowned?: boolean }): Promise<boolean | void>;
   /** Ownership gate, same contract as SessionEngineWiringHost.ownsSession. */
@@ -619,7 +617,7 @@ export class SessionEngineControls {
       const stopKept = this.host.rows?.kept(id, 'desiredState');
       let cleared: boolean;
       try {
-        cleared = await this.host.prepareStart(id, desiredState, relink ? { clearPairedNode: true } : undefined);
+        cleared = await this.host.prepareStart(id, desiredState);
       } finally {
         live?.end();
       }
@@ -672,6 +670,16 @@ export class SessionEngineControls {
       // reconnect can't reset it per generation; only a fresh top-level episode may spend it again.
       // Boot auto-start reaches here through this same method, so it re-arms too.
       this.stuckAuthRecoveryUsed.delete(id);
+
+      // Strip any pre-relink paired-node affinity from a parked phone write before initializing the
+      // relink engine, so a reused claim generation on the same node cannot replay stale affinity
+      // onto a QR session or trip alreadyPairedHere during post-init cleanup.
+      if (relink) {
+        const preRelink = this.host.rows?.kept(id, 'phone');
+        if (preRelink?.write.with?.pairedNodeId != null || preRelink?.write.with?.pairedNodeUrl != null) {
+          this.host.rows?.pairedNodeWritten(id, preRelink);
+        }
+      }
 
       // initializeEngine registers its engine synchronously, before its first await, so the entry
       // read right after the call is this start's own engine (undefined if creation threw first).
@@ -750,6 +758,8 @@ export class SessionEngineControls {
         // engine it caught mid-start. Either way the session is not kept, so this is no success. A
         // start retired above answers as the stop or delete that retired it instead.
         throw new ServerShuttingDownException();
+      } else if (relink && (current.pairedNodeId != null || current.pairedNodeUrl != null)) {
+        await this.clearPairedNodeAfterRelink(id, current, mine);
       }
       try {
         return await this.requireSession(id);
@@ -766,6 +776,63 @@ export class SessionEngineControls {
     } finally {
       this.initializingSessions.delete(id);
     }
+  }
+
+  /**
+   * Clear stale paired-node affinity after an explicit relink launch has initialized its engine.
+   * Serialized with phone writes so an onReady that already ran during initializeEngine keeps the
+   * new node's affinity, and parked in SessionRows if the database is temporarily unavailable.
+   */
+  private async clearPairedNodeAfterRelink(id: string, current: Session, mine?: IWhatsAppEngine): Promise<void> {
+    const nodeId = this.host.nodeId;
+    const where: string | FindOptionsWhere<Session> | FindOptionsWhere<Session>[] =
+      nodeId === undefined
+        ? id
+        : current.pairedNodeId === nodeId
+          ? { id, nodeId, status: Not(SessionStatus.READY) }
+          : [
+              { id, nodeId, pairedNodeId: Not(nodeId) },
+              { id, nodeId, pairedNodeId: IsNull(), pairedNodeUrl: Not(IsNull()) },
+            ];
+    const readyOrReplaced = (): boolean =>
+      Boolean(
+        mine &&
+        (!this.engines.isLive(id, mine) ||
+          mine.getStatus?.() === EngineStatus.READY ||
+          this.host.hasEngineBeenReady?.(mine) === true),
+      );
+    const clear = async (): Promise<void> => {
+      const live = this.host.rows?.begin(id, 'phone');
+      if (live?.wait) await live.wait;
+      try {
+        if (readyOrReplaced()) return;
+        await this.sessionRepository.update(where, { pairedNodeId: null, pairedNodeUrl: null });
+      } catch (error) {
+        const alreadyPairedHere =
+          nodeId !== undefined && this.host.rows?.kept(id, 'phone')?.write.with?.pairedNodeId === nodeId;
+        if (!readyOrReplaced() && !alreadyPairedHere) {
+          const heldPhone = current.phone ?? null;
+          this.host.rows?.keep(
+            id,
+            {
+              field: 'phone',
+              moves: [[heldPhone, heldPhone]],
+              with: { pairedNodeId: null, pairedNodeUrl: null },
+              owners: this.host.rows?.owners(),
+            },
+            error,
+          );
+        }
+        this.logger.warn('Failed to clear stale paired-node affinity after relink start', {
+          sessionId: id,
+          error: error instanceof Error ? error.message : String(error),
+          action: 'relink_paired_node_clear_failed',
+        });
+      } finally {
+        live?.end();
+      }
+    };
+    await (this.host.writePhone?.(id, clear) ?? clear());
   }
 
   /**
@@ -825,7 +892,7 @@ export class SessionEngineControls {
       }
     } catch (error) {
       this.host.rows?.keepSet(id, 'status', SessionStatus.DISCONNECTED, error, {
-        owners: this.host.rows?.owners(),
+        owners: this.host.rows?.owners(true),
       });
       this.logger.warn('Failed to persist the disconnected status of a retired launch', {
         sessionId: id,
@@ -1029,7 +1096,7 @@ export class SessionEngineControls {
           return result;
         } catch (error) {
           this.host.rows?.keepSet(id, 'phone', null, error, {
-            owners: this.host.rows?.owners(),
+            owners: this.host.rows?.owners(true),
             ...(nodeId !== undefined ? { with: { pairedNodeId: null, pairedNodeUrl: null } } : {}),
           });
           throw error;
@@ -1120,7 +1187,9 @@ export class SessionEngineControls {
     const write = (): Promise<unknown> =>
       hooks.recordStop ? hooks.recordStop() : this.sessionRepository.update(id, { desiredState: 'stopped' });
     await write().catch((error: unknown) => {
-      const stop = { field: 'desiredState' as const, moves: STOP_MOVES, owners: this.host.rows?.owners() };
+      const owners =
+        this.host.nodeId !== undefined && !this.host.ownsSession(id) ? [null] : this.host.rows?.owners(true);
+      const stop = { field: 'desiredState' as const, moves: STOP_MOVES, owners };
       this.host.rows?.keep(id, stop, error);
       this.logger.error(
         'Failed to record the force-kill as a stop',

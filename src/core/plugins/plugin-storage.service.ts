@@ -10,6 +10,7 @@ import { CacheService } from '../../common/cache/cache.service';
 import { DEFAULT_DATA_DIR } from '../../config/configuration';
 import { createLogger } from '../../common/services/logger.service';
 import { isPathWithin, isSafeStorageKey } from '../../common/utils/path-safety';
+import { containsNul } from '../../common/validation/no-nul-character';
 import { PluginManifest, PluginStatus, PluginStorage, PluginRegistryEntry } from './plugin.interfaces';
 
 /** Redis pub/sub channel used to broadcast plugin_registry changes across replicas. */
@@ -155,6 +156,35 @@ async function sameFile(a: string, b: string): Promise<boolean> {
 const LONE_SURROGATE = /\p{Cs}/u;
 const isStorableKey = (key: string): boolean => isSafeStorageKey(key) && !LONE_SURROGATE.test(key);
 
+/** Thrown when a registry write to PostgreSQL contains U+0000 (which PostgreSQL text/jsonb rejects). */
+class PluginRegistryNulError extends Error {
+  constructor(label: string) {
+    super(`${label} must not contain NUL characters`);
+    this.name = 'PluginRegistryNulError';
+  }
+}
+
+/** Reject U+0000 before writing JSON to PostgreSQL text columns that are later cast to jsonb (SQLSTATE 22P05). */
+function assertNoNulForPostgres(value: unknown, label = 'Plugin registry entry'): void {
+  if (containsNul(value)) {
+    throw new PluginRegistryNulError(label);
+  }
+}
+
+/**
+ * Normalize a value through JSON serialization so explicit `undefined`-valued object properties
+ * and non-JSON representations compare identically to the JSONB row returned by PostgreSQL.
+ */
+export function normalizeForJsonComparison(value: unknown): unknown {
+  if (value === undefined) return null;
+  try {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? null : JSON.parse(serialized);
+  } catch {
+    return value;
+  }
+}
+
 /**
  * Thrown by a registry write that had to reach the disk and could not. The change is not applied: the
  * in-memory entry is put back, so a restart cannot undo what the caller was told had been stored.
@@ -164,6 +194,14 @@ export class PluginRegistryWriteError extends Error {
     const code = (cause as NodeJS.ErrnoException | undefined)?.code;
     super(`The plugin registry could not be written${code ? ` (${code})` : ''}; the change was not applied`);
     this.name = 'PluginRegistryWriteError';
+  }
+}
+
+/** Internal sentinel distinguishing caller-callback exceptions from PostgreSQL persistence failures. */
+class CallbackRejectedError extends Error {
+  constructor(readonly original: unknown) {
+    super('Registry patch callback rejected');
+    this.name = 'CallbackRejectedError';
   }
 }
 
@@ -412,9 +450,10 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
   private deserializeRegistryEntry(entryJson: string, fallbackUpdatedAt?: Date | string): PluginRegistryEntry {
     const parsed = JSON.parse(entryJson) as PluginRegistryEntry;
     if (typeof parsed.installedAt === 'string') parsed.installedAt = new Date(parsed.installedAt);
-    if (typeof parsed.updatedAt === 'string') {
-      parsed.updatedAt = new Date(parsed.updatedAt);
-    } else if (!parsed.updatedAt && fallbackUpdatedAt) {
+    const parsedUpdatedAt = parsed.updatedAt ? new Date(parsed.updatedAt) : null;
+    if (parsedUpdatedAt && !Number.isNaN(parsedUpdatedAt.getTime())) {
+      parsed.updatedAt = parsedUpdatedAt;
+    } else if (fallbackUpdatedAt) {
       parsed.updatedAt = new Date(fallbackUpdatedAt);
     }
     return parsed;
@@ -435,7 +474,16 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         let imported = 0;
         for (const rawEntry of entries as PluginRegistryEntry[]) {
           if (!rawEntry || typeof rawEntry.id !== 'string' || rawEntry.id.length === 0) continue;
-          const updatedAt = rawEntry.updatedAt ? new Date(rawEntry.updatedAt) : new Date();
+          if (containsNul(rawEntry)) {
+            const safeId = rawEntry.id.split('\u0000').join('\\u0000');
+            this.logger.warn(
+              `Skipped legacy plugin registry entry ${safeId} containing NUL characters during PostgreSQL import`,
+              { pluginId: safeId, action: 'registry_postgres_import_skipped_nul' },
+            );
+            continue;
+          }
+          const parsedDate = rawEntry.updatedAt ? new Date(rawEntry.updatedAt) : null;
+          const updatedAt = parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate : new Date();
           await this.mainDataSource.query(
             `INSERT INTO "plugin_registry" ("pluginId", "entryJson", "updatedAt")
              VALUES ($1, $2, $3)
@@ -662,6 +710,12 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         patch[key] = value;
       }
     }
+    assertNoNulForPostgres(pluginId, 'Plugin id');
+    assertNoNulForPostgres(patch);
+    assertNoNulForPostgres(removedKeys);
+    if (configDefaults !== undefined) {
+      assertNoNulForPostgres(configDefaults);
+    }
     const baseExpr = '(("entryJson"::jsonb - $4::text[]) || $2::jsonb)';
     const hasDefaults = configDefaults !== undefined;
     const entryExpr = hasDefaults
@@ -695,23 +749,23 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
     return this.deserializeRegistryEntry(rows[0].entryJson, rows[0].updatedAt);
   }
 
-  /**
-   * Atomically set or remove a single session entry inside `entryJson->'sessionConfig'` in PostgreSQL
-   * so concurrent cross-replica updates to distinct sessions both survive. Removing the last session
-   * entry drops the `"sessionConfig"` key cleanly.
-   */
-  private async patchSessionConfigEntryRow(
+  private async execPatchSessionConfigEntryQuery(
+    query: <T = unknown>(sql: string, params?: unknown[]) => Promise<T>,
     pluginId: string,
     sessionId: string,
     sessionConfig: Record<string, unknown> | undefined,
     updatedAt: Date,
   ): Promise<PluginRegistryEntry | null> {
-    if (!this.mainDataSource) return null;
     type RegistryRow = { pluginId: string; entryJson: string; updatedAt: Date | string };
+    assertNoNulForPostgres(pluginId, 'Plugin id');
+    assertNoNulForPostgres(sessionId, 'Session id');
+    if (sessionConfig !== undefined) {
+      assertNoNulForPostgres(sessionConfig);
+    }
     const updatedAtPatch = JSON.stringify({ updatedAt });
     const rawResult =
       sessionConfig !== undefined
-        ? await this.mainDataSource.query<RegistryRow[] | [RegistryRow[], number]>(
+        ? await query<RegistryRow[] | [RegistryRow[], number]>(
             `UPDATE "plugin_registry"
              SET "entryJson" = (
                jsonb_set(
@@ -730,7 +784,7 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
              RETURNING "pluginId", "entryJson", "updatedAt"`,
             [pluginId, sessionId, JSON.stringify(sessionConfig), updatedAt, updatedAtPatch],
           )
-        : await this.mainDataSource.query<RegistryRow[] | [RegistryRow[], number]>(
+        : await query<RegistryRow[] | [RegistryRow[], number]>(
             `UPDATE "plugin_registry"
              SET "entryJson" = (
                CASE
@@ -755,6 +809,63 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
+   * Atomically set or remove a single session entry inside `entryJson->'sessionConfig'` in PostgreSQL
+   * so concurrent cross-replica updates to distinct sessions both survive. Removing the last session
+   * entry drops the `"sessionConfig"` key cleanly.
+   */
+  private async patchSessionConfigEntryRow(
+    pluginId: string,
+    sessionId: string,
+    sessionConfig: Record<string, unknown> | undefined,
+    updatedAt: Date,
+  ): Promise<PluginRegistryEntry | null> {
+    if (!this.mainDataSource) return null;
+    return this.execPatchSessionConfigEntryQuery(
+      (sql, params) => this.mainDataSource!.query(sql, params),
+      pluginId,
+      sessionId,
+      sessionConfig,
+      updatedAt,
+    );
+  }
+
+  /**
+   * Atomically read-modify-write a single session entry inside `entryJson->'sessionConfig'` inside a
+   * PostgreSQL `SELECT ... FOR UPDATE` transaction so callers computing the next slice (for example
+   * secret restoration) evaluate against the latest locked base config and sessionConfig.
+   */
+  private async patchSessionConfigEntryLockedRow(
+    pluginId: string,
+    sessionId: string,
+    computeEntry: (current: PluginRegistryEntry) => Record<string, unknown> | undefined,
+    updatedAt: Date,
+  ): Promise<{ kind: 'missing' } | { kind: 'updated'; entry: PluginRegistryEntry }> {
+    if (!this.mainDataSource) return { kind: 'missing' };
+    assertNoNulForPostgres(pluginId, 'Plugin id');
+    assertNoNulForPostgres(sessionId, 'Session id');
+    type RegistryRow = { pluginId: string; entryJson: string; updatedAt: Date | string };
+    const runWithQuery = async (
+      query: <T = unknown>(sql: string, params?: unknown[]) => Promise<T>,
+    ): Promise<{ kind: 'missing' } | { kind: 'updated'; entry: PluginRegistryEntry }> => {
+      const currentRows = await query<RegistryRow[]>(
+        'SELECT "pluginId", "entryJson", "updatedAt" FROM "plugin_registry" WHERE "pluginId" = $1 FOR UPDATE',
+        [pluginId],
+      );
+      if (currentRows.length === 0) return { kind: 'missing' };
+      const currentEntry = this.deserializeRegistryEntry(currentRows[0].entryJson, currentRows[0].updatedAt);
+      const rawNext = computeEntry(currentEntry);
+      const normalized = rawNext && Object.keys(rawNext).length > 0 ? rawNext : undefined;
+      const updated = await this.execPatchSessionConfigEntryQuery(query, pluginId, sessionId, normalized, updatedAt);
+      if (!updated) return { kind: 'missing' };
+      return { kind: 'updated', entry: updated };
+    };
+    if (typeof this.mainDataSource.transaction === 'function') {
+      return this.mainDataSource.transaction(manager => runWithQuery((sql, params) => manager.query(sql, params)));
+    }
+    return runWithQuery((sql, params) => this.mainDataSource!.query(sql, params));
+  }
+
+  /**
    * Atomically apply a {@link PluginSessionsDelta} to `entryJson->'activeSessions'` in PostgreSQL
    * inside a row-locked `SELECT ... FOR UPDATE` transaction so concurrent replicas adding or
    * removing distinct concrete sessions serialize cleanly without losing updates, while preserving
@@ -766,6 +877,7 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
     updatedAt: Date,
   ): Promise<PluginRegistryEntry | null> {
     if (!this.mainDataSource) return null;
+    assertNoNulForPostgres(pluginId, 'Plugin id');
     type RegistryRow = { pluginId: string; entryJson: string; updatedAt: Date | string };
     const runWithQuery = async (
       query: <T = unknown>(sql: string, params?: unknown[]) => Promise<T>,
@@ -777,6 +889,7 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       if (currentRows.length === 0) return null;
       const currentEntry = this.deserializeRegistryEntry(currentRows[0].entryJson, currentRows[0].updatedAt);
       const nextSessions = applyPluginSessionsDelta(currentEntry.activeSessions, delta);
+      assertNoNulForPostgres(nextSessions);
       const patch = JSON.stringify({ activeSessions: nextSessions, updatedAt });
       const rawResult = await query<RegistryRow[] | [RegistryRow[], number]>(
         `UPDATE "plugin_registry"
@@ -811,6 +924,7 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
     updatedAt: Date,
   ): Promise<{ kind: 'aborted' } | { kind: 'missing' } | { kind: 'updated'; entry: PluginRegistryEntry }> {
     if (!this.mainDataSource) return { kind: 'missing' };
+    assertNoNulForPostgres(pluginId, 'Plugin id');
     type RegistryRow = { pluginId: string; entryJson: string; updatedAt: Date | string };
     const runWithQuery = async (
       query: <T = unknown>(sql: string, params?: unknown[]) => Promise<T>,
@@ -823,6 +937,7 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       const currentEntry = this.deserializeRegistryEntry(currentRows[0].entryJson, currentRows[0].updatedAt);
       const change = computeChange(currentEntry);
       if (change === null) return { kind: 'aborted' };
+      assertNoNulForPostgres(change);
       const patch = JSON.stringify({
         config: change.config,
         ...(change.sessionConfig !== undefined ? { sessionConfig: change.sessionConfig } : {}),
@@ -846,18 +961,8 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
     return runWithQuery((sql, params) => this.mainDataSource!.query(sql, params));
   }
 
-  /**
-   * Normalize a value through JSON serialization so explicit `undefined`-valued object properties
-   * and non-JSON representations compare identically to the JSONB row returned by PostgreSQL.
-   */
   private normalizeForJsonComparison(value: unknown): unknown {
-    if (value === undefined) return null;
-    try {
-      const serialized = JSON.stringify(value);
-      return serialized === undefined ? null : JSON.parse(serialized);
-    } catch {
-      return value;
-    }
+    return normalizeForJsonComparison(value);
   }
 
   /**
@@ -905,9 +1010,12 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         }
       } catch (error) {
         this.logger.error('Failed to save plugin registry row to PostgreSQL', String(error), {
-          pluginId,
+          pluginId: pluginId.split('\u0000').join('\\u0000'),
           action: 'registry_save_failed',
         });
+        if (error instanceof PluginRegistryNulError) {
+          return;
+        }
         Object.assign(current, change, { updatedAt });
         this.registry.set(pluginId, current);
       }
@@ -921,6 +1029,17 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       const updatedAt =
         snapshot.updatedAt instanceof Date ? snapshot.updatedAt : new Date(snapshot.updatedAt ?? Date.now());
       const candidate: PluginRegistryEntry = { ...snapshot, updatedAt };
+      if (containsNul(candidate)) {
+        this.logger.error(
+          'Failed to save plugin registry row to PostgreSQL',
+          'Plugin registry entry must not contain NUL characters',
+          {
+            pluginId: pluginId.split('\u0000').join('\\u0000'),
+            action: 'registry_save_failed',
+          },
+        );
+        return;
+      }
       const serialized = JSON.stringify(candidate);
       try {
         await this.upsertRegistryRow(pluginId, serialized, updatedAt);
@@ -1103,11 +1222,14 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       } catch (error) {
         if (error instanceof PluginRegistryWriteError) throw error;
         this.logger.error('Failed to save plugin registry row to PostgreSQL', String(error), {
-          pluginId,
+          pluginId: pluginId.split('\u0000').join('\\u0000'),
           action: 'registry_save_failed',
         });
         if (mustPersist) {
           throw new PluginRegistryWriteError(error);
+        }
+        if (error instanceof PluginRegistryNulError) {
+          return;
         }
         if (current) {
           Object.assign(current, change, { updatedAt });
@@ -1126,6 +1248,17 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   setPluginEntry(entry: PluginRegistryEntry): void {
+    if (this.isPostgresBacked() && containsNul(entry)) {
+      this.logger.error(
+        'Failed to save plugin registry row to PostgreSQL',
+        'Plugin registry entry must not contain NUL characters',
+        {
+          pluginId: typeof entry.id === 'string' ? entry.id.split('\u0000').join('\\u0000') : String(entry.id),
+          action: 'registry_save_failed',
+        },
+      );
+      return;
+    }
     entry.updatedAt = new Date();
     this.registry.set(entry.id, entry);
     if (this.isPostgresBacked()) {
@@ -1184,6 +1317,24 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
     }
 
     let optimisticEntry: PluginRegistryEntry | undefined;
+    const manifestFields = {
+      id: manifest.id,
+      type: manifest.type,
+      name: manifest.name,
+      version: manifest.version,
+    };
+    const rejectNulEnsure = (): void => {
+      const err = new Error('Plugin registry entry must not contain NUL characters');
+      this.logger.error('Failed to ensure plugin registry row in PostgreSQL', err.message, {
+        pluginId: manifest.id.split('\u0000').join('\\u0000'),
+        action: 'registry_save_failed',
+      });
+      this.pendingEnsureOps.set(manifest.id, { done: Promise.resolve(err), previous });
+    };
+    if (containsNul(manifestFields)) {
+      rejectNulEnsure();
+      return;
+    }
     if (!existing) {
       const now = new Date();
       optimisticEntry = {
@@ -1198,6 +1349,10 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         updatedAt: now,
         enabledByOperator: false,
       };
+      if (containsNul(optimisticEntry)) {
+        rejectNulEnsure();
+        return;
+      }
       this.registry.set(manifest.id, optimisticEntry);
     } else {
       const existingConfigIsObject = isPlainConfigObject(existing.config);
@@ -1225,6 +1380,10 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
           config: mergedConfig,
           enabledByOperator,
         };
+        if (containsNul(optimisticEntry)) {
+          rejectNulEnsure();
+          return;
+        }
         this.registry.set(manifest.id, optimisticEntry);
       }
     }
@@ -1253,6 +1412,7 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
             updatedAt: now,
             enabledByOperator: false,
           };
+          assertNoNulForPostgres(initial);
           const rawInserted = await this.mainDataSource.query<
             Array<{ pluginId: string }> | [Array<{ pluginId: string }>, number]
           >(
@@ -1556,7 +1716,11 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         const result = await this.patchConfigLockedRow(
           pluginId,
           dbEntry => {
-            computedChange = computeChange(dbEntry);
+            try {
+              computedChange = computeChange(dbEntry);
+            } catch (error) {
+              throw new CallbackRejectedError(error);
+            }
             return computedChange;
           },
           updatedAt,
@@ -1591,13 +1755,17 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         }
         return persisted;
       } catch (error) {
+        if (error instanceof CallbackRejectedError) throw error.original;
         if (error instanceof PluginRegistryWriteError) throw error;
         this.logger.error('Failed to save plugin registry row to PostgreSQL', String(error), {
-          pluginId,
+          pluginId: pluginId.split('\u0000').join('\\u0000'),
           action: 'registry_save_failed',
         });
         if (mustPersist) {
           throw new PluginRegistryWriteError(error);
+        }
+        if (error instanceof PluginRegistryNulError) {
+          return undefined;
         }
         if (current) {
           const fallbackChange = computedChange === undefined ? computeChange(current) : computedChange;
@@ -1701,11 +1869,14 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       } catch (error) {
         if (error instanceof PluginRegistryWriteError) throw error;
         this.logger.error('Failed to save plugin registry row to PostgreSQL', String(error), {
-          pluginId,
+          pluginId: pluginId.split('\u0000').join('\\u0000'),
           action: 'registry_save_failed',
         });
         if (mustPersist) {
           throw new PluginRegistryWriteError(error);
+        }
+        if (error instanceof PluginRegistryNulError) {
+          return undefined;
         }
         if (current) {
           const next = applyPluginSessionsDelta(current.activeSessions, delta);
@@ -1802,14 +1973,123 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       } catch (error) {
         if (error instanceof PluginRegistryWriteError) throw error;
         this.logger.error('Failed to save plugin registry row to PostgreSQL', String(error), {
-          pluginId,
+          pluginId: pluginId.split('\u0000').join('\\u0000'),
           action: 'registry_save_failed',
         });
         if (mustPersist) {
           throw new PluginRegistryWriteError(error);
         }
+        if (error instanceof PluginRegistryNulError) {
+          return undefined;
+        }
         if (current) {
           Object.assign(current, { sessionConfig: buildNextMap(current.sessionConfig), updatedAt });
+          this.registry.set(pluginId, current);
+          return current;
+        }
+        return undefined;
+      }
+    });
+  }
+
+  /**
+   * Atomically compute and update or delete a single session entry inside `sessionConfig` against
+   * the live PostgreSQL row inside a `SELECT ... FOR UPDATE` transaction so callers deriving the
+   * next slice from base and per-session state evaluate against fresh locked state. Returns the
+   * persisted entry when updated, or `undefined` if no entry existed on a best-effort write.
+   */
+  async patchPluginSessionConfigEntryDurable(
+    pluginId: string,
+    sessionId: string,
+    computeEntry: (current: PluginRegistryEntry) => Record<string, unknown> | undefined,
+    { mustPersist = false }: RegistryWriteOptions = {},
+  ): Promise<PluginRegistryEntry | undefined> {
+    const buildNextMap = (
+      existing: Record<string, Record<string, unknown>> | undefined,
+      entryValue: Record<string, unknown> | undefined,
+    ): Record<string, Record<string, unknown>> | undefined => {
+      const normalized = entryValue && Object.keys(entryValue).length > 0 ? entryValue : undefined;
+      const next = { ...(existing ?? {}) };
+      if (normalized !== undefined) {
+        next[sessionId] = normalized;
+      } else {
+        delete next[sessionId];
+      }
+      return Object.keys(next).length > 0 ? next : undefined;
+    };
+
+    if (!this.isPostgresBacked()) {
+      const entry = this.registry.get(pluginId);
+      if (!entry) return undefined;
+      const nextValue = computeEntry(entry);
+      this.commitEntryChange(
+        pluginId,
+        { sessionConfig: buildNextMap(entry.sessionConfig, nextValue) },
+        { mustPersist },
+      );
+      return this.registry.get(pluginId);
+    }
+
+    return this.enqueueRegistryOp(async () => {
+      const current = this.registry.get(pluginId);
+      if (!current && !mustPersist) {
+        return undefined;
+      }
+      const updatedAt = new Date();
+      let computedValue: Record<string, unknown> | undefined;
+      let hasComputed = false;
+      try {
+        const result = await this.patchSessionConfigEntryLockedRow(
+          pluginId,
+          sessionId,
+          dbEntry => {
+            try {
+              computedValue = computeEntry(dbEntry);
+            } catch (error) {
+              throw new CallbackRejectedError(error);
+            }
+            hasComputed = true;
+            return computedValue;
+          },
+          updatedAt,
+        );
+        if (result.kind === 'missing') {
+          this.registry.delete(pluginId);
+          if (!this.destroyed) {
+            this.notifyRemoteListeners(pluginId);
+          }
+          if (mustPersist) {
+            throw new PluginRegistryWriteError(new Error(`Plugin ${pluginId} no longer exists in registry`));
+          }
+          return undefined;
+        }
+        const persisted = result.entry;
+        const expectedLocal: PluginRegistryEntry | undefined =
+          current && hasComputed
+            ? { ...current, sessionConfig: buildNextMap(current.sessionConfig, computedValue), updatedAt }
+            : undefined;
+        this.registry.set(pluginId, persisted);
+        this.publishRegistryInvalidation(pluginId);
+        if (!this.destroyed && (!expectedLocal || this.hasRuntimeRegistryDelta(expectedLocal, persisted))) {
+          this.notifyRemoteListeners(pluginId);
+        }
+        return persisted;
+      } catch (error) {
+        if (error instanceof CallbackRejectedError) throw error.original;
+        if (error instanceof PluginRegistryWriteError) throw error;
+        this.logger.error('Failed to save plugin registry row to PostgreSQL', String(error), {
+          pluginId: pluginId.split('\u0000').join('\\u0000'),
+          action: 'registry_save_failed',
+        });
+        if (mustPersist) {
+          throw new PluginRegistryWriteError(error);
+        }
+        if (error instanceof PluginRegistryNulError) {
+          return undefined;
+        }
+        if (current) {
+          const fallbackValue = hasComputed ? computedValue : computeEntry(current);
+          Object.assign(current, { sessionConfig: buildNextMap(current.sessionConfig, fallbackValue), updatedAt });
           this.registry.set(pluginId, current);
           return current;
         }
@@ -1877,11 +2157,13 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
     }
     await this.flushPluginStorage(pluginId);
     await this.enqueuePluginMutation(pluginId, async () => {
+      const safeDir = path.resolve(root, pluginId);
+      if (safeDir === root || !safeDir.startsWith(root + path.sep)) return;
       try {
         if (this.isPostgresBacked() && this.mainDataSource) {
           await this.mainDataSource.query('DELETE FROM "plugin_kv" WHERE "pluginId" = $1', [pluginId]);
         }
-        await fs.promises.rm(dir, { recursive: true, force: true });
+        await fs.promises.rm(safeDir, { recursive: true, force: true });
         this.storageUsage.delete(pluginId);
         this.logger.debug(`Deleted plugin storage: ${pluginId}`, { pluginId, action: 'plugin_storage_deleted' });
       } catch (error) {
@@ -1981,18 +2263,27 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
 
     type Frame =
       | { kind: 'enter'; value: unknown; inArray: boolean }
-      | { kind: 'array'; arr: unknown[]; index: number }
-      | { kind: 'exit'; obj: object };
+      | { kind: 'array'; arr: unknown[]; index: number; startBytes: number; startOmitted: number }
+      | { kind: 'exit'; obj: object; startBytes: number; startOmitted: number };
     const stack: Frame[] = [{ kind: 'enter', value: root, inArray: false }];
     const ancestors = new Set<object>();
+    const memoized = new Map<object, { bytes: number; omittedProps: number }>();
+    const maxMemoEntries = 200_000;
+    const recordMemo = (obj: object, bytes: number, omitted: number): void => {
+      if (memoized.size >= maxMemoEntries) {
+        memoized.clear();
+      }
+      memoized.set(obj, { bytes, omittedProps: omitted });
+    };
     let estimatedBytes = 0;
-    let inspectedEntries = 0;
-    const maxInspectedEntries = Math.max(10_000, maxBytes);
+    let omittedProps = 0;
+    const maxOmittedProps = Math.min(Math.max(10_000, maxBytes), 200_000);
 
     while (stack.length > 0) {
       const frame = stack.pop()!;
       if (frame.kind === 'exit') {
         ancestors.delete(frame.obj);
+        recordMemo(frame.obj, estimatedBytes - frame.startBytes, omittedProps - frame.startOmitted);
         continue;
       }
       if (frame.kind === 'array') {
@@ -2040,6 +2331,7 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         }
         if (!pausedForChild) {
           ancestors.delete(arr);
+          recordMemo(arr, estimatedBytes - frame.startBytes, omittedProps - frame.startOmitted);
         }
         continue;
       }
@@ -2086,6 +2378,16 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       if (ancestors.has(obj)) {
         throw new TypeError('Converting circular structure to JSON');
       }
+      const cached = memoized.get(obj);
+      if (cached !== undefined) {
+        estimatedBytes += cached.bytes;
+        checkBudget(estimatedBytes);
+        omittedProps += cached.omittedProps;
+        if (omittedProps > maxOmittedProps) {
+          throw quotaError();
+        }
+        continue;
+      }
 
       if (types.isDate(obj)) {
         estimatedBytes += 4;
@@ -2097,6 +2399,24 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
         checkBudget(estimatedBytes);
         continue;
       }
+      if (types.isBigIntObject(obj)) {
+        throw new TypeError('Do not know how to serialize a BigInt');
+      }
+      if (types.isStringObject(obj)) {
+        estimatedBytes += String.prototype.valueOf.call(obj).length + 2;
+        checkBudget(estimatedBytes);
+        continue;
+      }
+      if (types.isNumberObject(obj)) {
+        estimatedBytes += Number.isFinite(Number.prototype.valueOf.call(obj)) ? 1 : 4;
+        checkBudget(estimatedBytes);
+        continue;
+      }
+      if (types.isBooleanObject(obj)) {
+        estimatedBytes += Boolean.prototype.valueOf.call(obj) ? 4 : 5;
+        checkBudget(estimatedBytes);
+        continue;
+      }
 
       if (Array.isArray(obj)) {
         const len = obj.length;
@@ -2105,34 +2425,63 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
           checkBudget(estimatedBytes);
           continue;
         }
+        const startBytes = estimatedBytes;
+        const startOmitted = omittedProps;
         checkBudget(estimatedBytes + len * 2 + 1);
         estimatedBytes += len + 1;
         checkBudget(estimatedBytes);
         ancestors.add(obj);
-        stack.push({ kind: 'array', arr: obj, index: 0 });
+        stack.push({ kind: 'array', arr: obj, index: 0, startBytes, startOmitted });
         continue;
       }
 
+      const startBytes = estimatedBytes;
+      const startOmitted = omittedProps;
       estimatedBytes += 2;
       checkBudget(estimatedBytes);
       ancestors.add(obj);
-      stack.push({ kind: 'exit', obj });
+      stack.push({ kind: 'exit', obj, startBytes, startOmitted });
       let propCount = 0;
+      let queuedObjects = 0;
       const record = obj as Record<string, unknown>;
       for (const key in record) {
         if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
-        inspectedEntries++;
-        if (inspectedEntries > maxInspectedEntries) {
-          throw quotaError();
-        }
         const propVal = record[key];
         if (propVal === undefined || typeof propVal === 'function' || typeof propVal === 'symbol') {
+          omittedProps++;
+          if (omittedProps > maxOmittedProps) {
+            throw quotaError();
+          }
           continue;
         }
         estimatedBytes += key.length + 3 + (propCount > 0 ? 1 : 0);
         propCount++;
-        checkBudget(estimatedBytes + propCount);
-        stack.push({ kind: 'enter', value: propVal, inArray: false });
+        if (propVal === null) {
+          estimatedBytes += 4;
+          checkBudget(estimatedBytes + queuedObjects);
+          continue;
+        }
+        switch (typeof propVal) {
+          case 'string':
+            estimatedBytes += propVal.length + 2;
+            checkBudget(estimatedBytes + queuedObjects);
+            continue;
+          case 'boolean':
+            estimatedBytes += propVal ? 4 : 5;
+            checkBudget(estimatedBytes + queuedObjects);
+            continue;
+          case 'number':
+            estimatedBytes += Number.isFinite(propVal) ? 1 : 4;
+            checkBudget(estimatedBytes + queuedObjects);
+            continue;
+          case 'bigint':
+            throw new TypeError('Do not know how to serialize a BigInt');
+          case 'object':
+            queuedObjects++;
+            checkBudget(estimatedBytes + queuedObjects);
+            stack.push({ kind: 'enter', value: propVal, inArray: false });
+            break;
+        }
       }
     }
   }
@@ -2250,6 +2599,9 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       },
 
       list: async (prefix?: string): Promise<string[]> => {
+        if (prefix !== undefined && typeof prefix !== 'string') {
+          throw new Error('Plugin storage list prefix must be a string');
+        }
         try {
           const rows = prefix
             ? await ds.query<Array<{ storageKey: string }>>(
@@ -2487,6 +2839,9 @@ export class PluginStorageService implements OnModuleInit, OnModuleDestroy {
       },
 
       list: async (prefix?: string): Promise<string[]> => {
+        if (prefix !== undefined && typeof prefix !== 'string') {
+          throw new Error('Plugin storage list prefix must be a string');
+        }
         try {
           const baseStat = await fs.promises.lstat(pluginDataDir);
           if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) return [];

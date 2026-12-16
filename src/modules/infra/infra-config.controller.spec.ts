@@ -2254,6 +2254,27 @@ describe('InfraConfigController.saveConfig built-in/external mode flips and the 
       expect(env).toContain('QUEUE_ENABLED=false');
     });
 
+    it('treats whitespace-only canonical S3 credentials as blank and falls back to legacy names', () => {
+      process.env.STORAGE_TYPE = 's3';
+      process.env.S3_ENDPOINT = 'https://s3.example.com';
+      process.env.S3_ACCESS_KEY_ID = '   ';
+      process.env.S3_SECRET_ACCESS_KEY = '\t  ';
+      process.env.S3_ACCESS_KEY = 'AKIAEXAMPLESTRONG1';
+      process.env.S3_SECRET_KEY = 'Sup3rSecretS3Key!';
+      const env = written({ queue: { enabled: false } });
+      expect(env).toContain('QUEUE_ENABLED=false');
+
+      // When the legacy fallback itself holds a default credential, save must reject it.
+      process.env.S3_ACCESS_KEY = 'minioadmin';
+      process.env.S3_SECRET_KEY = 'minioadmin';
+      expectRejected({ queue: { enabled: true } }, '', /S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY/);
+
+      // When both canonical and legacy credentials are blank, save must reject them.
+      delete process.env.S3_ACCESS_KEY;
+      delete process.env.S3_SECRET_KEY;
+      expectRejected({ queue: { enabled: true } }, '', /S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY/);
+    });
+
     // The cases above delete every guard key from process.env, which cannot happen in production:
     // load-env merges data/.env.generated INTO process.env at boot, so the file's own values are
     // sitting there while this save runs. Reading them back as if they were an orchestrator
@@ -2425,6 +2446,35 @@ describe('InfraConfigController.getConfig (#226)', () => {
         new InfraConfigController({} as never, {} as never, {} as never).getConfig().storage.s3CredentialsSet,
       ).toBe(true);
     } finally {
+      delete process.env.S3_ACCESS_KEY;
+      delete process.env.S3_SECRET_KEY;
+      recordPinnedEnvKeys({});
+    }
+  });
+
+  it('does not count whitespace-only S3 credentials as set, and falls back to legacy names when canonical is blank', () => {
+    recordPinnedEnvKeys({ S3_ACCESS_KEY_ID: '   ', S3_SECRET_ACCESS_KEY: '\t ' });
+    process.env.S3_ACCESS_KEY_ID = '   ';
+    process.env.S3_SECRET_ACCESS_KEY = '\t ';
+    try {
+      expect(
+        new InfraConfigController({} as never, {} as never, {} as never).getConfig().storage.s3CredentialsSet,
+      ).toBe(false);
+
+      recordPinnedEnvKeys({
+        S3_ACCESS_KEY_ID: '   ',
+        S3_SECRET_ACCESS_KEY: '\t ',
+        S3_ACCESS_KEY: 'legacy-ak',
+        S3_SECRET_KEY: 'legacy-sk',
+      });
+      process.env.S3_ACCESS_KEY = 'legacy-ak';
+      process.env.S3_SECRET_KEY = 'legacy-sk';
+      expect(
+        new InfraConfigController({} as never, {} as never, {} as never).getConfig().storage.s3CredentialsSet,
+      ).toBe(true);
+    } finally {
+      delete process.env.S3_ACCESS_KEY_ID;
+      delete process.env.S3_SECRET_ACCESS_KEY;
       delete process.env.S3_ACCESS_KEY;
       delete process.env.S3_SECRET_KEY;
       recordPinnedEnvKeys({});
@@ -4188,5 +4238,59 @@ describe('InfraConfigController access', () => {
     // eslint-disable-next-line @typescript-eslint/unbound-method
     const handler = InfraConfigController.prototype[method];
     expect(new Reflector().get<boolean>(UNRESTRICTED_KEY, handler)).toBe(true);
+  });
+
+  it('getConfig trims padded host/port/user/schema values and parses DATABASE_POOL_SIZE strictly', () => {
+    const keys = [
+      'DATABASE_TYPE',
+      'DATABASE_HOST',
+      'DATABASE_PORT',
+      'DATABASE_USERNAME',
+      'DATABASE_NAME',
+      'POSTGRES_SCHEMA',
+      'DATABASE_POOL_SIZE',
+      'REDIS_HOST',
+      'REDIS_PORT',
+      'ENGINE_TYPE',
+      'PUPPETEER_ARGS',
+    ] as const;
+    const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+    try {
+      process.env.DATABASE_TYPE = 'postgres';
+      process.env.DATABASE_HOST = '  pg.internal  ';
+      process.env.DATABASE_PORT = '  5433  ';
+      process.env.DATABASE_USERNAME = '  openwa_user  ';
+      process.env.DATABASE_NAME = '  openwa_db  ';
+      process.env.POSTGRES_SCHEMA = '  custom_schema  ';
+      process.env.DATABASE_POOL_SIZE = '  25  ';
+      process.env.REDIS_HOST = '  redis.internal  ';
+      process.env.REDIS_PORT = '  6380  ';
+      process.env.ENGINE_TYPE = '   ';
+      process.env.PUPPETEER_ARGS = '   ';
+      recordPinnedEnvKeys(process.env);
+
+      const cfg = new InfraConfigController({} as never, {} as never, {} as never).getConfig();
+      expect(cfg.database.host).toBe('pg.internal');
+      expect(cfg.database.port).toBe('5433');
+      expect(cfg.database.username).toBe('openwa_user');
+      expect(cfg.database.database).toBe('openwa_db');
+      expect(cfg.database.schema).toBe('custom_schema');
+      expect(cfg.database.poolSize).toBe(25);
+      expect(cfg.redis.host).toBe('redis.internal');
+      expect(cfg.redis.port).toBe('6380');
+      expect(cfg.engine.type).toBe('whatsapp-web.js');
+      expect(cfg.engine.browserArgs).toBe('');
+
+      for (const badPool of ['0', '1e2', '0x10', '9007199254740992', '   ']) {
+        process.env.DATABASE_POOL_SIZE = badPool;
+        expect(new InfraConfigController({} as never, {} as never, {} as never).getConfig().database.poolSize).toBe(10);
+      }
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      recordPinnedEnvKeys({});
+    }
   });
 });
