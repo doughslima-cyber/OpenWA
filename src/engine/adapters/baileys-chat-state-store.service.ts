@@ -439,13 +439,14 @@ export class ChatStateStoreService implements ChatStateStore, OnModuleInit {
     const merged = mergeTwinStates(rows)!;
     const base = Object.fromEntries(FIELDS.filter(f => saw(merged, f)).map(f => [f, merged[f]]));
     if (await this.applyPatch(k, sessionId, chatId, { ...base, ...patch }, generation)) {
+      if (this.cleared(sessionId, generation)) return;
       // Deleted here, not through forget(), which would queue behind this fold on the chains it holds.
       await Promise.all(
         found.map(twin => {
           const tk = this.key(sessionId, twin);
           this.states.delete(tk);
           this.markAbsent(tk);
-          return this.drop(sessionId, twin);
+          return this.drop(sessionId, twin, generation);
         }),
       );
     }
@@ -669,31 +670,50 @@ export class ChatStateStoreService implements ChatStateStore, OnModuleInit {
   /**
    * A write the database refused, replayed once it answers: over a row stamped before it only, so a newer live write
    * stands, and as a new row where none is (when the write may create one). A write the unlinked account made, hidden
-   * until its clear lands, is not replayed. Throws while the database still fails.
+   * until its clear lands or fenced by a session clear, is not replayed. Serialized per chat with live writes, folds,
+   * and forgets. Throws while the database still fails.
    */
-  async replayWrite(write: KeptChatStateWrite): Promise<void> {
+  replayWrite(write: KeptChatStateWrite): Promise<void> {
     const { sessionId, chatId, columns, create, at } = write;
-    const hidden = this.clearedUpTo.get(sessionId);
-    if (hidden && at <= hidden.getTime()) return;
-    const updatedAt = new Date(at);
-    if (create) {
-      await this.repo
-        .createQueryBuilder()
-        .insert()
-        .values({
-          sessionId,
-          chatId,
-          ...(write.observed !== undefined ? { observed: write.observed } : {}),
-          ...columns,
-          updatedAt,
-        })
-        .orIgnore()
-        .execute();
-    }
-    await this.repo.update({ sessionId, chatId, updatedAt: LessThan(updatedAt) }, { ...columns, updatedAt });
-    // What the cache holds of the chat may be what the write replaced: the next read takes the table.
-    this.states.delete(this.key(sessionId, chatId));
-    this.completeSessions.delete(sessionId);
+    const initialHidden = this.clearedUpTo.get(sessionId);
+    if (initialHidden && at <= initialHidden.getTime()) return Promise.resolve();
+    const k = this.key(sessionId, chatId);
+    const generation = this.writesOf(sessionId).generation;
+    return this.enqueue(sessionId, [k], async () => {
+      if (this.cleared(sessionId, generation)) return;
+      const hidden = this.clearedUpTo.get(sessionId);
+      if (hidden && at <= hidden.getTime()) return;
+      const updatedAt = new Date(at);
+      let touchedDb = false;
+      try {
+        touchedDb = true;
+        if (create) {
+          await this.repo
+            .createQueryBuilder()
+            .insert()
+            .values({
+              sessionId,
+              chatId,
+              ...(write.observed !== undefined ? { observed: write.observed } : {}),
+              ...columns,
+              updatedAt,
+            })
+            .orIgnore()
+            .execute();
+        }
+        await this.repo.update({ sessionId, chatId, updatedAt: LessThan(updatedAt) }, { ...columns, updatedAt });
+      } finally {
+        if (touchedDb) {
+          // What the cache holds of the chat may be what the write replaced: drop any cached value or absence mark
+          // and fence overlapping reads so the next read warms the replayed row from the table.
+          this.bumpWriteSeq(sessionId);
+          this.states.delete(k);
+          this.absent.delete(k);
+          this.completeSessions.delete(sessionId);
+          this.touch(k);
+        }
+      }
+    });
   }
 
   /**
@@ -736,27 +756,31 @@ export class ChatStateStoreService implements ChatStateStore, OnModuleInit {
    * warms it back from the table; the drop repeats after the delete for a patch queued ahead of it.
    */
   async forget(sessionId: string, chatIds: string[]): Promise<void> {
+    const generation = this.writesOf(sessionId).generation;
     await Promise.all(
       chatIds.map(chatId => {
         const k = this.key(sessionId, chatId);
         this.states.delete(k);
         this.markAbsent(k);
-        return this.enqueue(sessionId, [k], () => this.drop(sessionId, chatId));
+        return this.enqueue(sessionId, [k], () => this.drop(sessionId, chatId, generation));
       }),
     );
   }
 
   /** Deletes the chat's row; run with the chat's write chain held. */
-  private async drop(sessionId: string, chatId: string): Promise<void> {
+  private async drop(sessionId: string, chatId: string, generation: number): Promise<void> {
+    if (this.cleared(sessionId, generation)) return;
     const k = this.key(sessionId, chatId);
     try {
       await this.repo.delete({ sessionId, chatId });
+      if (this.cleared(sessionId, generation)) return;
       this.markAbsent(k);
     } catch (err) {
       this.logger.warn(
         `Failed to forget chat state for ${chatId}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+    if (this.cleared(sessionId, generation)) return;
     this.states.delete(k);
   }
 

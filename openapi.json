@@ -10291,7 +10291,7 @@
             }
           },
           "409": {
-            "description": "The local storage directory cannot be enumerated completely, so the answer would silently leave files out: it holds a symbolic link, a directory the app cannot read, or one nested too deep. `message` names the path relative to the storage root and the cause. Replace a link with a bind mount or fix the permissions, then retry; nothing was written. Also returned when another storage export is already in progress.",
+            "description": "The local storage directory cannot be enumerated completely, so the answer would silently leave files out: it holds a symbolic link, a directory the app cannot read, or one nested too deep. `message` names the path relative to the storage root and the cause. Replace a link with a bind mount or fix the permissions, then retry; nothing was written. Also returned when another storage export or import is already in progress.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10365,6 +10365,16 @@
           },
           "403": {
             "description": "The API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another storage import or export is already in progress.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14058,7 +14068,7 @@
             }
           },
           "403": {
-            "description": "The whatsapp-web.js engine refused the picture change. The Baileys engine has no acceptance signal and answers 200 for an upload WhatsApp declined. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
+            "description": "WhatsApp refused the picture change. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14158,7 +14168,7 @@
             }
           },
           "403": {
-            "description": "The whatsapp-web.js engine refused the picture removal. The Baileys engine has no acceptance signal and answers 200 for a removal WhatsApp declined. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
+            "description": "WhatsApp refused the picture removal. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -21037,7 +21047,7 @@
   "info": {
     "title": "OpenWA API",
     "description": "Open Source WhatsApp API Gateway - Free, Self-Hosted HTTP API\n\n**Gateway-wide responses.** Three statuses are returned by middleware before routing, so any operation can emit them:\n\n- `415 Unsupported Media Type` — the request body carries a `Content-Encoding` other than `identity`. The aggregate in-flight body cap counts wire bytes, so a compressed body would be admitted on its compressed size and then inflated past the memory it is meant to bound. Send the body uncompressed.\n- `413 Payload Too Large`: the declared `Content-Length` is more than the gateway could hold in flight for this caller even when idle. The body is not read; retrying it unchanged cannot succeed.\n- `503 Service Unavailable` with `Retry-After` — the gateway already has too much request body data in flight (the body is not read; retry after the given delay), or, without `Retry-After`, shutdown teardown has begun: every route except `/api/health` and `/api/health/*` then answers it with `Connection: close`.\n\nEvery operation that takes an API key can also answer `429 Too Many Requests` (the per-IP rate-limit windows; with send pacing on, a send can also be refused with `code: SEND_PACING_LIMITED` and `retryAfterSeconds`) and `500 Internal Server Error` (an unexpected failure, or `code: ENGINE_PAGE_ERROR` when WhatsApp Web threw inside the page during a whatsapp-web.js send or status post). Error bodies follow the `ErrorResponse` schema.",
-    "version": "0.39.1",
+    "version": "0.39.2",
     "contact": {
       "name": "OpenWA",
       "url": "https://github.com/rmyndharis/OpenWA",

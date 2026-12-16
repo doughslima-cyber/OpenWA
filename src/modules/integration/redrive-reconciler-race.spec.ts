@@ -7,6 +7,7 @@ import { EnqueueOutcome, IngressEnqueueService } from './ingress-enqueue.service
 import { PluginInstanceService } from './plugin-instance.service';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import { RedriveService } from './redrive.service';
+import { IngressProcessor } from '../queue/processors/ingress.processor';
 import { LoggerService } from '../../common/services/logger.service';
 
 const OPTS: IngressReconcilerOptions = { intervalMs: 60_000, graceMs: 60_000, batchSize: 50, maxAttempts: 5 };
@@ -324,5 +325,339 @@ describe('RedriveService and a take it loses', () => {
     expect(await events.findOneByOrFail({ id: 'ev-1' })).toMatchObject({ dispatchState: 'pending' });
     expect(await events.findOneByOrFail({ id: 'ev-2' })).toMatchObject({ dispatchState: 'pending' });
     expect(await failures.count({ where: { redriven: false } })).toBe(2);
+  });
+
+  it('redrives a dead letter written by the BullMQ worker after exhausting attempts', async () => {
+    jest.spyOn(LoggerService.prototype, 'error').mockImplementation(() => undefined);
+    await failures.clear();
+    const processor = new IngressProcessor(
+      {
+        isRestorePending: () => false,
+        dispatchWebhookForInstance: jest.fn().mockRejectedValue(new Error('plugin down')),
+      } as never,
+      failures,
+      { execute: jest.fn().mockResolvedValue({ continue: true }) } as never,
+      {} as never,
+      events,
+    );
+    await expect(
+      processor.process({
+        id: 'ing-d-1',
+        name: 'ingress',
+        attemptsMade: 2,
+        opts: { attempts: 3 },
+        data: {
+          pluginId: 'plug',
+          instanceId: 'inst',
+          route: 'chatwoot',
+          deliveryId: 'd-1',
+          sessionId: 'sess-1',
+          payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+        },
+      } as never),
+    ).rejects.toThrow('plugin down');
+
+    expect(await events.findOneByOrFail({ id: 'ev-1' })).toMatchObject({ dispatchState: 'failed', payload: null });
+
+    const redriveEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+    const svc = new RedriveService(failures, events, {
+      enqueue: redriveEnqueue,
+      existingJobState: jest.fn().mockResolvedValue('failed'),
+    } as unknown as IngressEnqueueService);
+    const res = await svc.redriveInstance('plug', 'inst', 'sess-1');
+
+    expect(res).toEqual({ redriven: 1, remaining: 0, batchSize: 100 });
+    expect(redriveEnqueue).toHaveBeenCalledTimes(1);
+    expect(await failures.findOneByOrFail({ deliveryId: 'd-1' })).toMatchObject({ redriven: true, claimedAt: null });
+  });
+
+  it('redrives again when a previously queued redrive job fails in the BullMQ worker', async () => {
+    jest.spyOn(LoggerService.prototype, 'error').mockImplementation(() => undefined);
+    const firstEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+    const firstSvc = new RedriveService(failures, events, {
+      enqueue: firstEnqueue,
+      existingJobState: jest.fn().mockResolvedValue(undefined),
+    } as unknown as IngressEnqueueService);
+
+    expect(await firstSvc.redriveInstance('plug', 'inst', 'sess-1')).toEqual({
+      redriven: 1,
+      remaining: 0,
+      batchSize: 100,
+    });
+    expect(await events.findOneByOrFail({ id: 'ev-1' })).toMatchObject({
+      dispatchState: 'failed',
+      payload: null,
+      lastDispatchAt: null,
+    });
+
+    // The queued redrive job fails its final attempt in the worker, creating a new DLQ row.
+    const processor = new IngressProcessor(
+      {
+        isRestorePending: () => false,
+        dispatchWebhookForInstance: jest.fn().mockRejectedValue(new Error('still failing')),
+      } as never,
+      failures,
+      { execute: jest.fn().mockResolvedValue({ continue: true }) } as never,
+      {} as never,
+      events,
+    );
+    await expect(
+      processor.process({
+        id: 'redrive:f1:0:uuid',
+        name: 'ingress',
+        attemptsMade: 2,
+        opts: { attempts: 3 },
+        data: {
+          pluginId: 'plug',
+          instanceId: 'inst',
+          route: 'chatwoot',
+          deliveryId: 'd-1',
+          sessionId: 'sess-1',
+          payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+        },
+      } as never),
+    ).rejects.toThrow('still failing');
+
+    expect(await events.findOneByOrFail({ id: 'ev-1' })).toMatchObject({ dispatchState: 'failed', payload: null });
+
+    const secondEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+    const secondSvc = new RedriveService(failures, events, {
+      enqueue: secondEnqueue,
+      existingJobState: jest.fn().mockResolvedValue('failed'),
+    } as unknown as IngressEnqueueService);
+
+    expect(await secondSvc.redriveInstance('plug', 'inst', 'sess-1')).toEqual({
+      redriven: 1,
+      remaining: 0,
+      batchSize: 100,
+    });
+    expect(secondEnqueue).toHaveBeenCalledTimes(1);
+  });
+
+  it('redrives a pre-upgrade legacy queue-failed row where dispatchState is dispatched with null lastDispatchAt', async () => {
+    await events.update({ id: 'ev-1' }, { dispatchState: 'dispatched', payload: null, lastDispatchAt: null });
+
+    const redriveEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+    const svc = new RedriveService(failures, events, {
+      enqueue: redriveEnqueue,
+      existingJobState: jest.fn().mockResolvedValue('failed'),
+    } as unknown as IngressEnqueueService);
+
+    expect(await svc.redriveInstance('plug', 'inst', 'sess-1')).toEqual({ redriven: 1, remaining: 0, batchSize: 100 });
+    expect(redriveEnqueue).toHaveBeenCalledTimes(1);
+    expect(await failures.findOneByOrFail({ deliveryId: 'd-1' })).toMatchObject({ redriven: true, claimedAt: null });
+  });
+
+  it('does not enqueue a duplicate redrive job when the reconciler already queued a live or completed BullMQ job', async () => {
+    for (const state of ['waiting', 'completed'] as const) {
+      await events.update(
+        { id: 'ev-1' },
+        {
+          dispatchState: 'pending',
+          payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+          lastDispatchAt: null,
+        },
+      );
+      await failures.update({ deliveryId: 'd-1' }, { redriven: false, claimedAt: null });
+
+      const redriveEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+      const svc = new RedriveService(failures, events, {
+        enqueue: redriveEnqueue,
+        existingJobState: jest.fn().mockResolvedValue(state),
+      } as unknown as IngressEnqueueService);
+
+      const res = await svc.redriveInstance('plug', 'inst', 'sess-1');
+      expect(res).toEqual({ redriven: 0, remaining: 0, batchSize: 100 });
+      expect(redriveEnqueue).not.toHaveBeenCalled();
+      expect(await failures.findOneByOrFail({ deliveryId: 'd-1' })).toMatchObject({ redriven: true, claimedAt: null });
+
+      const ev = await events.findOneByOrFail({ id: 'ev-1' });
+      if (state === 'waiting') {
+        expect(ev.dispatchState).toBe('pending');
+        expect(ev.payload).not.toBeNull();
+      } else {
+        expect(ev.dispatchState).toBe('dispatched');
+        expect(ev.payload).toBeNull();
+        expect(ev.lastDispatchAt).toBeInstanceOf(Date);
+      }
+    }
+  });
+
+  it('does not flip a worker-settled event back to pending when holdEvent, retireSettled, and restoreEvent interleave', async () => {
+    const processor = new IngressProcessor(
+      {
+        isRestorePending: () => false,
+        dispatchWebhookForInstance: jest.fn().mockResolvedValue(undefined),
+      } as never,
+      failures,
+      { execute: jest.fn().mockResolvedValue({ continue: true }) } as never,
+      {} as never,
+      events,
+    );
+
+    const redriveEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+    const svc = new RedriveService(failures, events, {
+      enqueue: redriveEnqueue,
+      // While redrive inspects the live job after holding the event, the worker finishes and settles the row.
+      existingJobState: jest.fn(async () => {
+        await processor.process({
+          id: 'ing-d-1',
+          name: 'ingress',
+          attemptsMade: 0,
+          opts: { attempts: 3 },
+          data: {
+            pluginId: 'plug',
+            instanceId: 'inst',
+            route: 'chatwoot',
+            deliveryId: 'd-1',
+            sessionId: 'sess-1',
+            payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+          },
+        } as never);
+        return 'active';
+      }),
+    } as unknown as IngressEnqueueService);
+
+    expect(await svc.redriveInstance('plug', 'inst', 'sess-1')).toEqual({ redriven: 0, remaining: 0, batchSize: 100 });
+    expect(redriveEnqueue).not.toHaveBeenCalled();
+    const settled = await events.findOneByOrFail({ id: 'ev-1' });
+    expect(settled.dispatchState).toBe('dispatched');
+    expect(settled.payload).toBeNull();
+    expect(settled.lastDispatchAt).toBeInstanceOf(Date);
+  });
+
+  it('settles a queued redrive to dispatched when the worker succeeds, and still redrives if a re-failed redrive misses retireDeadLettered', async () => {
+    jest.spyOn(LoggerService.prototype, 'error').mockImplementation(() => undefined);
+    const firstEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+    const firstSvc = new RedriveService(failures, events, {
+      enqueue: firstEnqueue,
+      existingJobState: jest.fn().mockResolvedValue(undefined),
+    } as unknown as IngressEnqueueService);
+
+    expect(await firstSvc.redriveInstance('plug', 'inst', 'sess-1')).toEqual({
+      redriven: 1,
+      remaining: 0,
+      batchSize: 100,
+    });
+    expect(await events.findOneByOrFail({ id: 'ev-1' })).toMatchObject({
+      dispatchState: 'failed',
+      payload: null,
+      lastDispatchAt: null,
+    });
+
+    // Simulate the queued redrive failing its final attempt while retireDeadLettered hits a transient DB error.
+    const failingEvents = Object.create(events) as Repository<IngressEvent>;
+    failingEvents.update = jest.fn().mockRejectedValue(new Error('db busy')) as never;
+    const failingProcessor = new IngressProcessor(
+      {
+        isRestorePending: () => false,
+        dispatchWebhookForInstance: jest.fn().mockRejectedValue(new Error('still failing')),
+      } as never,
+      failures,
+      { execute: jest.fn().mockResolvedValue({ continue: true }) } as never,
+      {} as never,
+      failingEvents,
+    );
+    await expect(
+      failingProcessor.process({
+        id: 'redrive:f1:0:uuid',
+        name: 'ingress',
+        attemptsMade: 2,
+        opts: { attempts: 3 },
+        data: {
+          pluginId: 'plug',
+          instanceId: 'inst',
+          route: 'chatwoot',
+          deliveryId: 'd-1',
+          sessionId: 'sess-1',
+          payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+        },
+      } as never),
+    ).rejects.toThrow('still failing');
+
+    // A second redrive must still replay the new DLQ row rather than mistaking it for already dispatched.
+    const secondEnqueue = jest.fn().mockResolvedValue({ outcome: 'queued' });
+    const secondSvc = new RedriveService(failures, events, {
+      enqueue: secondEnqueue,
+      existingJobState: jest.fn().mockResolvedValue('failed'),
+    } as unknown as IngressEnqueueService);
+    expect(await secondSvc.redriveInstance('plug', 'inst', 'sess-1')).toEqual({
+      redriven: 1,
+      remaining: 0,
+      batchSize: 100,
+    });
+    expect(secondEnqueue).toHaveBeenCalledTimes(1);
+
+    // Once the redrive job succeeds in the worker, retireSettled transitions 'failed' -> 'dispatched' with lastDispatchAt.
+    const succeedingProcessor = new IngressProcessor(
+      {
+        isRestorePending: () => false,
+        dispatchWebhookForInstance: jest.fn().mockResolvedValue(undefined),
+      } as never,
+      failures,
+      { execute: jest.fn().mockResolvedValue({ continue: true }) } as never,
+      {} as never,
+      events,
+    );
+    await succeedingProcessor.process({
+      id: 'redrive:f2:0:uuid',
+      name: 'ingress',
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+      data: {
+        pluginId: 'plug',
+        instanceId: 'inst',
+        route: 'chatwoot',
+        deliveryId: 'd-1',
+        sessionId: 'sess-1',
+        payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+      },
+    } as never);
+
+    const finalEvent = await events.findOneByOrFail({ id: 'ev-1' });
+    expect(finalEvent.dispatchState).toBe('dispatched');
+    expect(finalEvent.payload).toBeNull();
+    expect(finalEvent.lastDispatchAt).toBeInstanceOf(Date);
+  });
+
+  it('preserves worker settlement when a queued redrive finishes before RedriveService retires its held payload', async () => {
+    const processor = new IngressProcessor(
+      {
+        isRestorePending: () => false,
+        dispatchWebhookForInstance: jest.fn().mockResolvedValue(undefined),
+      } as never,
+      failures,
+      { execute: jest.fn().mockResolvedValue({ continue: true }) } as never,
+      {} as never,
+      events,
+    );
+    const fastEnqueue = jest.fn(async () => {
+      await processor.process({
+        id: 'redrive:fast:0:uuid',
+        name: 'ingress',
+        attemptsMade: 0,
+        opts: { attempts: 3 },
+        data: {
+          pluginId: 'plug',
+          instanceId: 'inst',
+          route: 'chatwoot',
+          deliveryId: 'd-1',
+          sessionId: 'sess-1',
+          payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+        },
+      } as never);
+      return { outcome: 'queued' as const };
+    });
+
+    const svc = new RedriveService(failures, events, {
+      enqueue: fastEnqueue,
+      existingJobState: jest.fn().mockResolvedValue(undefined),
+    } as unknown as IngressEnqueueService);
+    expect(await svc.redriveInstance('plug', 'inst', 'sess-1')).toEqual({ redriven: 1, remaining: 0, batchSize: 100 });
+
+    const settled = await events.findOneByOrFail({ id: 'ev-1' });
+    expect(settled.dispatchState).toBe('dispatched');
+    expect(settled.payload).toBeNull();
+    expect(settled.lastDispatchAt).toBeInstanceOf(Date);
   });
 });

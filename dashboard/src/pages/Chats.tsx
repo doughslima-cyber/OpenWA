@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef, useMemo } from 'react';
+import { useState, useCallback, useEffect, useRef, useMemo, useLayoutEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { MessageSquare, Copy } from 'lucide-react';
@@ -46,6 +46,9 @@ export function Chats() {
   const deniedPermissions = useDeniedPermissions();
   const canMarkRead = canWrite && !deniedPermissions.includes('chats:manage');
   const canReadContacts = !deniedPermissions.includes('contacts:read');
+  const canReadChannels = !deniedPermissions.includes('channels:read');
+  const canReadStatus = !deniedPermissions.includes('status:read');
+  const canSendStatus = canWrite && !deniedPermissions.includes('status:send');
   const canSearch = canWrite && !deniedPermissions.includes('search:read');
   const alertsAvailable = !deniedPermissions.includes('events:read') && !deniedPermissions.includes('messages:read');
 
@@ -62,6 +65,14 @@ export function Chats() {
   const [activeChannel, setActiveChannel] = useState<Channel | null>(null);
   const [activeStatusContactId, setActiveStatusContactId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'chats' | 'channels' | 'status'>('chats');
+  const canReadContactsRef = useRef(canReadContacts);
+  const canReadStatusRef = useRef(canReadStatus);
+  const activeTabRef = useRef(activeTab);
+  useLayoutEffect(() => {
+    canReadContactsRef.current = canReadContacts;
+    canReadStatusRef.current = canReadStatus;
+    activeTabRef.current = activeTab;
+  }, [canReadContacts, canReadStatus, activeTab]);
   const switchTab = useCallback((tab: 'chats' | 'channels' | 'status') => {
     setActiveTab(tab);
     setActiveChat(null);
@@ -100,6 +111,25 @@ export function Chats() {
     setShowNewChat(false);
     setRoomSearchOpen(false);
     setShowArchived(false);
+  }
+
+  // Clear channel, status, search, or contact-backed views immediately during render when their permission is revoked.
+  if (!canReadChannels) {
+    if (activeChannel !== null) setActiveChannel(null);
+    if (activeTab === 'channels') setActiveTab('chats');
+  }
+  if (!canReadStatus) {
+    if (activeStatusContactId !== null) setActiveStatusContactId(null);
+    if (activeTab === 'status') setActiveTab('chats');
+  }
+  if (!canReadContacts && chatFilter === 'unknown') {
+    setChatFilter('all');
+  }
+  if (!canSendStatus && composeOpen) {
+    setComposeOpen(false);
+  }
+  if (!canSearch && roomSearchOpen) {
+    setRoomSearchOpen(false);
   }
 
   // Leaving a conversation closes its in-chat search.
@@ -191,7 +221,7 @@ export function Chats() {
   });
 
   // 8. Message-level actions (react, delete, interactive button click)
-  const { handleReactMessage, handleDeleteMessage, handleClickButton } = useChatMessageActions({
+  const { handleReactMessage, handleDeleteMessage, handleClickButton, buttonPromptState } = useChatMessageActions({
     selectedSessionId,
     activeChatId: activeChat?.id,
     selectedSessionPhone: sessionList.selectedSessionPhone,
@@ -331,7 +361,9 @@ export function Chats() {
             onSwitchTab={switchTab}
             searchQuery={searchQuery}
             onSearchQueryChange={setSearchQuery}
-            onComposeStatus={() => setComposeOpen(true)}
+            onComposeStatus={() => {
+              if (canSendStatus) setComposeOpen(true);
+            }}
             tabs={cloudSession ? ['chats'] : undefined}
             formatChatTime={draftsAndMedia.formatChatTime}
             messageSearch={
@@ -360,12 +392,15 @@ export function Chats() {
                   Boolean(selectedSessionId) &&
                   rowActionState.contactsQuery.isPending &&
                   !rowActionState.contactsFailed),
-              filterError: rowActionState.contactsFailed
-                ? {
-                    retrying: rowActionState.contactsQuery.isFetching,
-                    onRetry: () => void rowActionState.contactsQuery.refetch(),
-                  }
-                : undefined,
+              filterError:
+                canReadContacts && rowActionState.contactsFailed
+                  ? {
+                      retrying: rowActionState.contactsQuery.isFetching,
+                      onRetry: () => {
+                        if (canReadContactsRef.current) void rowActionState.contactsQuery.refetch();
+                      },
+                    }
+                  : undefined,
               chats: filteredChats,
               filter: chatFilter,
               onFilterChange: setChatFilter,
@@ -410,7 +445,9 @@ export function Chats() {
                     ) : null
                   }
                   pictureUrl={tabData.activePp.data}
-                  onAvatarError={() => tabData.activePp.refetch()}
+                  onAvatarError={() => {
+                    if (canReadContactsRef.current) void tabData.activePp.refetch();
+                  }}
                   contactInfoLabel={contactInfoLabel}
                   showContactInfo={showContactInfo}
                   onToggleContactInfo={() => setContactInfoFor(showContactInfo ? '' : openRoomKey)}
@@ -448,6 +485,7 @@ export function Chats() {
                   onDelete={handleDeleteMessage}
                   onClickButton={handleClickButton}
                   cloudSession={cloudSession}
+                  buttonPromptState={buttonPromptState}
                 />
 
                 <ChatComposer
@@ -530,7 +568,9 @@ export function Chats() {
               named={Boolean(named)}
               phoneText={activePhoneText}
               pictureUrl={tabData.activePp.data}
-              onAvatarError={() => tabData.activePp.refetch()}
+              onAvatarError={() => {
+                if (canReadContactsRef.current) void tabData.activePp.refetch();
+              }}
               onClose={closeContactInfo}
               chatIdDetail={
                 <dd className="mono">
@@ -565,7 +605,9 @@ export function Chats() {
         dialogs={rowActionState}
         composeOpen={composeOpen}
         onCloseCompose={() => setComposeOpen(false)}
-        onStatusPosted={() => void tabData.statusesQuery.refetch()}
+        onStatusPosted={() => {
+          if (canReadStatusRef.current && activeTabRef.current === 'status') void tabData.statusesQuery.refetch();
+        }}
       />
     </div>
   );

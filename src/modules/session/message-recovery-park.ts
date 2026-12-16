@@ -3,7 +3,7 @@ import { QueryDeepPartialEntity, Repository } from 'typeorm';
 import { Message, MessageStatus } from '../message/entities/message.entity';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { captureSessionWrites } from '../../common/utils/session-write-scope';
-import { SessionOwnershipService, nodeOwnsSession } from './session-ownership.service';
+import { SessionOwnershipService, nodeOwnsOrUncontested, nodeOwnsSession } from './session-ownership.service';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { ChatMediaArchiveService } from '../chat-media/chat-media-archive.service';
 import { BaileysMessageStoreService } from '../../engine/adapters/baileys-message-store.service';
@@ -87,6 +87,9 @@ export class MessageRecoveryPark {
   private readonly parkedFor = new Map<string, ParkedChange[]>();
   // The changes of each message being parked now: they hold its deliveries as kept ones do until their records are final.
   private readonly parking = new Map<string, ChangeSlots[]>();
+  // Serializes keepChange and settleParked per message so concurrent callers (such as off-chain acks and on-chain
+  // revokes) cannot interleave across claimsAgree awaits and mix slots into one ParkedChange.
+  private readonly parkChains = new Map<string, Promise<void>>();
   private parkSeq = 0;
 
   // How many kept history batches hold each message, by session and message id: a change of one waits for its row.
@@ -98,14 +101,14 @@ export class MessageRecoveryPark {
     pending: change => this.rowPending(change.sessionId, change.waMessageId),
     apply: change =>
       this.onChain(change.sessionId, change.waMessageId, async () => {
-        // Right after a restart (especially with AUTO_START_SESSIONS=false), this process has not
-        // claimed the session in memory yet. Restored records are therefore judged against whether
-        // another node currently holds a live lease rather than against the empty in-memory set;
-        // a failed DB check throws so the queue keeps waiting instead of dropping the record.
-        let owned = nodeOwnsSession(this.ownership, change.sessionId);
-        if (!owned && change.restored && this.ownership) {
-          owned = !(await this.ownership.isHeldByOtherNode(change.sessionId));
-        }
+        // Right after a restart (especially with AUTO_START_SESSIONS=false) or after a voluntary
+        // stop/forceKill that released the claim, this process has not claimed the session in memory.
+        // Unless this node involuntarily lost its lease to another node, judge ownership against
+        // whether another node currently holds a live lease; a failed DB check throws so the queue
+        // keeps waiting instead of dropping the record.
+        const owned = nodeOwnsSession(this.ownership, change.sessionId)
+          ? true
+          : await nodeOwnsOrUncontested(this.ownership, change.sessionId);
         return this.runSlots(change.sessionId, change.waMessageId, change.slots, {
           // One the journal restored announces its row whether or not the engine runs yet: the one it came from is
           // gone, and the plugins it reaches are back before it is tried.
@@ -536,12 +539,29 @@ export class MessageRecoveryPark {
     parking.push(slots);
     this.holdCopies(sessionId, waMessageId);
     try {
-      await this.keepChange(sessionId, waMessageId, slots, error, engine);
+      await this.serializePark(sessionId, waMessageId, () =>
+        this.keepChange(sessionId, waMessageId, slots, error, engine),
+      );
     } finally {
       parking.splice(parking.indexOf(slots), 1);
       if (!parking.length) this.parking.delete(key);
       this.holdCopies(sessionId, waMessageId);
     }
+  }
+
+  /** Serialize park mutations for one message across async claim checks so revoke and content slots never mix. */
+  private serializePark(sessionId: string, waMessageId: string, work: () => Promise<void>): Promise<void> {
+    const chainKey = `${sessionId}\u0000${waMessageId}`;
+    const prior = this.parkChains.get(chainKey) ?? Promise.resolve();
+    const run = prior.catch(() => undefined).then(work);
+    const tail = run.catch(() => undefined);
+    this.parkChains.set(chainKey, tail);
+    void tail.finally(() => {
+      if (this.parkChains.get(chainKey) === tail) {
+        this.parkChains.delete(chainKey);
+      }
+    });
+    return run;
   }
 
   /** Keep a change in the records of its message (see parkChange), which holds the message's deliveries meanwhile. */
@@ -554,29 +574,33 @@ export class MessageRecoveryPark {
   ): Promise<void> {
     const key = `${sessionId}:${waMessageId}`;
     const records = this.parkedFor.get(key) ?? [];
-    this.parkedFor.set(key, records);
     const touched = new Set<ParkedChange>();
     // A revoke never shares a record with content: the bounds may then give up the content, never the revoke.
     const content = (record: ParkedChange): boolean =>
       Boolean(record.slots.edit || record.slots.reactions?.size || record.slots.acks);
     /**
      * The record a change of a kind goes to: one whose kept change agrees with it, else one without that kind that a
-     * revoke and content do not then share.
+     * revoke and content do not then share. A newly constructed record is returned unattached (`created: true`) and
+     * pushed into `records` only after its slot is populated, so an empty ParkedChange is never exposed across awaits.
      */
     const recordFor = async (
       keptOf: (record: ParkedChange) => MutationSource | false | undefined,
       by: MutationSource | undefined,
       kind: string,
-    ): Promise<{ record: ParkedChange; agrees: boolean }> => {
-      for (const record of records) {
+      sender?: string,
+    ): Promise<{ record: ParkedChange; agrees: boolean; created: boolean }> => {
+      for (const record of [...records]) {
+        if (!records.includes(record)) continue;
         const kept = keptOf(record);
-        if (kept !== false && (await this.claimsAgree(kept, by))) return { record, agrees: true };
+        if (kept !== false && (await this.claimsAgree(kept, by)) && records.includes(record)) {
+          return { record, agrees: true, created: false };
+        }
       }
-      this.boundVariants(records, keptOf, kind);
+      this.boundVariants(records, keptOf, kind, sender);
       const free = records.find(
         record => keptOf(record) === false && (kind === 'revoke' ? !content(record) : !record.slots.revoke),
       );
-      if (free) return { record: free, agrees: false };
+      if (free) return { record: free, agrees: false, created: false };
       const record = new ParkedChange(
         sessionId,
         waMessageId,
@@ -585,51 +609,67 @@ export class MessageRecoveryPark {
         this.parkSteps,
         `${key}#${++this.parkSeq}`,
       );
-      records.push(record);
-      return { record, agrees: false };
+      return { record, agrees: false, created: true };
     };
     if (slots.revoke) {
       const by = slots.revoke.judge ?? slots.revoke.source;
       // What it supersedes goes now, as for a revoke that lands: an edit or a reaction whose claim agrees with it.
       await this.supersedeKept(records, { revoke: slots.revoke });
-      const { record, agrees } = await recordFor(
+      const { record, agrees, created } = await recordFor(
         r => (r.slots.revoke ? (r.slots.revoke.judge ?? r.slots.revoke.source) : false),
         by,
         'revoke',
       );
       const kept = record.slots.revoke;
       if (!agrees || !kept || (slots.revoke.announced && !kept.announced)) record.slots.revoke = slots.revoke;
+      if (created) records.push(record);
       touched.add(record);
     }
     // A revoke kept whose claim agrees with an edit or a reaction wins over it: such a change is not kept beside it.
     const revoked = async (by: MutationSource | undefined): Promise<boolean> => {
-      for (const { slots: kept } of records) {
-        if (kept.revoke && (await this.claimsAgree(kept.revoke.judge ?? kept.revoke.source, by))) return true;
+      for (const record of [...records]) {
+        if (!records.includes(record)) continue;
+        const { revoke } = record.slots;
+        if (revoke && (await this.claimsAgree(revoke.judge ?? revoke.source, by)) && records.includes(record)) {
+          return true;
+        }
       }
       return false;
     };
     if (slots.edit && !(await revoked(slots.edit.judge))) {
-      const { record } = await recordFor(r => Boolean(r.slots.edit) && r.slots.edit!.judge, slots.edit.judge, 'edit');
+      const { record, created } = await recordFor(
+        r => Boolean(r.slots.edit) && r.slots.edit!.judge,
+        slots.edit.judge,
+        'edit',
+      );
       record.slots.edit = slots.edit;
+      if (created) records.push(record);
       touched.add(record);
     }
     for (const [sender, reaction] of slots.reactions ?? []) {
       if (await revoked(reaction.judge)) continue;
-      const { record } = await recordFor(
+      const { record, created } = await recordFor(
         r => r.slots.reactions?.has(sender) === true && r.slots.reactions.get(sender)!.judge,
         reaction.judge,
         'reactions',
+        sender,
       );
       (record.slots.reactions ??= new Map()).set(sender, reaction);
+      if (created) records.push(record);
       touched.add(record);
     }
-    if (slots.acks) {
-      const { record } = await recordFor(r => Boolean(r.slots.acks) && r.slots.acks!.judge, slots.acks.judge, 'acks');
+    if (slots.acks?.acks.size) {
+      const { record, created } = await recordFor(
+        r => Boolean(r.slots.acks) && r.slots.acks!.judge,
+        slots.acks.judge,
+        'acks',
+      );
       const acks = (record.slots.acks ??= { ...slots.acks, acks: new Map<string, MessageStatus>() }).acks;
       for (const [chat, status] of slots.acks.acks) {
         const parked = acks.get(chat);
         if (!parked || ackStatusTransitionFrom(status).includes(parked)) acks.set(chat, status);
       }
+      if (created) records.push(record);
       touched.add(record);
     }
     this.logger.warn('Keeping changes the database refused, to write them once it answers', {
@@ -639,13 +679,18 @@ export class MessageRecoveryPark {
       error: error instanceof Error ? error.message : String(error),
       action: 'message_change_parked',
     });
+    const parked: ParkedChange[] = [];
     for (const record of touched) {
+      if (record.empty()) continue;
+      if (!records.includes(record)) records.push(record);
       if (engine) record.engine = engine;
       record.measure();
+      parked.push(record);
     }
     // A record let go while the claims were judged may have taken the list out of the map.
     if (records.length) this.parkedFor.set(key, records);
-    for (const record of touched) this.recovery.park(record.key, record);
+    else this.parkedFor.delete(key);
+    for (const record of parked) this.recovery.park(record.key, record);
   }
 
   /** A change the journal kept across a restart, back among the message's records and holding its deliveries. */
@@ -677,6 +722,7 @@ export class MessageRecoveryPark {
     records: ParkedChange[],
     keptOf: (record: ParkedChange) => MutationSource | false | undefined,
     kind: string,
+    sender?: string,
   ): void {
     const holding = records.filter(record => keptOf(record) !== false);
     for (const record of holding.slice(0, Math.max(0, holding.length - PARKED_VARIANTS_MAX + 1))) {
@@ -694,7 +740,12 @@ export class MessageRecoveryPark {
       if (kind === 'revoke') delete record.slots.revoke;
       else if (kind === 'edit') delete record.slots.edit;
       else if (kind === 'acks') delete record.slots.acks;
-      else record.slots.reactions?.clear();
+      else if (sender !== undefined) {
+        record.slots.reactions?.delete(sender);
+        if (record.slots.reactions && !record.slots.reactions.size) delete record.slots.reactions;
+      } else {
+        record.slots.reactions?.clear();
+      }
       if (record.empty()) this.recovery.settle('change', record.key);
       else {
         record.measure();
@@ -709,28 +760,39 @@ export class MessageRecoveryPark {
    * agrees with it, so a change of another chat neither applies nor cancels a kept one. A kept revoke stays.
    */
   async settleParked(sessionId: string, waMessageId: string, landed: ChangeSlots): Promise<void> {
-    const records = this.parkedFor.get(`${sessionId}:${waMessageId}`);
-    if (!records?.length) return;
-    await this.supersedeKept(records, landed);
-    this.holdCopies(sessionId, waMessageId);
+    const key = `${sessionId}:${waMessageId}`;
+    const chainKey = `${sessionId}\u0000${waMessageId}`;
+    if (!this.parkedFor.get(key)?.length && !this.parking.has(key) && !this.parkChains.has(chainKey)) return;
+    await this.serializePark(sessionId, waMessageId, async () => {
+      const records = this.parkedFor.get(key);
+      if (!records?.length) return;
+      await this.supersedeKept(records, landed);
+      this.holdCopies(sessionId, waMessageId);
+    });
   }
 
   /** Let go of what `landed` supersedes in `records` (see settleParked); a record left empty leaves the queue. */
   private async supersedeKept(records: ParkedChange[], landed: ChangeSlots): Promise<void> {
     const by = landed.revoke?.judge ?? landed.revoke?.source ?? landed.edit?.judge;
     for (const record of [...records]) {
+      if (!records.includes(record)) continue;
       const kept = record.slots;
-      if ((landed.edit || landed.revoke) && kept.edit && (await this.claimsAgree(kept.edit.judge, by)))
+      if ((landed.edit || landed.revoke) && kept.edit && (await this.claimsAgree(kept.edit.judge, by))) {
+        if (!records.includes(record)) continue;
         delete kept.edit;
-      for (const [sender, reaction] of kept.reactions ?? []) {
+      }
+      for (const [sender, reaction] of [...(kept.reactions ?? [])]) {
         const landedReaction = landed.reactions?.get(sender);
         if (
           (landedReaction || landed.revoke) &&
           (await this.claimsAgree(reaction.judge, landedReaction?.judge ?? by))
         ) {
-          kept.reactions!.delete(sender);
+          if (!records.includes(record)) break;
+          kept.reactions?.delete(sender);
         }
       }
+      if (!records.includes(record)) continue;
+      if (kept.reactions && !kept.reactions.size) delete kept.reactions;
       if (record.empty()) this.recovery.settle('change', record.key);
       else {
         record.measure();
@@ -791,6 +853,10 @@ export class MessageRecoveryPark {
       await this.runtime.revokeCopies(sessionId, waMessageId, slots.revoke);
       slots.revoke.outboxSettled = true;
     } else if (slots.edit?.body !== undefined && slots.edit.judge && !slots.edit.outboxSettled) {
+      const owned = nodeOwnsSession(this.ownership, sessionId)
+        ? true
+        : await nodeOwnsOrUncontested(this.ownership, sessionId);
+      if (!owned) return;
       await this.webhookService.changeMessageCopies?.(
         sessionId,
         waMessageId,
@@ -860,7 +926,13 @@ export class MessageRecoveryPark {
     engine?: IWhatsAppEngine,
   ): Promise<void> {
     try {
-      await this.runSlots(sessionId, waMessageId, slots, { announce, owned: true });
+      const owned =
+        slots.edit || slots.reactions?.size
+          ? nodeOwnsSession(this.ownership, sessionId)
+            ? true
+            : await nodeOwnsOrUncontested(this.ownership, sessionId)
+          : true;
+      await this.runSlots(sessionId, waMessageId, slots, { announce, owned });
     } catch (err) {
       await this.parkChange(sessionId, waMessageId, slots, err, engine);
     }

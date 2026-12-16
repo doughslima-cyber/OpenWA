@@ -10,7 +10,7 @@ import {
   type BatchStatusResponse,
 } from '../services/api';
 import { useDocumentTitle } from '../hooks/useDocumentTitle';
-import { useRole } from '../hooks/useRole';
+import { useDeniedPermissions, useRole } from '../hooks/useRole';
 import { useSessionsQuery, useSessionGroupsQuery } from '../hooks/queries';
 import { parseBulkRecipients, BULK_MAX_RECIPIENTS, BULK_RECIPIENTS_FILE_MAX_BYTES } from '../utils/bulkRecipients';
 import {
@@ -33,7 +33,7 @@ import { groupLabel, isGatewayRefusal, planGroupSend } from '../utils/groupSelec
 import { normalizePhoneDigits } from '../utils/phone';
 import { sendSequentially } from '../utils/sendSequentially';
 import { keepsSameKey } from '../utils/authLifecycle';
-import { isUncertainSendOutcome, mintIdempotencyKey } from '../utils/composerSend';
+import { isUncertainSendOutcome, mintIdempotencyKey, shouldRetainRetryKey } from '../utils/composerSend';
 import './MessageTester.css';
 import { MEDIA_UPLOAD_MAX_BYTES } from '../utils/mediaUpload';
 
@@ -142,6 +142,14 @@ export function MessageTester() {
   const { t } = useTranslation();
   useDocumentTitle(t('messageTester.title'));
   const { canWrite } = useRole();
+  const deniedPermissions = useDeniedPermissions();
+  const canReadContacts = !deniedPermissions.includes('contacts:read');
+  const canReadGroups = !deniedPermissions.includes('groups:read');
+  const canReadMessages = !deniedPermissions.includes('messages:read');
+  const availableMessageTypes = useMemo(
+    () => (canReadMessages ? messageTypes : messageTypes.filter(type => type !== 'forward')),
+    [canReadMessages],
+  );
   const { data: allSessions = [], isLoading: loadingSessions, error: sessionsError } = useSessionsQuery();
   // A read that never produced a list is not "no ready sessions"; a failed refetch keeps the cached one.
   const sessionsFailed = !!sessionsError && allSessions.length === 0;
@@ -193,10 +201,12 @@ export function MessageTester() {
   const [bulkMediaKind, setBulkMediaKind] = useState<BulkMediaKind>('document');
   const [bulkMediaKindChosen, setBulkMediaKindChosen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
+  const sendingRef = useRef(false);
   const [response, setResponse] = useState<ApiResponse | null>(null);
   // Live bulk-batch progress, polled every ~2s while the batch runs (see startBatchPolling).
   const [batchStatus, setBatchStatus] = useState<BatchStatusResponse | null>(null);
   const [batchCancelling, setBatchCancelling] = useState(false);
+  const cancellingBatchRef = useRef(false);
   const [batchError, setBatchError] = useState<string | null>(null);
   const batchPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const batchPollInFlightRef = useRef(false);
@@ -208,7 +218,15 @@ export function MessageTester() {
     data: groups = [],
     isLoading: loadingGroups,
     isError: groupsFailed,
-  } = useSessionGroupsQuery(session, recipientType === 'group');
+  } = useSessionGroupsQuery(session, canReadGroups && recipientType === 'group');
+
+  useEffect(() => {
+    if (!canReadGroups && recipientType === 'group') setRecipientType('personal');
+  }, [canReadGroups, recipientType]);
+
+  useEffect(() => {
+    if (!canReadMessages && messageType === 'forward') setMessageType('text');
+  }, [canReadMessages, messageType]);
 
   // Also re-picks when the chosen session leaves the ready list on a refetch: the select would show
   // the first option while every send still went to the dropped one.
@@ -235,13 +253,11 @@ export function MessageTester() {
   // Reset on every mount: StrictMode runs mount, unmount, mount.
   const unmountedRef = useRef(false);
   const sendGenerationRef = useRef(0);
-  const sendFingerprint = useMemo(
+  const contentFingerprint = useMemo(
     () =>
       JSON.stringify([
         session,
         recipientType,
-        recipient,
-        selectedGroups,
         messageType,
         content,
         mediaUrl,
@@ -264,8 +280,6 @@ export function MessageTester() {
     [
       session,
       recipientType,
-      recipient,
-      selectedGroups,
       messageType,
       content,
       mediaUrl,
@@ -284,12 +298,22 @@ export function MessageTester() {
       forwardMessageId,
     ],
   );
+  const sendFingerprint = useMemo(
+    () => JSON.stringify([contentFingerprint, recipient, selectedGroups]),
+    [contentFingerprint, recipient, selectedGroups],
+  );
   const retrySendKeyRef = useRef<{ fingerprint: string; key: string } | null>(null);
   const retryGroupKeysRef = useRef<{ fingerprint: string; keys: Map<string, string> } | null>(null);
   useEffect(() => {
     retrySendKeyRef.current = null;
-    retryGroupKeysRef.current = null;
   }, [sendFingerprint]);
+  useEffect(() => {
+    retryGroupKeysRef.current = null;
+  }, [contentFingerprint]);
+  useEffect(() => {
+    if (!canReadMessages) stopBatchPolling();
+  }, [canReadMessages]);
+
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
@@ -357,7 +381,8 @@ export function MessageTester() {
   };
 
   const handleCancelBatch = async () => {
-    if (!batchStatus || !batchSessionRef.current) return;
+    if (cancellingBatchRef.current || !batchStatus || !batchSessionRef.current) return;
+    cancellingBatchRef.current = true;
     setBatchCancelling(true);
     setBatchError(null);
     try {
@@ -367,6 +392,7 @@ export function MessageTester() {
     } catch (err) {
       setBatchError(err instanceof Error ? err.message : t('messageTester.sendFailed'));
     } finally {
+      cancellingBatchRef.current = false;
       setBatchCancelling(false);
     }
   };
@@ -517,12 +543,18 @@ export function MessageTester() {
     const controller = new AbortController();
     groupSendAbort.current = controller;
     const labels = new Map(groups.map(group => [group.id, groupLabel(group)]));
+    let anyUncertain = false;
     try {
       const outcome = await sendSequentially(
         chatIds,
         async chatId => {
-          const result = await sendTo(chatId);
-          if (typeof result.messageId !== 'string') throw new Error(t('messageTester.sendFailed'));
+          try {
+            const result = await sendTo(chatId);
+            if (typeof result.messageId !== 'string') throw new Error(t('messageTester.sendFailed'));
+          } catch (err) {
+            if (isUncertainSendOutcome(err)) anyUncertain = true;
+            throw err;
+          }
         },
         {
           delayMs: GROUP_SEND_DELAY_MS,
@@ -533,10 +565,11 @@ export function MessageTester() {
           },
         },
       );
-      if (!isCurrent()) return;
+      if (!isCurrent()) return outcome;
       setResponse({
         success: outcome.sent === chatIds.length,
         timestamp: new Date().toISOString(),
+        uncertain: anyUncertain || undefined,
         groups: {
           sent: outcome.sent,
           total: chatIds.length,
@@ -550,6 +583,7 @@ export function MessageTester() {
           refusedWith: outcome.stoppedBy === 'refusal' ? outcome.failures.at(-1)?.status : undefined,
         },
       });
+      return outcome;
     } finally {
       if (groupSendAbort.current === controller) {
         groupSendAbort.current = null;
@@ -567,8 +601,10 @@ export function MessageTester() {
   };
 
   const handleSend = async () => {
+    if (sendingRef.current || cancellingBatchRef.current) return;
     const targetId = recipientType === 'group' ? (selectedGroups[0] ?? '') : recipient;
     if (!session || (messageType !== 'bulk' && !targetId && !recipientUnused)) return;
+    sendingRef.current = true;
     const generation = ++sendGenerationRef.current;
     const sameKey = keepsSameKey();
     const isCurrent = () => !unmountedRef.current && generation === sendGenerationRef.current && sameKey();
@@ -596,20 +632,37 @@ export function MessageTester() {
         chatId = targetId.trim();
       } else if (messageType !== 'bulk' && recipientType !== 'group' && !recipientUnused) {
         const digits = phoneDigits(targetId);
-        const resolved = digits === null ? null : await contactApi.checkNumber(session, digits);
-        assertCurrent();
-        if (!resolved?.exists || !resolved.whatsappId) {
+        if (digits === null) {
           setResponse({
             success: false,
             timestamp: new Date().toISOString(),
-            error:
-              digits === null
-                ? t('messageTester.tooLong', { max: PHONE_DIGITS_MAX })
-                : t('messageTester.notOnWhatsApp'),
+            error: t('messageTester.tooLong', { max: PHONE_DIGITS_MAX }),
           });
           return;
         }
-        chatId = resolved.whatsappId;
+        if (!digits) {
+          setResponse({
+            success: false,
+            timestamp: new Date().toISOString(),
+            error: t('messageTester.notOnWhatsApp'),
+          });
+          return;
+        }
+        if (canReadContacts) {
+          const resolved = await contactApi.checkNumber(session, digits);
+          assertCurrent();
+          if (!resolved.exists || !resolved.whatsappId) {
+            setResponse({
+              success: false,
+              timestamp: new Date().toISOString(),
+              error: t('messageTester.notOnWhatsApp'),
+            });
+            return;
+          }
+          chatId = resolved.whatsappId;
+        } else {
+          chatId = `${digits}@c.us`;
+        }
       }
 
       // Bulk is a batch, not a single send: 202 + batchId, then poll progress until terminal.
@@ -627,7 +680,7 @@ export function MessageTester() {
           progress: { total: batch.totalMessages, sent: 0, failed: 0, pending: batch.totalMessages, cancelled: 0 },
           results: [],
         });
-        startBatchPolling(session, batch.batchId);
+        if (canReadMessages) startBatchPolling(session, batch.batchId);
         return;
       }
 
@@ -695,10 +748,15 @@ export function MessageTester() {
             if (!toChatId.includes('@')) {
               const digits = phoneDigits(toChatId);
               if (digits === null) throw new Error(t('messageTester.tooLong', { max: PHONE_DIGITS_MAX }));
-              const resolvedTo = await contactApi.checkNumber(session, digits);
-              assertCurrent();
-              if (!resolvedTo.exists || !resolvedTo.whatsappId) throw new Error(t('messageTester.notOnWhatsApp'));
-              toChatId = resolvedTo.whatsappId;
+              if (!digits) throw new Error(t('messageTester.notOnWhatsApp'));
+              if (canReadContacts) {
+                const resolvedTo = await contactApi.checkNumber(session, digits);
+                assertCurrent();
+                if (!resolvedTo.exists || !resolvedTo.whatsappId) throw new Error(t('messageTester.notOnWhatsApp'));
+                toChatId = resolvedTo.whatsappId;
+              } else {
+                toChatId = `${digits}@c.us`;
+              }
             }
             return messageApi.forward(
               session,
@@ -718,40 +776,66 @@ export function MessageTester() {
 
       const plan = recipientType === 'group' ? planGroupSend(selectedGroups, messageType) : null;
       if (plan?.mode === 'sequential') {
-        const prevGroupKeys =
-          retryGroupKeysRef.current?.fingerprint === sendFingerprint
-            ? retryGroupKeysRef.current.keys
+        const nextGroupKeys =
+          retryGroupKeysRef.current?.fingerprint === contentFingerprint
+            ? new Map(retryGroupKeysRef.current.keys)
             : new Map<string, string>();
-        const failedGroupKeys = new Map<string, string>();
         retryGroupKeysRef.current = null;
-        await sendToGroups(
+        const outcome = await sendToGroups(
           plan.chatIds,
           async target => {
-            const key = prevGroupKeys.get(target) ?? mintIdempotencyKey();
+            const key = nextGroupKeys.get(target) ?? mintIdempotencyKey();
+            nextGroupKeys.delete(target);
             try {
               return await sendTo(target, key);
             } catch (err) {
-              failedGroupKeys.set(target, key);
+              if (shouldRetainRetryKey(err)) {
+                nextGroupKeys.set(target, key);
+              }
               throw err;
             }
           },
           isCurrent,
         );
-        if (isCurrent() && failedGroupKeys.size > 0) {
-          retryGroupKeysRef.current = { fingerprint: sendFingerprint, keys: failedGroupKeys };
+        if (isCurrent()) {
+          retryGroupKeysRef.current =
+            nextGroupKeys.size > 0 ? { fingerprint: contentFingerprint, keys: nextGroupKeys } : null;
+          if (outcome && outcome.sent > 0 && outcome.sent < plan.chatIds.length) {
+            const remaining = new Set([...outcome.failures.map(failure => failure.target), ...outcome.notAttempted]);
+            setSelectedGroups(prev => prev.filter(id => remaining.has(id)));
+          }
         }
         return;
       }
 
-      const idempotencyKey =
-        retrySendKeyRef.current?.fingerprint === sendFingerprint ? retrySendKeyRef.current.key : mintIdempotencyKey();
-      retrySendKeyRef.current = null;
+      const isGroupSingle = recipientType === 'group';
+      const existingGroupKeys =
+        isGroupSingle && retryGroupKeysRef.current?.fingerprint === contentFingerprint
+          ? new Map(retryGroupKeysRef.current.keys)
+          : new Map<string, string>();
+      const idempotencyKey = isGroupSingle
+        ? (existingGroupKeys.get(chatId) ?? mintIdempotencyKey())
+        : retrySendKeyRef.current?.fingerprint === sendFingerprint
+          ? retrySendKeyRef.current.key
+          : mintIdempotencyKey();
+      if (isGroupSingle) {
+        existingGroupKeys.delete(chatId);
+        retryGroupKeysRef.current =
+          existingGroupKeys.size > 0 ? { fingerprint: contentFingerprint, keys: existingGroupKeys } : null;
+      } else {
+        retrySendKeyRef.current = null;
+      }
       let result: MessageResponse;
       try {
         result = await sendTo(chatId, idempotencyKey);
       } catch (err) {
-        if (isCurrent()) {
-          retrySendKeyRef.current = { fingerprint: sendFingerprint, key: idempotencyKey };
+        if (isCurrent() && shouldRetainRetryKey(err)) {
+          if (isGroupSingle) {
+            existingGroupKeys.set(chatId, idempotencyKey);
+            retryGroupKeysRef.current = { fingerprint: contentFingerprint, keys: existingGroupKeys };
+          } else {
+            retrySendKeyRef.current = { fingerprint: sendFingerprint, key: idempotencyKey };
+          }
         }
         throw err;
       }
@@ -772,6 +856,7 @@ export function MessageTester() {
         uncertain: isUncertainSendOutcome(err) || undefined,
       });
     } finally {
+      sendingRef.current = false;
       if (!unmountedRef.current && generation === sendGenerationRef.current) setIsLoading(false);
     }
   };
@@ -916,20 +1001,22 @@ export function MessageTester() {
                   >
                     {t('messageTester.personal')}
                   </button>
-                  <button
-                    type="button"
-                    aria-pressed={recipientType === 'group'}
-                    className={recipientType === 'group' ? 'active' : ''}
-                    onClick={() => setRecipientType('group')}
-                    disabled={isGroupSending}
-                  >
-                    {t('messageTester.group')}
-                  </button>
+                  {canReadGroups && (
+                    <button
+                      type="button"
+                      aria-pressed={recipientType === 'group'}
+                      className={recipientType === 'group' ? 'active' : ''}
+                      onClick={() => setRecipientType('group')}
+                      disabled={isGroupSending}
+                    >
+                      {t('messageTester.group')}
+                    </button>
+                  )}
                 </div>
               </div>
 
               <div className="form-group">
-                {recipientType === 'group' ? (
+                {canReadGroups && recipientType === 'group' ? (
                   <>
                     <span className="group-label" id="group-picker-label">
                       {t('messageTester.selectGroup')}
@@ -975,7 +1062,7 @@ export function MessageTester() {
                 {t('messageTester.messageType')}
               </span>
               <div className="toggle-group toggle-group-wrap" role="group" aria-labelledby="message-type-label">
-                {messageTypes.map(type => (
+                {availableMessageTypes.map(type => (
                   <button
                     key={type}
                     type="button"
@@ -1184,7 +1271,7 @@ export function MessageTester() {
               </>
             )}
 
-            {messageType === 'forward' && (
+            {canReadMessages && messageType === 'forward' && (
               <>
                 <div className="form-group">
                   <label htmlFor="mt-17">
@@ -1474,17 +1561,23 @@ export function MessageTester() {
                       </button>
                     )}
                   </div>
-                  <div className="batch-progress-bar">
-                    <div className="batch-progress-fill" style={{ width: `${batchPercent}%` }} />
-                  </div>
-                  <div className="batch-progress-line">
-                    {t('messageTester.batch.progress', {
-                      sent: batchStatus.progress.sent,
-                      failed: batchStatus.progress.failed,
-                      pending: batchStatus.progress.pending,
-                      total: batchStatus.progress.total,
-                    })}
-                  </div>
+                  {canReadMessages ? (
+                    <>
+                      <div className="batch-progress-bar">
+                        <div className="batch-progress-fill" style={{ width: `${batchPercent}%` }} />
+                      </div>
+                      <div className="batch-progress-line">
+                        {t('messageTester.batch.progress', {
+                          sent: batchStatus.progress.sent,
+                          failed: batchStatus.progress.failed,
+                          pending: batchStatus.progress.pending,
+                          total: batchStatus.progress.total,
+                        })}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="batch-progress-line">{t('messageTester.batch.progressUnavailable')}</div>
+                  )}
                   {batchError && <div className="batch-error">{batchError}</div>}
                 </div>
               )}

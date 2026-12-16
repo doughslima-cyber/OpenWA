@@ -524,6 +524,199 @@ describe('PostgreSQL database name', () => {
     applyDatabaseSection({ type: 'postgres', builtIn: false, ...external, database: 'other' }, existing, sent);
     expect(savedValues(existing, sent).DATABASE_NAME).toBe('other');
   });
+
+  it('trims padded database names and falls back to openwa when whitespace-only', () => {
+    const existing = { DATABASE_TYPE: 'postgres', DATABASE_NAME: 'appdb' };
+    const padded = context();
+    applyDatabaseSection({ type: 'postgres', builtIn: false, ...external, database: '  prod_db  ' }, existing, padded);
+    expect(savedValues(existing, padded).DATABASE_NAME).toBe('prod_db');
+
+    const blank = context();
+    applyDatabaseSection({ type: 'postgres', builtIn: false, ...external, database: '   ' }, existing, blank);
+    expect(savedValues(existing, blank).DATABASE_NAME).toBe('openwa');
+  });
+});
+
+describe('External S3 field trimming', () => {
+  const existing = {
+    STORAGE_TYPE: 's3',
+    MINIO_BUILTIN: 'false',
+    S3_ENDPOINT: 'https://s3.old.example',
+    S3_BUCKET: 'old-bucket',
+    S3_REGION: 'eu-west-1',
+    S3_ACCESS_KEY_ID: 'StoredKey123456',
+    S3_SECRET_ACCESS_KEY: 'StoredSecret1234567890',
+  };
+
+  it('trims padded s3Endpoint, s3Bucket, and s3Region values', () => {
+    const ctx = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: '  https://s3.new.example  ',
+        s3Bucket: '  media-prod  ',
+        s3Region: '  us-west-2  ',
+      },
+      existing,
+      ctx,
+    );
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.S3_ENDPOINT).toBe('https://s3.new.example');
+    expect(saved.S3_BUCKET).toBe('media-prod');
+    expect(saved.S3_REGION).toBe('us-west-2');
+  });
+
+  it('clears whitespace-only s3Endpoint and s3Bucket and defaults whitespace-only s3Region', () => {
+    const ctx = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: '   ',
+        s3Bucket: '   ',
+        s3Region: '   ',
+      },
+      existing,
+      ctx,
+    );
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.S3_ENDPOINT).toBeUndefined();
+    expect(saved.S3_BUCKET).toBeUndefined();
+    expect(saved.S3_REGION).toBe('ap-southeast-1');
+  });
+
+  it('clears a stale bundled MinIO endpoint when switching to external S3 with whitespace-only s3Endpoint', () => {
+    const bundled = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_BUCKET: 'openwa',
+      S3_REGION: 'us-east-1',
+    };
+    const ctx = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: '   ',
+        s3Bucket: '  prod-bucket  ',
+        s3AccessKey: 'AKIANEWEXAMPLE',
+        s3SecretKey: 'NewSecret1234567890',
+      },
+      bundled,
+      ctx,
+    );
+
+    const saved = savedValues(bundled, ctx);
+    expect(saved.S3_ENDPOINT).toBeUndefined();
+    expect(saved.S3_BUCKET).toBe('prod-bucket');
+  });
+
+  it('ignores whitespace-only canonical S3 credentials in built-in MinIO so legacy keys or defaults apply', () => {
+    const existingWithBlankCanonical = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: '   ',
+      S3_SECRET_ACCESS_KEY: '  \t ',
+      S3_ACCESS_KEY: 'LegacyMinioKey',
+      S3_SECRET_KEY: 'LegacyMinioSecret',
+    };
+    const ctxLegacy = context();
+    applyStorageSection({ type: 's3', builtIn: true }, existingWithBlankCanonical, ctxLegacy);
+
+    const savedLegacy = savedValues(existingWithBlankCanonical, ctxLegacy);
+    expect(savedLegacy.S3_ACCESS_KEY_ID).toBe('LegacyMinioKey');
+    expect(savedLegacy.S3_SECRET_ACCESS_KEY).toBe('LegacyMinioSecret');
+
+    const existingAllBlank = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: '   ',
+      S3_SECRET_ACCESS_KEY: '   ',
+      S3_ACCESS_KEY: '   ',
+      S3_SECRET_KEY: '   ',
+    };
+    const ctxDefault = context();
+    applyStorageSection({ type: 's3', builtIn: true }, existingAllBlank, ctxDefault);
+
+    const savedDefault = savedValues(existingAllBlank, ctxDefault);
+    expect(savedDefault.S3_ACCESS_KEY_ID).toBe('minioadmin');
+    expect(savedDefault.S3_SECRET_ACCESS_KEY).toBe('minioadmin');
+
+    const existingPaddedSecret = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: '  CustomKey  ',
+      S3_SECRET_ACCESS_KEY: '  CustomSecret  ',
+    };
+    const ctxVerbatim = context();
+    applyStorageSection({ type: 's3', builtIn: true }, existingPaddedSecret, ctxVerbatim);
+
+    const savedVerbatim = savedValues(existingPaddedSecret, ctxVerbatim);
+    expect(savedVerbatim.S3_ACCESS_KEY_ID).toBe('  CustomKey  ');
+    expect(savedVerbatim.S3_SECRET_ACCESS_KEY).toBe('  CustomSecret  ');
+  });
+
+  it('treats whitespace-only external S3 credentials as unset while preserving non-blank secrets verbatim', () => {
+    const bundled = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: 'minioadmin',
+      S3_SECRET_ACCESS_KEY: 'minioadmin',
+    };
+    const ctxSwitch = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: 'https://s3.external.example',
+        s3AccessKey: '   ',
+        s3SecretKey: '   ',
+      },
+      bundled,
+      ctxSwitch,
+    );
+    const savedSwitch = savedValues(bundled, ctxSwitch);
+    expect(savedSwitch.S3_ACCESS_KEY_ID).toBeUndefined();
+    expect(savedSwitch.S3_SECRET_ACCESS_KEY).toBeUndefined();
+
+    const ctxKeep = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3AccessKey: '   ',
+        s3SecretKey: '\t ',
+      },
+      existing,
+      ctxKeep,
+    );
+    const savedKeep = savedValues(existing, ctxKeep);
+    expect(savedKeep.S3_ACCESS_KEY_ID).toBe('StoredKey123456');
+    expect(savedKeep.S3_SECRET_ACCESS_KEY).toBe('StoredSecret1234567890');
+
+    const ctxVerbatim = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3AccessKey: '  ExternalKey  ',
+        s3SecretKey: '  ExternalSecret  ',
+      },
+      existing,
+      ctxVerbatim,
+    );
+    const savedVerbatim = savedValues(existing, ctxVerbatim);
+    expect(savedVerbatim.S3_ACCESS_KEY_ID).toBe('  ExternalKey  ');
+    expect(savedVerbatim.S3_SECRET_ACCESS_KEY).toBe('  ExternalSecret  ');
+  });
 });
 
 describe('PostgreSQL pool size', () => {
@@ -844,5 +1037,22 @@ describe('split-DB MAIN_DATABASE_TYPE=postgres preservation', () => {
 
     expect(savedValues(existing, ctx).POSTGRES_BUILTIN).toBe('false');
     expect(ctx.profiles).toEqual([]);
+  });
+
+  it('falls back to defaults instead of preserving whitespace-only username or schema on bundled postgres', () => {
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      DATABASE_HOST: 'postgres',
+      DATABASE_USERNAME: '   ',
+      DATABASE_NAME: '   ',
+      POSTGRES_SCHEMA: '  \t ',
+    };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'postgres', builtIn: true }, existing, ctx);
+
+    expect(ctx.updates.DATABASE_USERNAME).toBe('openwa');
+    expect(ctx.updates.DATABASE_NAME).toBe('openwa');
+    expect(ctx.updates.POSTGRES_SCHEMA).toBe('public');
   });
 });

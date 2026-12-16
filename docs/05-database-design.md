@@ -888,7 +888,7 @@ Stores serialized plugin registry metadata (`PluginRegistryEntry`: operator enab
 In PostgreSQL HA mode:
 
 - **Boot hydration ordering:** `PluginLoaderService.onModuleInit` and `EngineFactory.onModuleInit` await `PluginStorageService` hydration before scanning installed packages or registering built-in engines, so a first-boot one-time idempotent import of an existing local `registry.json` into an empty `plugin_registry` table completes before built-in engine rows are written.
-- **Cross-replica consistency and resync:** mutations to wildcard/base and per-session plugin config serialize through PostgreSQL row-locked transactions (`SELECT ... FROM "plugin_registry" WHERE "pluginId" = $1 FOR UPDATE`) so concurrent replicas do not clobber disjoint keys or re-introduce stale values. Replicas broadcast changes over Redis pub/sub (`openwa:plugin-registry:changed`) and run a periodic 15-second resync fallback (`plugins.registryResyncIntervalMs`, default `15000` ms) to converge even if a Redis notification was dropped.
+- **Cross-replica consistency and resync:** mutations to wildcard/base and per-session plugin config serialize through PostgreSQL row-locked transactions (`SELECT ... FROM "plugin_registry" WHERE "pluginId" = $1 FOR UPDATE`) so concurrent replicas do not clobber disjoint keys or re-introduce stale values. Replicas broadcast changes over Redis pub/sub (`openwa:plugin-registry:changed`) and run a periodic 15-second resync fallback (`PLUGIN_REGISTRY_RESYNC_INTERVAL_MS` / `plugins.registryResyncIntervalMs`, default `15000` ms) to converge even if a Redis notification was dropped.
 - **Peer uninstall reconciliation:** when a plugin is uninstalled on one replica, remote reconciliation unloads its live runtime on peer pods; on-disk package directories under `PLUGINS_DIR` remain pod-local, so operators retiring a third-party plugin in HA should remove the bundle from peer pods or deploy an image without it so `scanAtBoot()` does not rediscover it on restart.
 - **Migrating from SQLite `main.sqlite`:** run `npm run migrate:main-to-postgres` (source install) or `node --run migrate:main-to-postgres:prod` (container image) to copy `api_keys`, `audit_logs`, `plugin_registry`, and `plugin_kv` idempotently with `ON CONFLICT DO NOTHING` before switching to `MAIN_DATABASE_TYPE=postgres`.
 
@@ -1166,7 +1166,8 @@ src/database/migrations/           # data connection (pluggable)
 ├── 1792400000000-AddPacingChatSpellings.ts   # pacing_chat_spellings, the chat ids send pacing reads as one contact
 ├── 1792500000000-AddChatStateDeletionFloor.ts   # chat_states.deletionFloor (the date of a deletion a message has since re-created the chat of)
 ├── 1792600000000-AddMessageBatchResultsAndMessageIndexes.ts   # message_batch_results child table + messages stats/pacing/mediaPath indexes + drops redundant messages(status) index
-└── 1792700000000-AddSessionPairedNode.ts   # nullable sessions.pairedNodeId (varchar(190)) + pairedNodeUrl (varchar(2048)) per-node credential affinity
+├── 1792700000000-AddSessionPairedNode.ts   # nullable sessions.pairedNodeId (varchar(190)) + pairedNodeUrl (varchar(2048)) per-node credential affinity
+└── 1792800000000-ScopeTerminalWebhookFailureIndexByEvent.ts   # scopes UQ_webhook_delivery_failures_terminal by (webhookId, idempotencyKey, event)
 ```
 
 > [!NOTE]

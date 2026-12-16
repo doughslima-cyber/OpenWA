@@ -122,15 +122,17 @@ describe('WebhookDeliveryService', () => {
       }),
       count: jest
         .fn()
-        .mockImplementation((opts: { where: { webhookId?: string; idempotencyKey?: string; attempts?: unknown } }) =>
-          Promise.resolve(
-            insertedFailures.filter(
-              r =>
-                r.webhookId === opts.where.webhookId &&
-                r.idempotencyKey === opts.where.idempotencyKey &&
-                attemptsMatch(r.attempts, opts.where.attempts),
-            ).length,
-          ),
+        .mockImplementation(
+          (opts: { where: { webhookId?: string; idempotencyKey?: string; event?: string; attempts?: unknown } }) =>
+            Promise.resolve(
+              insertedFailures.filter(
+                r =>
+                  r.webhookId === opts.where.webhookId &&
+                  r.idempotencyKey === opts.where.idempotencyKey &&
+                  (opts.where.event === undefined || r.event === opts.where.event) &&
+                  attemptsMatch(r.attempts, opts.where.attempts),
+              ).length,
+            ),
         ),
       find: jest.fn().mockResolvedValue([]),
       // Also backed by the rows, so a delete that runs too late (after the dedupe guard) shows up.
@@ -1185,6 +1187,7 @@ describe('WebhookDeliveryService', () => {
       (hookManager.execute as jest.Mock).mockResolvedValue({ continue: true, data: {} });
       await failureRepository.insert!({
         webhookId: 'wh-1',
+        event: 'message.received',
         idempotencyKey: 'shed-key',
         attempts: 0,
         lastError: 'ConcurrencyLimiter queue full',
@@ -1212,7 +1215,12 @@ describe('WebhookDeliveryService', () => {
       // whose final replay was cut short with no failure record at all.
       const webhook = createMockWebhook({ id: 'wh-1', events: ['message.received'], retryCount: 1 });
       (hookManager.execute as jest.Mock).mockResolvedValue({ continue: true, data: {} });
-      await failureRepository.insert!({ webhookId: 'wh-1', idempotencyKey: 'shed-key', attempts: 0 });
+      await failureRepository.insert!({
+        webhookId: 'wh-1',
+        event: 'message.received',
+        idempotencyKey: 'shed-key',
+        attempts: 0,
+      });
       mockFetch.mockReset();
       let release!: (v: unknown) => void;
       mockFetch.mockImplementation(() => new Promise(resolve => (release = resolve)));
@@ -1239,6 +1247,7 @@ describe('WebhookDeliveryService', () => {
       (hookManager.execute as jest.Mock).mockResolvedValue({ continue: true, data: {} });
       await failureRepository.insert!({
         webhookId: 'wh-1',
+        event: 'message.received',
         idempotencyKey: 'shed-key',
         attempts: 0,
         lastError: 'ConcurrencyLimiter queue full',
@@ -2849,7 +2858,12 @@ describe('WebhookDeliveryService', () => {
         return def;
       });
       (hookManager.execute as jest.Mock).mockResolvedValue({ continue: true, data: {} });
-      await failureRepository.insert!({ webhookId: 'wh-1', idempotencyKey: 'shed-key', attempts: 0 });
+      await failureRepository.insert!({
+        webhookId: 'wh-1',
+        event: 'message.received',
+        idempotencyKey: 'shed-key',
+        attempts: 0,
+      });
       (webhookQueue.add as jest.Mock).mockRejectedValueOnce(new Error('Redis unreachable'));
       const mockFetch = undiciFetch as jest.Mock;
       mockFetch.mockReset();
@@ -2874,7 +2888,12 @@ describe('WebhookDeliveryService', () => {
         return def;
       });
       (hookManager.execute as jest.Mock).mockResolvedValue({ continue: true, data: {} });
-      await failureRepository.insert!({ webhookId: 'wh-1', idempotencyKey: 'shed-key', attempts: 0 });
+      await failureRepository.insert!({
+        webhookId: 'wh-1',
+        event: 'message.received',
+        idempotencyKey: 'shed-key',
+        attempts: 0,
+      });
       (webhookQueue.add as jest.Mock).mockRejectedValueOnce(new Error('Redis unreachable'));
       (undiciFetch as jest.Mock).mockResolvedValue({ ok: true, status: 200 });
       const webhook = createMockWebhook({ id: 'wh-1', events: ['message.received'] });
@@ -3348,7 +3367,7 @@ describe('WebhookDeliveryService', () => {
           expect(waits).toBe(1);
         });
 
-        it('keeps the copy the row holds on the terminal failure row', async () => {
+        it('withholds the payload on the terminal failure row while the message is held', async () => {
           (configService.get as jest.Mock).mockImplementation(<T>(k: string, def?: T) =>
             k === 'webhook.failurePayloadRetentionHours' ? 24 : k === 'webhook.retryDelay' ? 100 : def,
           );
@@ -3358,14 +3377,14 @@ describe('WebhookDeliveryService', () => {
           await service.redeliver(createMockWebhook({ retryCount: 1 }), 'sess-1', 'message.received', key, message);
 
           expect(insertedFailures).toHaveLength(1);
-          expect(insertedFailures[0].payload).toEqual(rewritten);
+          expect(insertedFailures[0].payload).toBeUndefined();
         });
       });
 
       it.each([
         ['what the row holds', rewritten, rewritten],
         ['none once the message was taken back', null, undefined],
-        ['its own copy when the row cannot be read', new Error('connection terminated'), message],
+        ['none when the row cannot be read', new Error('connection terminated'), undefined],
       ])('keeps %s on the terminal failure row', async (_label, row, kept) => {
         (configService.get as jest.Mock).mockImplementation(<T>(key: string, def?: T) =>
           key === 'webhook.failurePayloadRetentionHours' ? 24 : key === 'webhook.retryDelay' ? 100 : def,
@@ -3467,7 +3486,7 @@ describe('WebhookDeliveryService', () => {
         if (key === 'webhook.retryDelay') return 100;
         return def;
       });
-      insertedFailures.push({ webhookId: 'wh-uuid-1', idempotencyKey: 'k', attempts: 3 });
+      insertedFailures.push({ webhookId: 'wh-uuid-1', event: 'message.received', idempotencyKey: 'k', attempts: 3 });
       mockFetch.mockRejectedValue(new Error('receiver down'));
 
       await service.redeliver(createMockWebhook({ retryCount: 1 }), 'sess-1', 'message.received', 'k', { body: 'hi' });
@@ -4294,7 +4313,7 @@ describe('WebhookDeliveryService', () => {
         const receipts = burst(1, 'sess-m');
         await settle(() => hangingReceipts.length >= 4);
         const other = service.dispatch('sess-o', 'message.received', {});
-        await settle(() => urlsCalled().includes('https://other.example/hook'));
+        await settle(() => urlsCalled().some(url => url === 'https://other.example/hook'));
         try {
           expect(hangingReceipts).toHaveLength(4);
           expect(urlsCalled()).toContain('https://other.example/hook');
@@ -4640,9 +4659,24 @@ describe('WebhookDeliveryService', () => {
       // receiver now has it. A row of another delivery of the same webhook stays.
       const webhook = createMockWebhook({ id: 'wh-1', events: ['message.received'] });
       (hookManager.execute as jest.Mock).mockResolvedValue({ continue: true, data: {} });
-      await failureRepository.insert!({ webhookId: 'wh-1', idempotencyKey: 'shed-key', attempts: 0 });
-      await failureRepository.insert!({ webhookId: 'wh-1', idempotencyKey: 'shed-key', attempts: 3 });
-      await failureRepository.insert!({ webhookId: 'wh-1', idempotencyKey: 'other-key', attempts: 3 });
+      await failureRepository.insert!({
+        webhookId: 'wh-1',
+        event: 'message.received',
+        idempotencyKey: 'shed-key',
+        attempts: 0,
+      });
+      await failureRepository.insert!({
+        webhookId: 'wh-1',
+        event: 'message.received',
+        idempotencyKey: 'shed-key',
+        attempts: 3,
+      });
+      await failureRepository.insert!({
+        webhookId: 'wh-1',
+        event: 'message.received',
+        idempotencyKey: 'other-key',
+        attempts: 3,
+      });
       const mockFetch = undiciFetch as jest.Mock;
       mockFetch.mockReset();
       mockFetch.mockResolvedValue({ ok: true, status: 200 });
@@ -4954,6 +4988,410 @@ describe('WebhookDeliveryService', () => {
         body: 'edited note',
         edited: true,
       });
+    });
+  });
+
+  describe('revoke-suppression parity on direct failure, lost copy, redrive, and replay exhaustion', () => {
+    const mockFetch = undiciFetch as jest.Mock;
+    let ds: DataSource;
+    let realOutbox: WebhookOutboxService;
+    let delivery: WebhookDeliveryService;
+    let wh: Webhook;
+    let failuresRepo: Repository<WebhookDeliveryFailure>;
+
+    let failurePayloadRetentionHours: number;
+
+    beforeEach(async () => {
+      mockFetch.mockReset();
+      failurePayloadRetentionHours = 24;
+      ds = await new DataSource({
+        type: 'better-sqlite3',
+        database: ':memory:',
+        entities: [Session, Webhook, WebhookOutboxEvent, WebhookDeliveryFailure],
+        synchronize: true,
+      }).initialize();
+      const session = await ds.getRepository(Session).save({ name: 'revoke-parity-sess' });
+      wh = await ds.getRepository(Webhook).save({
+        sessionId: session.id,
+        url: 'https://example.com/hook',
+        events: ['message.received', 'message.sent'],
+        active: true,
+        retryCount: 1,
+      });
+      failuresRepo = ds.getRepository(WebhookDeliveryFailure);
+      realOutbox = new WebhookOutboxService(ds.getRepository(WebhookOutboxEvent));
+
+      const cfg = {
+        get: jest.fn(<T>(key: string, def?: T): T => {
+          if (key === 'queue.enabled') return false as unknown as T;
+          if (key === 'webhook.timeout') return 5000 as unknown as T;
+          if (key === 'webhook.retryDelay') return 50 as unknown as T;
+          if (key === 'webhook.maxConcurrent') return 10 as unknown as T;
+          if (key === 'webhook.maxPending') return 100 as unknown as T;
+          if (key === 'webhook.maxPayloadBytes') return (1024 * 1024) as unknown as T;
+          if (key === 'webhook.mediaInlineMaxBytes') return (256 * 1024) as unknown as T;
+          if (key === 'webhook.failurePayloadRetentionHours') return failurePayloadRetentionHours as unknown as T;
+          return def as T;
+        }),
+      };
+
+      const mod = await Test.createTestingModule({
+        providers: [
+          WebhookDeliveryService,
+          { provide: getRepositoryToken(Webhook, 'data'), useValue: ds.getRepository(Webhook) },
+          { provide: getRepositoryToken(WebhookDeliveryFailure, 'data'), useValue: failuresRepo },
+          { provide: WebhookOutboxService, useValue: realOutbox },
+          { provide: ConfigService, useValue: cfg },
+          {
+            provide: HookManager,
+            useValue: {
+              execute: jest.fn((_event: string, data: unknown) => Promise.resolve({ continue: true, data })),
+            },
+          },
+          { provide: LidMappingStoreService, useValue: lidStore },
+        ],
+      }).compile();
+      delivery = mod.get<WebhookDeliveryService>(WebhookDeliveryService);
+    });
+
+    afterEach(async () => {
+      mockFetch.mockReset();
+      stopRecovery(delivery.recoveryQueue());
+      await delivery.onModuleDestroy();
+      await realOutbox.onModuleDestroy();
+      await ds.destroy();
+    });
+
+    it('does not re-persist a cleared failure payload when a fromKeptCopy redeliver fails', async () => {
+      const key = `msg_${wh.sessionId}_m-redrive_${wh.id}`;
+      const existing = await failuresRepo.save(
+        failuresRepo.create({
+          webhookId: wh.id,
+          sessionId: wh.sessionId,
+          event: 'message.received',
+          url: wh.url,
+          idempotencyKey: key,
+          attempts: 2,
+          lastError: 'HTTP 503: down',
+          payload: null,
+        }),
+      );
+      mockFetch.mockResolvedValue({ ok: false, status: 503, statusText: 'Service Unavailable' });
+
+      const outcome = await delivery.redeliver(
+        wh,
+        wh.sessionId,
+        'message.received',
+        key,
+        { id: 'm-redrive', body: 'secret revoked text' },
+        { singleAttempt: true, fromKeptCopy: true },
+      );
+
+      expect(outcome).toBe('failed');
+      const reloaded = await failuresRepo
+        .createQueryBuilder('f')
+        .addSelect('f.payload')
+        .where('f.id = :id', { id: existing.id })
+        .getOneOrFail();
+      expect(reloaded.attempts).toBe(3);
+      expect(reloaded.payload).toBeNull();
+    });
+
+    it.each(['normal', 'unread'] as const)(
+      'withholds failure payload in deliverWebhook when the message is held (%s outbox read)',
+      async mode => {
+        const msgId = `m-held-${mode}`;
+        const key = `msg_${wh.sessionId}_${msgId}_${wh.id}`;
+        await realOutbox.open({
+          webhookId: wh.id,
+          sessionId: wh.sessionId,
+          event: 'message.received',
+          idempotencyKey: key,
+          deliveryId: `del-${mode}`,
+          payload: { id: msgId, body: 'sensitive body' },
+        });
+        if (mode === 'unread') {
+          jest.spyOn(realOutbox, 'currentMessagePayload').mockRejectedValue(new Error('db busy'));
+        }
+        mockFetch.mockImplementation(() => {
+          realOutbox.holdMessage(wh.sessionId, msgId, 'revoke');
+          return Promise.resolve({ ok: false, status: 503, statusText: 'Service Unavailable' });
+        });
+
+        const outcome = await delivery.redeliver(
+          wh,
+          wh.sessionId,
+          'message.received',
+          key,
+          { id: msgId, body: 'sensitive body' },
+          { singleAttempt: true },
+        );
+
+        expect(outcome).toBe('failed');
+        const row = await failuresRepo
+          .createQueryBuilder('f')
+          .addSelect('f.payload')
+          .where('f.idempotencyKey = :key', { key })
+          .getOneOrFail();
+        expect(row.payload).toBeNull();
+      },
+    );
+
+    it('withholds failure payload in lostCopyFailure when the message is held', async () => {
+      const msgId = 'm-lost-held';
+      const key = `msg_${wh.sessionId}_${msgId}_${wh.id}`;
+      jest.spyOn(realOutbox, 'unwrittenCopy').mockReturnValue({ id: msgId, body: 'secret' });
+      realOutbox.holdMessage(wh.sessionId, msgId, 'revoke');
+
+      const lostCopyFailure = (
+        delivery as unknown as {
+          lostCopyFailure: (
+            webhook: Webhook,
+            payload: WebhookPayload,
+            attempts: number,
+            replayData?: Record<string, unknown>,
+          ) => Promise<Error>;
+        }
+      ).lostCopyFailure.bind(delivery);
+
+      const err = await lostCopyFailure(
+        wh,
+        {
+          event: 'message.received',
+          data: { id: msgId, body: 'secret' },
+          timestamp: new Date().toISOString(),
+          sessionId: wh.sessionId,
+          idempotencyKey: key,
+          deliveryId: 'del-lost-held',
+        },
+        1,
+        { id: msgId, body: 'secret' },
+      );
+
+      expect(err).toBeInstanceOf(Error);
+      const row = await failuresRepo
+        .createQueryBuilder('f')
+        .addSelect('f.payload')
+        .where('f.idempotencyKey = :key', { key })
+        .getOneOrFail();
+      expect(row.payload).toBeNull();
+    });
+
+    it('withholds failure payload in deliverWebhook when outbox read is unread even without a local hold', async () => {
+      const msgId = 'm-unread-no-hold';
+      const key = `msg_${wh.sessionId}_${msgId}_${wh.id}`;
+      await realOutbox.open({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: key,
+        deliveryId: 'del-unread-no-hold',
+        payload: { id: msgId, body: 'sensitive body' },
+      });
+      jest.spyOn(realOutbox, 'currentMessagePayload').mockRejectedValue(new Error('db busy'));
+      mockFetch.mockResolvedValue({ ok: false, status: 503, statusText: 'Service Unavailable' });
+
+      const outcome = await delivery.redeliver(
+        wh,
+        wh.sessionId,
+        'message.received',
+        key,
+        { id: msgId, body: 'sensitive body' },
+        { singleAttempt: true },
+      );
+
+      expect(outcome).toBe('failed');
+      const row = await failuresRepo
+        .createQueryBuilder('f')
+        .addSelect('f.payload')
+        .where('f.idempotencyKey = :key', { key })
+        .getOneOrFail();
+      expect(row.payload).toBeNull();
+    });
+
+    it('defers exhaustion on held or unread messages, skips closed rows without metrics, and preserves lost/edited payload semantics', async () => {
+      const makeRow = (msgId: string, body: string) => ({
+        id: `ob-${msgId}`,
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: `msg_${wh.sessionId}_${msgId}_${wh.id}`,
+        payload: { id: msgId, body },
+        attempts: 5,
+      });
+
+      // 1. Held message: returns false so reconciler keeps the outbox row open until the hold clears.
+      const heldRow = makeRow('m-exh-held', 'secret held');
+      await realOutbox.open({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: heldRow.idempotencyKey,
+        deliveryId: 'del-exh-held',
+        payload: heldRow.payload,
+      });
+      realOutbox.holdMessage(wh.sessionId, 'm-exh-held', 'revoke');
+      expect(await delivery.recordReplayExhaustion(heldRow, wh.url)).toBe(false);
+      expect(await failuresRepo.count({ where: { idempotencyKey: heldRow.idempotencyKey } })).toBe(0);
+      // Once the hold clears with the row still open, exhaustion records the failure with payload intact.
+      realOutbox.holdMessage(wh.sessionId, 'm-exh-held', false);
+      expect(await delivery.recordReplayExhaustion(heldRow, wh.url)).toBe(true);
+      const unheldFailure = await failuresRepo
+        .createQueryBuilder('f')
+        .addSelect('f.payload')
+        .where('f.idempotencyKey = :key', { key: heldRow.idempotencyKey })
+        .getOneOrFail();
+      expect(unheldFailure.payload).toEqual(heldRow.payload);
+
+      // 2. Closed (delivered or revoked) outbox row: returns true with no failure row and no metric increment.
+      const closedRow = makeRow('m-exh-closed', 'secret revoked');
+      await realOutbox.open({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: closedRow.idempotencyKey,
+        deliveryId: 'del-exh-closed',
+        payload: closedRow.payload,
+      });
+      await realOutbox.close(wh.id, closedRow.idempotencyKey, 'dispatched', 'message.received');
+      const failuresBeforeClosed = getWebhookDeliveryFailuresTotal();
+      expect(await delivery.recordReplayExhaustion(closedRow, wh.url)).toBe(true);
+      expect(await failuresRepo.count({ where: { idempotencyKey: closedRow.idempotencyKey } })).toBe(0);
+      expect(getWebhookDeliveryFailuresTotal()).toBe(failuresBeforeClosed);
+
+      // 3. Unread outbox row (DB error): returns false without writing a payload-less failure row.
+      const unreadRow = makeRow('m-exh-unread', 'secret unread');
+      jest.spyOn(realOutbox, 'currentMessagePayload').mockRejectedValueOnce(new Error('db busy'));
+      expect(await delivery.recordReplayExhaustion(unreadRow, wh.url)).toBe(false);
+      expect(await failuresRepo.count({ where: { idempotencyKey: unreadRow.idempotencyKey } })).toBe(0);
+
+      // 4. Lost copy with unwrittenCopy === null: records failure row with null payload.
+      const lostRow = makeRow('m-exh-lost', 'secret lost');
+      jest.spyOn(realOutbox, 'currentMessagePayload').mockResolvedValueOnce('lost');
+      jest.spyOn(realOutbox, 'unwrittenCopy').mockReturnValueOnce(null);
+      expect(await delivery.recordReplayExhaustion(lostRow, wh.url)).toBe(true);
+      const lostFailure = await failuresRepo
+        .createQueryBuilder('f')
+        .addSelect('f.payload')
+        .where('f.idempotencyKey = :key', { key: lostRow.idempotencyKey })
+        .getOneOrFail();
+      expect(lostFailure.payload).toBeNull();
+
+      // 5. Rewritten (edited) outbox row: persists the rewritten payload.
+      const editedRow = makeRow('m-exh-edited', 'original text');
+      await realOutbox.open({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: editedRow.idempotencyKey,
+        deliveryId: 'del-exh-edited',
+        payload: { id: 'm-exh-edited', body: 'edited text', edited: true },
+      });
+      expect(await delivery.recordReplayExhaustion(editedRow, wh.url)).toBe(true);
+      const editedFailure = await failuresRepo
+        .createQueryBuilder('f')
+        .addSelect('f.payload')
+        .where('f.idempotencyKey = :key', { key: editedRow.idempotencyKey })
+        .getOneOrFail();
+      expect(editedFailure.payload).toEqual({ id: 'm-exh-edited', body: 'edited text', edited: true });
+    });
+
+    it('inspects held, unread, and closed outbox state on recordReplayExhaustion even when payload retention is off', async () => {
+      failurePayloadRetentionHours = 0;
+      const makeRow = (msgId: string, body: string) => ({
+        id: `ob-${msgId}`,
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: `msg_${wh.sessionId}_${msgId}_${wh.id}`,
+        payload: { id: msgId, body },
+        attempts: 5,
+      });
+
+      const heldRow = makeRow('m-noret-held', 'held');
+      realOutbox.holdMessage(wh.sessionId, 'm-noret-held', 'revoke');
+      expect(await delivery.recordReplayExhaustion(heldRow, wh.url)).toBe(false);
+      expect(await failuresRepo.count({ where: { idempotencyKey: heldRow.idempotencyKey } })).toBe(0);
+
+      const unreadRow = makeRow('m-noret-unread', 'unread');
+      jest.spyOn(realOutbox, 'currentMessagePayload').mockRejectedValueOnce(new Error('db busy'));
+      expect(await delivery.recordReplayExhaustion(unreadRow, wh.url)).toBe(false);
+      expect(await failuresRepo.count({ where: { idempotencyKey: unreadRow.idempotencyKey } })).toBe(0);
+
+      const closedRow = makeRow('m-noret-closed', 'closed');
+      await realOutbox.open({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: closedRow.idempotencyKey,
+        deliveryId: 'del-noret-closed',
+        payload: closedRow.payload,
+      });
+      await realOutbox.close(wh.id, closedRow.idempotencyKey, 'dispatched', 'message.received');
+      const failuresBefore = getWebhookDeliveryFailuresTotal();
+      expect(await delivery.recordReplayExhaustion(closedRow, wh.url)).toBe(true);
+      expect(await failuresRepo.count({ where: { idempotencyKey: closedRow.idempotencyKey } })).toBe(0);
+      expect(getWebhookDeliveryFailuresTotal()).toBe(failuresBefore);
+    });
+
+    it('isolates isLocallyPending and recordReplayExhaustion by event when two events share an idempotencyKey', async () => {
+      const pendingMap = (delivery as unknown as { locallyPending: Map<string, Map<string, number>> }).locallyPending;
+      pendingMap.set('nts-key', new Map([['message.sent', 1]]));
+      try {
+        expect(delivery.isLocallyPending('nts-key')).toBe(true);
+        expect(delivery.isLocallyPending('nts-key', 'message.sent')).toBe(true);
+        expect(delivery.isLocallyPending('nts-key', 'message.received')).toBe(false);
+      } finally {
+        pendingMap.delete('nts-key');
+      }
+
+      // Existing terminal failure and unsent row for message.sent must not suppress or bleed into message.received.
+      const sharedKey = `msg_${wh.sessionId}_m-nts-1_${wh.id}`;
+      await failuresRepo.insert({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.sent',
+        url: wh.url,
+        idempotencyKey: sharedKey,
+        attempts: 3,
+        lastStatusCode: 503,
+        lastError: 'HTTP 503: sent failed',
+      });
+      await failuresRepo.insert({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.sent',
+        url: wh.url,
+        idempotencyKey: sharedKey,
+        attempts: 0,
+        lastStatusCode: null,
+        lastError: 'sent shed reason',
+      });
+
+      const recvRow = {
+        id: 'ob-nts-recv',
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: sharedKey,
+        payload: { id: 'm-nts-1', body: 'note to self' },
+        attempts: 5,
+      };
+      await realOutbox.open({
+        webhookId: wh.id,
+        sessionId: wh.sessionId,
+        event: 'message.received',
+        idempotencyKey: sharedKey,
+        deliveryId: 'del-nts-recv',
+        payload: recvRow.payload,
+      });
+
+      expect(await delivery.recordReplayExhaustion(recvRow, wh.url)).toBe(true);
+      const recvFailure = await failuresRepo.findOneOrFail({
+        where: { webhookId: wh.id, idempotencyKey: sharedKey, event: 'message.received' },
+      });
+      expect(recvFailure.attempts).toBe(5);
+      expect(recvFailure.lastError).toBe('Webhook replay budget exhausted');
     });
   });
 });
