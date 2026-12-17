@@ -360,10 +360,11 @@ escrita ligadas.
 2. Em **Chaves API**, crie uma chave só para o agente: papel **operador** (ou **visualizador**, se ele só consulta
    e não usa IA), restrita às sessões que ele usa, sem lista de IPs e sem capacidades bloqueadas, porque o `/mcp`
    recusa essas duas.
-3. No projeto do Claude Code, registre o servidor com a chave:
+3. Registre o servidor no Claude Code com a chave. Use `--scope user` para ele valer em qualquer pasta; sem isso,
+   o registro fica só na pasta onde o comando rodou:
 
    ```bash
-   claude mcp add --transport http openmsg https://openmsg.devsrun.com/mcp --header "Authorization: Bearer SUA_CHAVE"
+   claude mcp add --scope user --transport http openmsg https://openmsg.devsrun.com/mcp --header "Authorization: Bearer SUA_CHAVE"
    ```
 
    Ou crie um `.mcp.json` fora do Git, com `"type": "http"`, a mesma URL e o cabeçalho `Authorization`, como no
@@ -409,19 +410,20 @@ services:
 
 **`.env`** (permissão 600): as chaves abaixo, com valores que nunca devem ir para o chat nem para o Git.
 
-| Variável                                    | Para quê                                                                                      |
-| ------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `NODE_ENV=production`, `TZ`                 | Modo de produção e fuso horário dos logs                                                      |
-| `ENGINE_TYPE=baileys`                       | Motor sem Chrome, mais leve                                                                   |
-| `DATABASE_TYPE=sqlite`                      | Banco local, no volume `openwa-data`                                                          |
-| `BASE_URL`, `DASHBOARD_URL`, `CORS_ORIGINS` | O endereço público (`https://openmsg.devsrun.com`)                                            |
-| `API_MASTER_KEY`, `API_KEY_PEPPER`          | Chave de admin da API (integrações) e o "sal" do hash das chaves                              |
-| `TRUSTED_PROXIES`                           | Sub-rede da `openwa-network`, para o OpenMsg ver o IP real de quem acessa                     |
-| `TUNNEL_TOKEN`                              | Token do túnel `openmsg` na Cloudflare (Zero Trust → Networks → Tunnels)                      |
-| `ADMIN_EMAIL`, `ADMIN_PASSWORD`             | Cria o primeiro admin. Apague `ADMIN_PASSWORD` depois do primeiro acesso.                     |
-| `SEND_PACING_ENABLED=true`                  | Liga o anti-banimento (cotas diárias e disjuntor), com as cotas padrão                        |
-| `META_CLOUD_ENABLED`, `META_*`              | API oficial da Meta (ver [Sessões da API oficial](#sessões-da-api-oficial-da-meta-cloud-api)) |
-| `COMPOSE_PROFILES=ai`, `CODEX_*`            | Sobe o gateway de IA (ver [Respostas automáticas com IA](#respostas-automáticas-com-ia))      |
+| Variável                                    | Para quê                                                                                                   |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `NODE_ENV=production`, `TZ`                 | Modo de produção e fuso horário dos logs                                                                   |
+| `ENGINE_TYPE=baileys`                       | Motor sem Chrome, mais leve                                                                                |
+| `DATABASE_TYPE=sqlite`                      | Banco local, no volume `openwa-data`                                                                       |
+| `BASE_URL`, `DASHBOARD_URL`, `CORS_ORIGINS` | O endereço público (`https://openmsg.devsrun.com`)                                                         |
+| `API_MASTER_KEY`, `API_KEY_PEPPER`          | Chave de admin da API (integrações) e o "sal" do hash das chaves                                           |
+| `TRUSTED_PROXIES`                           | Sub-rede da `openwa-network`, para o OpenMsg ver o IP real de quem acessa                                  |
+| `TUNNEL_TOKEN`                              | Token do túnel `openmsg` na Cloudflare (Zero Trust → Networks → Tunnels)                                   |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD`             | Cria o primeiro admin. Apague `ADMIN_PASSWORD` depois do primeiro acesso.                                  |
+| `SEND_PACING_ENABLED=true`                  | Liga o anti-banimento (cotas diárias e disjuntor), com as cotas padrão                                     |
+| `META_CLOUD_ENABLED`, `META_*`              | API oficial da Meta (ver [Sessões da API oficial](#sessões-da-api-oficial-da-meta-cloud-api))              |
+| `COMPOSE_PROFILES=ai`, `CODEX_*`            | Sobe o gateway de IA (ver [Respostas automáticas com IA](#respostas-automáticas-com-ia))                   |
+| `MCP_ENABLED`, `MCP_READONLY`               | Liga o servidor MCP e diz se ele monta as ferramentas de escrita (ver [Agentes de IA](#agentes-de-ia-mcp)) |
 
 No Compose, ponha a senha entre aspas simples (`ADMIN_PASSWORD='...'`). Sem aspas, um `$` ou um ` #` na senha
 cortam o valor sem aviso.
@@ -506,9 +508,11 @@ registra cada migration pelo nome. Uma tabela que já foi para produção só mu
   [guia da integração](docs/examples/openmsg-campaign-replies.md#antes-de-ativar).
 - Não há como excluir uma campanha: a lista de números fica guardada até a sessão ser excluída.
 - Não há recuperação de senha por e-mail; o caminho é sempre um admin ou o `.env` da VM.
-- As respostas automáticas com IA ainda não estão na VM: falta pôr `COMPOSE_PROFILES=ai`, `CODEX_GATEWAY_URL`,
-  `CODEX_GATEWAY_TOKEN` e `CODEX_AUTH_KEY` no `.env` e conectar a conta ChatGPT (ver o
-  [README do gateway](codex-gateway/README.md#ligar)). Sem isso, as regras com IA mandam o texto de reserva, e as
-  ferramentas `AiSummarizeChat` e `AiDraftReply` do MCP respondem `LLM_NOT_CONFIGURED`.
+- O gateway de IA está ligado na VM desde 15/12/2026 (`COMPOSE_PROFILES=ai` e as variáveis `CODEX_*` no `.env`),
+  com a conta ChatGPT conectada, modelo `gpt-5.6-luna` e esforço baixo. A cota é a de uma assinatura pessoal: as
+  respostas automáticas e as ferramentas de IA do MCP gastam a mesma.
+- O MCP está ligado na VM desde 16/12/2026, com as ferramentas de escrita (`MCP_ENABLED=true`,
+  `MCP_READONLY=false`): um agente com chave de operador cria e cancela campanhas e envia mensagens. O cliente
+  MCP deve pedir confirmação antes de cada chamada de escrita.
 - Algumas falhas de teste no Windows (permissões de arquivo, quebras de linha) acontecem também no OpenWA original
   e não têm relação com o fork; o CI roda em Linux.
