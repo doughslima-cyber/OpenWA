@@ -20,6 +20,7 @@ está implantado e como trazer as atualizações do projeto original.
 | Disparo em massa    | Lote de até 100 números, tudo na hora   | Página **Campanhas**: até 5 000 números, no ritmo do anti-banimento, por dias        |
 | Webhook             | `message.received` traz a mensagem      | Igual, e a primeira resposta a uma campanha traz também `campaign: { id, name }`     |
 | Resposta automática | Regras só pela API, com texto fixo      | Página **Respostas automáticas**: texto fixo ou resposta da IA, com texto de reserva |
+| Agentes de IA (MCP) | 58 ferramentas em `/mcp`                | Mais 8: campanhas, resumo de conversa e sugestão de resposta pela IA                 |
 
 A API, os motores (Baileys e whatsapp-web.js), os plugins e o resto do gateway não mudam; dos webhooks, só o
 `message.received` ganha um campo opcional.
@@ -311,6 +312,71 @@ responder (sem gateway, gateway fora do ar ou nenhuma conta conectada) e, para u
 Uma assinatura ChatGPT tem cota de uso pensada para uma pessoa, não para um serviço. Num volume alto de mensagens a
 cota acaba e as regras passam a mandar o texto de reserva até ela renovar.
 
+## Agentes de IA (MCP)
+
+O OpenMsg expõe suas funções a agentes de IA (Claude Code e outros clientes MCP) pelo servidor MCP do OpenWA, em
+`POST /mcp`, na mesma porta da API. O servidor vem desligado. O [docs/24](docs/24-mcp-integration.md) descreve o
+desenho, a segurança e as 58 ferramentas do OpenWA (sessões, mensagens, contatos, grupos, etiquetas, regras e
+modelos). O OpenMsg acrescenta oito:
+
+| Ferramenta               | O que faz                                                                           | Tipo    | Papel mínimo |
+| ------------------------ | ----------------------------------------------------------------------------------- | ------- | ------------ |
+| `CampaignFindAll`        | Lista as campanhas da sessão, com contadores e métricas                             | leitura | visualizador |
+| `CampaignFindOne`        | Mostra uma campanha, com o texto e o motivo de estar esperando                      | leitura | visualizador |
+| `CampaignListRecipients` | Lista os números de uma campanha, com status, entrega e erro, filtrados e paginados | leitura | visualizador |
+| `CampaignCreate`         | Cria e inicia uma campanha                                                          | escrita | operador     |
+| `CampaignCancel`         | Cancela uma campanha em andamento                                                   | escrita | operador     |
+| `AiStatus`               | Mostra se o motor de IA está configurado e conectado, o modelo e a última falha     | leitura | operador     |
+| `AiSummarizeChat`        | Resume uma conversa: o que o cliente quer, o que foi combinado, o que falta         | leitura | operador     |
+| `AiDraftReply`           | Sugere a próxima mensagem da empresa num chat                                       | leitura | operador     |
+
+Uma chave restrita a conversas (`allowedChats`) não usa as ferramentas de campanha nem a `AiStatus`, como na API.
+Nas de resumo e sugestão, ela só alcança os chats da sua lista.
+
+### As ferramentas de IA
+
+`AiSummarizeChat` e `AiDraftReply` usam o mesmo motor das [respostas automáticas](#respostas-automáticas-com-ia): o
+gateway de IA e a conta ChatGPT conectada em **Infraestrutura**. Elas leem as mensagens guardadas do chat e devolvem
+texto. Nada é enviado: para mandar a sugestão, o agente usa `MessageSendText`, que só existe com as ferramentas de
+escrita ligadas.
+
+- O resumo lê as últimas 60 mensagens do chat (até 200, com `messages`) e aceita um foco, por exemplo "promessas de
+  pagamento e datas".
+- A sugestão segue as instruções de IA de uma regra da sessão (`ruleId`), as instruções do pedido (`instructions`),
+  ou as duas juntas. Ela vê o histórico e as regras de segurança de uma resposta automática.
+- As duas dividem com as respostas automáticas o limite de 4 gerações ao mesmo tempo e gastam a mesma cota da conta
+  ChatGPT. Uma chamada leva até 2 minutos.
+- Não há texto de reserva. Uma falha volta ao agente como erro com código: `LLM_NOT_CONFIGURED` (sem gateway),
+  `LLM_NOT_CONNECTED` (sem conta conectada ou com a cota esgotada), `LLM_TIMEOUT`, `LLM_GATEWAY_UNAVAILABLE`, e
+  `AI_CHAT_EMPTY` para um chat sem mensagens guardadas.
+- O resumo e a sugestão nascem do que o cliente escreveu, então chegam ao agente marcados como conteúdo não
+  confiável, como as próprias mensagens.
+
+### Ligar o MCP e conectar o Claude Code
+
+1. No `.env` da VM, ponha `MCP_ENABLED=true` e rode `docker compose up -d`. O servidor monta só as ferramentas de
+   leitura, as de IA inclusive. Com `MCP_READONLY=false` ele monta também as de escrita: envios, campanhas, modelos
+   e grupos.
+2. Em **Chaves API**, crie uma chave só para o agente: papel **operador** (ou **visualizador**, se ele só consulta
+   e não usa IA), restrita às sessões que ele usa, sem lista de IPs e sem capacidades bloqueadas, porque o `/mcp`
+   recusa essas duas.
+3. No projeto do Claude Code, registre o servidor com a chave:
+
+   ```bash
+   claude mcp add --transport http openmsg https://openmsg.devsrun.com/mcp --header "Authorization: Bearer SUA_CHAVE"
+   ```
+
+   Ou crie um `.mcp.json` fora do Git, com `"type": "http"`, a mesma URL e o cabeçalho `Authorization`, como no
+   [docs/24 §24.6](docs/24-mcp-integration.md#246-enabling--client-setup).
+
+4. Peça ao agente a lista de sessões (`SessionFindAll`) e o status da IA (`AiStatus`) para conferir a chave e o
+   motor.
+
+O `/mcp` só aceita API key, e a instância é pública pelo túnel: quem tiver a chave usa o MCP de qualquer lugar.
+Por isso a chave é dedicada e revogável em **Chaves API**. Com as ferramentas de escrita ligadas, configure o
+cliente para pedir confirmação a cada chamada de escrita: `CampaignCreate` manda mensagem para até 5 000 números, e
+o que saiu não volta.
+
 ## Implantação
 
 O OpenMsg roda com o `docker-compose.yml` do projeto numa VM Oracle Cloud Always Free (Ampere A1, ARM64), publicado
@@ -442,6 +508,7 @@ registra cada migration pelo nome. Uma tabela que já foi para produção só mu
 - Não há recuperação de senha por e-mail; o caminho é sempre um admin ou o `.env` da VM.
 - As respostas automáticas com IA ainda não estão na VM: falta pôr `COMPOSE_PROFILES=ai`, `CODEX_GATEWAY_URL`,
   `CODEX_GATEWAY_TOKEN` e `CODEX_AUTH_KEY` no `.env` e conectar a conta ChatGPT (ver o
-  [README do gateway](codex-gateway/README.md#ligar)). Sem isso, as regras com IA mandam o texto de reserva.
+  [README do gateway](codex-gateway/README.md#ligar)). Sem isso, as regras com IA mandam o texto de reserva, e as
+  ferramentas `AiSummarizeChat` e `AiDraftReply` do MCP respondem `LLM_NOT_CONFIGURED`.
 - Algumas falhas de teste no Windows (permissões de arquivo, quebras de linha) acontecem também no OpenWA original
   e não têm relação com o fork; o CI roda em Linux.

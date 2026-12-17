@@ -19,5 +19,7 @@ import { CampaignsController } from './campaigns.controller';
   imports: [TypeOrmModule.forFeature([Campaign, CampaignRecipient, Session], 'data'), SessionModule, MessageModule],
   controllers: [CampaignsController],
   providers: [CampaignsService, CampaignRunner, CampaignReplyService],
+  // AgentToolsModule builds the campaign MCP tools on it.
+  exports: [CampaignsService],
 })
 export class CampaignModule {}

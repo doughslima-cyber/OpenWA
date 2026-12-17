@@ -153,6 +153,19 @@ export class AiReplyService {
     return [{ role: 'system', content: `${SYSTEM_RULES}\n\nOperator instructions:\n${request.instructions}` }, ...kept];
   }
 
+  /**
+   * Run `work` inside one of the AI_REPLY_CONCURRENCY slots. The MCP AI tools (AiAssistService) share the
+   * slots with the autoreplies, so agents cannot start more Codex processes on the gateway than the limit.
+   */
+  async withSlot<T>(work: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await work();
+    } finally {
+      this.release();
+    }
+  }
+
   private async acquire(): Promise<void> {
     if (this.running < AI_REPLY_CONCURRENCY) {
       this.running += 1;

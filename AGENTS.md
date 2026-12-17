@@ -29,7 +29,9 @@ rule answered by a ChatGPT account through `codex-gateway/`). Everything else is
   `src/modules/llm/`, the migration `src/database/migrations/1791500000000-AddAutomationRuleAiPrompt.ts`, the gateway
   service `codex-gateway/` (its own `npm test`), and on the dashboard `pages/Automations.*`, `components/AiAccountCard.*` (rendered by `pages/Infrastructure.tsx`), `services/automations.ts`,
   `hooks/useAutomations.ts`, `utils/automationConditions.ts`. The `aiPrompt` column and the `AiReplyService` call in
-  `src/modules/automation/` are the hook points. Edit upstream files only where a hook point is unavoidable, and keep
+  `src/modules/automation/` are the hook points. Agent (MCP) tools of the fork live in
+  `src/modules/campaign/campaign.tools.ts` and `src/modules/llm/{ai.tools,ai-assist.service}.ts`; they hook in through
+  `src/core/agent-tools/tools/index.ts` and `agent-tools.module.ts`, and the snapshot in `tool-registry.spec.ts` lists them. Edit upstream files only where a hook point is unavoidable, and keep
   that edit small.
 - **Colors go through tokens.** Use `var(--primary)`, `--primary-text`, `--primary-hover`, `--primary-soft`;
   `brand.css` overrides them. Positive statuses (connected, active, success) use `--success` / `--success-text`,
